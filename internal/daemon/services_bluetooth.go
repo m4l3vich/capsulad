@@ -87,13 +87,24 @@ func (s *bluetoothMediaService) stateProto(ctx context.Context, state bluetooth.
 		// When a direction is resolvable, its evidence wins even over a cached
 		// `playing`: a stale peer status that still says playing after this
 		// daemon paused the source is not observed playback.
-		observed := direction.Playing && direction.Evidence != bluetooth.EvidenceMemory
+		// A remembered Play counts once the source's own evidence agrees
+		// (Confirmed), so a UI-initiated resume shows as playing on the
+		// peer's first report instead of after the memory window, which
+		// publishes no event when it lapses.
+		observed := direction.Playing &&
+			(direction.Evidence != bluetooth.EvidenceMemory || direction.Confirmed)
 		out.ObservedPlaying = state.Present && observed
 	} else {
 		// A backend that publishes only its exact state has no richer evidence;
 		// its `playing` is the observation.
 		out.ObservedPlaying = state.Present && state.Playing
 	}
+	// Paused-and-resumable is the manager's per-connection fact (observed
+	// playback earlier in this connection, a track, a non-stopped player)
+	// minus anything currently observed as playing. A command-memory Pause
+	// whose peer status still lags at "playing" is therefore already paused
+	// here, and a remembered Play the source has not acted on stays paused.
+	out.ObservedPaused = state.Present && state.Resumable && !out.ObservedPlaying
 	return out
 }
 

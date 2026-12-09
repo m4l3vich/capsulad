@@ -1397,11 +1397,24 @@ message BluetoothMediaState {
   bool direction_playing = 13;
   // True when playback is observed rather than inferred from a command this
   // daemon sent: the source's AVRCP status, the observed transport state, or
-  // this sink's own packet receipts. `direction_playing` stays the Play/Pause
+  // this sink's own packet receipts. An AVRCP status change newer than the
+  // audio being received outranks the receipts, so a pause made on the phone
+  // reads as not playing at once although its last packets still arrive.
+  // `direction_playing` stays the Play/Pause
   // choice (it may come from command memory so a toggle inverts correctly); a
   // now-playing surface uses this field so an acknowledged-but-unobserved Play
   // cannot create a row.
   bool observed_playing = 14;
+  // True when the source is paused with a track it can resume: it is present
+  // and not observed playing, it was observed playing (its AVRCP status or an
+  // active A2DP transport, never a command this daemon sent) during its
+  // current connection, its player still reports a status other than stopped,
+  // and it still publishes track metadata. BLUETOOTH_MEDIA_PLAY resumes it. A
+  // disconnect, a stopped status or lost metadata clears it, and it is never
+  // true together with observed_playing. A now-playing surface shows such a
+  // source as paused; one that is merely connected (never played in this
+  // connection) is neither playing nor paused.
+  bool observed_paused = 15;
 }
 message GetWebUiSecurityRequest {}
 message WebUiSecurityStatus {

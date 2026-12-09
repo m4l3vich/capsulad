@@ -464,9 +464,11 @@ Some peers expose `Device` and `Position` on `MediaPlayer1` but no `Status` or `
 title/artist stay empty: metadata is read only when a source publishes it.
 
 The Web UI "Now playing" panel is fed by the framework, not by a shipped app: while a source is
-connected, the panel lists one framework-owned player (`bluetooth`) built from the public
-`BluetoothMediaService`, with the playback direction the daemon resolved and the source's metadata,
-and its transport buttons call that service's `Command`. No media app is bundled and no app id is
+observed playing, or is paused after playing during its current connection, the panel lists one
+framework-owned player (`bluetooth`) built from the public `BluetoothMediaService`, as playing or
+paused with the source's metadata, and its transport buttons call that service's `Command`. A
+paused row depends on the source keeping its `MediaPlayer1` (with a non-stopped `Status` and its
+`Track`) while paused; a source that removes its player on pause shows no paused row. No media app is bundled and no app id is
 reserved for one. The simulator proves the provider view and command routing; the rendered Overview
 against a physical phone is not observed.
 

@@ -56,6 +56,12 @@ type audioStreamEvidence interface {
 	SetAudioStreamProbe(func(address string) bool)
 }
 
+// audioRunEvidence is implemented by a Bluetooth manager that orders the
+// source's AVRCP status changes against the sink's receiving runs.
+type audioRunEvidence interface {
+	SetAudioRunProbe(func(address string) uint64)
+}
+
 func newSystemMediaController(d *Daemon) *systemMediaController {
 	// An acquired A2DP transport is absent from BlueZ's object tree and some
 	// sources expose a MediaControl1 without any MediaPlayer1.Status. The sink's
@@ -64,6 +70,12 @@ func newSystemMediaController(d *Daemon) *systemMediaController {
 	// source that is already playing (which looks like nothing happened).
 	if evidence, ok := d.bt.(audioStreamEvidence); ok {
 		evidence.SetAudioStreamProbe(d.bluetoothReceivingAudio)
+	}
+	// The receiving run orders the source's own status reports against those
+	// receipts, so a pause made on the phone shows at once even while its last
+	// packets (or silence) still arrive on the open transport.
+	if evidence, ok := d.bt.(audioRunEvidence); ok {
+		evidence.SetAudioRunProbe(d.bluetoothReceiveRun)
 	}
 	return &systemMediaController{
 		d: d, queue: make(chan mediaAction, 8),

@@ -68,10 +68,16 @@ type BlueZ struct {
 	devices   []Device
 	media     MediaState
 	connected map[string]string
-	revision  uint64
-	subs      map[int]chan Event
-	nextID    int
-	closed    bool
+	// played is the per-connection playback latch behind
+	// MediaState.Resumable, keyed by upper-case device address. An entry is
+	// set when a refresh observes the source playing (AVRCP status or an
+	// active transport) and removed when the device is no longer connected,
+	// so it is bounded by the connected set.
+	played   map[string]bool
+	revision uint64
+	subs     map[int]chan Event
+	nextID   int
+	closed   bool
 
 	// policyMu serializes the two dependent user controls and the automatic
 	// re-application after power/restart. incomingConfigured is false until the
@@ -163,6 +169,16 @@ type BlueZ struct {
 	// only; it never becomes published playback state.
 	probeMu          sync.RWMutex
 	audioStreamProbe func(address string) bool
+	// audioRunProbe reports the sink's current receiving run for a device
+	// (0: none). See peerStatusMark.
+	audioRunProbe func(address string) uint64
+
+	// peerStatus records, per connected device (upper-case address), the
+	// source's last MediaPlayer1.Status and the receiving run current when a
+	// refresh saw it change. It orders the peer's own reports against the
+	// sink's receipts; bounded by the connected set. Guarded by peerMu.
+	peerMu     sync.Mutex
+	peerStatus map[string]peerStatusMark
 
 	// registerEndpoint is the org.bluez.Media1.RegisterEndpoint call. Tests
 	// replace it; production always reaches BlueZ.
@@ -873,6 +889,129 @@ func (b *BlueZ) audioStreaming(address string) bool {
 	return probe != nil && probe(address)
 }
 
+// SetAudioRunProbe installs the sink owner's read-only receiving-run number for
+// a device: it changes whenever audio starts again after a silence or on a new
+// stream, and is 0 without receipts. It is recorded when the source's AVRCP
+// status changes, so the peer's report and the receipts can be ordered.
+func (b *BlueZ) SetAudioRunProbe(probe func(address string) uint64) {
+	b.probeMu.Lock()
+	b.audioRunProbe = probe
+	b.probeMu.Unlock()
+}
+
+func (b *BlueZ) audioRun(address string) uint64 {
+	b.probeMu.RLock()
+	probe := b.audioRunProbe
+	b.probeMu.RUnlock()
+	if probe == nil {
+		return 0
+	}
+	return probe(address)
+}
+
+// peerStatusMark is the source's MediaPlayer1.Status as a refresh last saw it.
+// changed is false for the first sight of a device's status (its order against
+// audio already flowing is unknown); otherwise run and receiving are the sink's
+// receiving run and receipt freshness at the refresh that saw the change.
+type peerStatusMark struct {
+	status    string
+	changed   bool
+	run       uint64
+	receiving bool
+}
+
+// notePeerStatus records a change of the displayed source's MediaPlayer1.Status
+// together with the sink's receiving run at that moment. refresh calls it
+// before publishing, after the property-change debounce, so the published
+// state already resolves with it. Entries of devices that are no longer
+// connected are dropped.
+func (b *BlueZ) notePeerStatus(objs map[dbus.ObjectPath]map[string]map[string]dbus.Variant, connected map[string]string, device string) {
+	status := ""
+	if path := findPlayerPath(objs, device); path != "" {
+		status = strProp(objs[path]["org.bluez.MediaPlayer1"], "Status")
+	}
+	var run uint64
+	var receiving bool
+	key := strings.ToUpper(device)
+	b.peerMu.Lock()
+	mark, had := b.peerStatus[key]
+	b.peerMu.Unlock()
+	if device != "" && status != "" && had && mark.status != status {
+		// The probes take the sink's own lock; call them outside peerMu.
+		run, receiving = b.audioRun(device), b.audioStreaming(device)
+	}
+
+	b.peerMu.Lock()
+	defer b.peerMu.Unlock()
+	for addr := range b.peerStatus {
+		live := false
+		for c := range connected {
+			if strings.EqualFold(c, addr) {
+				live = true
+				break
+			}
+		}
+		if !live {
+			delete(b.peerStatus, addr)
+		}
+	}
+	if device == "" {
+		return
+	}
+	switch {
+	case status == "":
+		delete(b.peerStatus, key)
+	case !had:
+		if b.peerStatus == nil {
+			b.peerStatus = make(map[string]peerStatusMark, len(connected))
+		}
+		b.peerStatus[key] = peerStatusMark{status: status}
+	case mark.status != status:
+		b.peerStatus[key] = peerStatusMark{status: status, changed: true, run: run, receiving: receiving}
+	}
+}
+
+// peerStatusOutranksReceipts resolves the source while this sink owns its
+// transport and the source's MediaPlayer1.Status changed after the audio the
+// sink is (or is not) receiving began. It reports ok=false when the receipts
+// alone decide:
+//
+//   - The source reported paused/stopped during the receiving run that is
+//     still current: the packets still arriving are the tail of the paused
+//     track or the silence some sources keep sending, so it is paused. This
+//     is a pause made on the phone itself, published on the status change
+//     rather than when the transport goes idle seconds later.
+//   - The source reported playing and no receiving run has started or lapsed
+//     since: its audio has not arrived yet, so it is playing. A run that
+//     started after the report and has since gone silent is a source that
+//     paused without saying so (the stale "playing" after a Pause): receipts.
+//
+// A status first seen without a change (a source already paused or playing
+// when it connected or the daemon started) is not ordered and never decides.
+func (b *BlueZ) peerStatusOutranksReceipts(playerProps map[string]dbus.Variant, device string, receiving bool) (playing, ok bool) {
+	if playerProps == nil || device == "" {
+		return false, false
+	}
+	status := strProp(playerProps, "Status")
+	b.peerMu.Lock()
+	mark, had := b.peerStatus[strings.ToUpper(device)]
+	b.peerMu.Unlock()
+	if !had || !mark.changed || status == "" || mark.status != status {
+		return false, false
+	}
+	run := b.audioRun(device)
+	if status == "playing" {
+		if !receiving && !mark.receiving && run == mark.run {
+			return true, true
+		}
+		return false, false
+	}
+	if receiving && run != 0 && run == mark.run {
+		return false, true
+	}
+	return false, false
+}
+
 // SetCommandObserver installs a read-only observer for resolved transport
 // commands. The daemon uses it to log the direction and the evidence behind it,
 // and to report an AVRCP call error at Warn. It never changes a command.
@@ -1091,6 +1230,52 @@ func (b *BlueZ) mediaTarget(objs map[dbus.ObjectPath]map[string]map[string]dbus.
 	return mediaTarget{}, false
 }
 
+// settleResumableLocked maintains the per-connection playback latch and derives
+// media.Resumable from it. Evidence that sets the latch is the peer's own: its
+// AVRCP status saying playing, or an active A2DP transport for the device. A
+// command this daemon sent never sets it. A device that is no longer connected
+// loses its entry, so reconnecting starts a new session. The source is
+// resumable only while it still publishes a MediaPlayer1 whose status is
+// neither stopped nor error and still carries track metadata. Callers hold
+// b.mu.
+func (b *BlueZ) settleResumableLocked(objs map[dbus.ObjectPath]map[string]map[string]dbus.Variant, connected map[string]string, media *MediaState) {
+	live := make(map[string]bool, len(connected))
+	for addr := range connected {
+		live[strings.ToUpper(addr)] = true
+	}
+	for addr := range b.played {
+		if !live[addr] {
+			delete(b.played, addr)
+		}
+	}
+	media.Resumable = false
+	if !media.Present || media.DeviceAddress == "" {
+		return
+	}
+	key := strings.ToUpper(media.DeviceAddress)
+	if !live[key] {
+		return
+	}
+	if media.Playing || transportPlaying(objs, media.DeviceAddress) {
+		if b.played == nil {
+			b.played = make(map[string]bool, len(live))
+		}
+		b.played[key] = true
+	}
+	if !b.played[key] || !media.hasTrack() {
+		return
+	}
+	path, props := findPlayer(objs)
+	if path == "" {
+		return
+	}
+	switch strProp(props, "Status") {
+	case "", "stopped", "error":
+		return
+	}
+	media.Resumable = true
+}
+
 // playingFor resolves playback direction from the strongest evidence available
 // and names it. It is the single resolver both consumers use: mediaTarget for a
 // toggle, and PlaybackDirection for a published playback state, so a consumer
@@ -1115,8 +1300,19 @@ func (b *BlueZ) playingFor(objs map[dbus.ObjectPath]map[string]map[string]dbus.V
 		// the opposite. This is the inversion, not a repetition of the cache.
 		return method == "Play", EvidenceMemory
 	}
+	return b.observedPlayingFor(objs, playerProps, device)
+}
+
+// observedPlayingFor is playingFor without command memory: the peer's and the
+// sink's own evidence only. PlaybackDirection uses it to tell whether a Play
+// this daemon remembers has already been acted on.
+func (b *BlueZ) observedPlayingFor(objs map[dbus.ObjectPath]map[string]map[string]dbus.Variant, playerProps map[string]dbus.Variant, device string) (bool, string) {
 	if b.ownsA2DPTransportFor(objs, device) {
-		return b.audioStreaming(device), EvidenceReceipt
+		receiving := b.audioStreaming(device)
+		if playing, ok := b.peerStatusOutranksReceipts(playerProps, device, receiving); ok {
+			return playing, EvidenceStatus
+		}
+		return receiving, EvidenceReceipt
 	}
 	if playerProps != nil {
 		if status := strProp(playerProps, "Status"); status != "" {
@@ -1147,9 +1343,14 @@ func (b *BlueZ) PlaybackDirection(ctx context.Context) (Direction, error) {
 	if err != nil {
 		return Direction{}, err
 	}
+	return b.directionFrom(objs), nil
+}
+
+// directionFrom is PlaybackDirection over one object-tree read.
+func (b *BlueZ) directionFrom(objs map[dbus.ObjectPath]map[string]map[string]dbus.Variant) Direction {
 	media := mediaFrom(objs)
 	if !media.Present {
-		return Direction{}, nil
+		return Direction{}
 	}
 	// Mirror mediaTarget: a MediaPlayer1 exists for this source on the player
 	// path, so its status is read; the MediaControl1 path has none.
@@ -1158,7 +1359,13 @@ func (b *BlueZ) PlaybackDirection(ctx context.Context) (Direction, error) {
 		playerProps = objs[path]["org.bluez.MediaPlayer1"]
 	}
 	playing, evidence := b.playingFor(objs, playerProps, media.DeviceAddress)
-	return Direction{Present: true, Playing: playing, Evidence: evidence}, nil
+	direction := Direction{Present: true, Playing: playing, Evidence: evidence}
+	if playing && evidence == EvidenceMemory {
+		// A remembered Play keeps the next toggle a Pause, but whether the
+		// source has started is the peer's evidence, not the memory.
+		direction.Confirmed, _ = b.observedPlayingFor(objs, playerProps, media.DeviceAddress)
+	}
+	return direction
 }
 
 // --- A2DP repair -------------------------------------------------------------
@@ -1324,6 +1531,17 @@ func (b *BlueZ) refresh(ctx context.Context) error {
 		status.Detail = joinDetail(status.Detail, detail)
 	}
 
+	// Before any event below is published: a subscriber resolves the source's
+	// direction as soon as it receives the change. Outside b.mu, because it
+	// asks the sink owner's probes.
+	connectedNow := map[string]string{}
+	for _, d := range devices {
+		if d.Connected {
+			connectedNow[d.Address] = d.Name
+		}
+	}
+	b.notePeerStatus(objs, connectedNow, media.DeviceAddress)
+
 	b.mu.Lock()
 	b.adapter = adapterPath
 	b.status = status
@@ -1346,6 +1564,7 @@ func (b *BlueZ) refresh(ctx context.Context) error {
 		}
 	}
 	b.connected = nextConnected
+	b.settleResumableLocked(objs, nextConnected, &media)
 
 	if prevStatus.Present != status.Present || prevStatus.Powered != status.Powered ||
 		prevStatus.Discoverable != status.Discoverable || prevStatus.Name != status.Name ||
@@ -2186,6 +2405,7 @@ func controlMethod(cmd Command, playing bool) string {
 func mediaChanged(prev, next MediaState) bool {
 	return prev.Present != next.Present ||
 		prev.Playing != next.Playing ||
+		prev.Resumable != next.Resumable ||
 		prev.DeviceAddress != next.DeviceAddress ||
 		prev.DeviceName != next.DeviceName ||
 		prev.Title != next.Title ||

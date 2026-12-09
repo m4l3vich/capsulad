@@ -817,7 +817,11 @@ func (s *Server) logsTail(ctx context.Context, appID string, limit int) []logbus
 }
 
 func (s *Server) mediaProviders(ctx context.Context, apps []*frameworkv1.InstalledApplication, running map[string]bool, assistant bool) ([]*webv1.MediaProviderView, error) {
-	var out []*webv1.MediaProviderView
+	type ranked struct {
+		view *webv1.MediaProviderView
+		rank int
+	}
+	var out []ranked
 	for _, a := range apps {
 		if !providesMedia(a) || !running[a.GetAppId()] {
 			continue
@@ -825,16 +829,19 @@ func (s *Server) mediaProviders(ctx context.Context, apps []*frameworkv1.Install
 		players, err := s.listPlayers(ctx, a.GetAppId())
 		if err != nil {
 			// The overview is Now Playing, not provider discovery: a provider
-			// whose players cannot be read has no observed playing player to
-			// show, and an error row would be a card for a state the user
-			// cannot act on. Discovery keeps reporting the provider.
+			// whose players cannot be read has no observed player to show, and
+			// an error row would be a card for a state the user cannot act on.
+			// Discovery keeps reporting the provider.
 			continue
 		}
 		provider := &webv1.MediaProviderView{AppId: a.GetAppId(), Name: a.GetDisplayName()}
+		rank := 0
 		for _, p := range players {
-			if p.GetPlaybackState() != mediav1.PlaybackState_PLAYBACK_PLAYING {
+			playerRank, ok := nowPlayingRank(p)
+			if !ok {
 				continue
 			}
+			rank = max(rank, playerRank)
 			player := &webv1.MediaPlayerView{
 				PlayerId: p.GetPlayerId(), PlaybackState: p.GetPlaybackState().String(),
 				SupportedActions: mediaActions(p.GetSupportedActions()),
@@ -849,24 +856,69 @@ func (s *Server) mediaProviders(ctx context.Context, apps []*frameworkv1.Install
 			}
 			provider.Players = append(provider.Players, player)
 		}
-		// A playing sibling keeps the provider in the projection; an idle,
-		// paused or stopped-only provider is omitted rather than shown empty.
+		// A provider with no playing, buffering or resumable paused player
+		// (idle, stopped, or paused without a Play action) is omitted rather
+		// than shown empty.
 		if len(provider.Players) == 0 {
 			continue
 		}
-		out = append(out, provider)
+		out = append(out, ranked{view: provider, rank: rank})
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].GetAppId() < out[j].GetAppId() })
 	// The connected Bluetooth source is a framework-owned provider, not an app:
 	// no manifest, no run, no app id. It comes from the public
-	// BluetoothMediaService on this socket and is appended after the application
-	// providers, so a running player stays the default view. It appears only
-	// while playback is actually observed; a connected but idle, paused or
-	// stopped source is provider discovery, not Now Playing, and adds no row.
+	// BluetoothMediaService on this socket while it is observed playing or
+	// paused-and-resumable; a connected but idle or stopped source is provider
+	// discovery, not Now Playing, and adds no row.
 	if provider := s.frameworkMediaProvider(ctx, assistant); provider != nil {
-		out = append(out, provider)
+		out = append(out, ranked{view: provider, rank: bluetoothNowPlayingRank})
 	}
-	return out, nil
+	// The card shows the first provider by default, so the order is the
+	// physical circle key's target priority: a provider with a playing player,
+	// then one with a paused player, then the Bluetooth source, then one that is
+	// only buffering. Ties keep application-id order.
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].rank != out[j].rank {
+			return out[i].rank > out[j].rank
+		}
+		return out[i].view.GetAppId() < out[j].view.GetAppId()
+	})
+	views := make([]*webv1.MediaProviderView, 0, len(out))
+	for _, r := range out {
+		views = append(views, r.view)
+	}
+	return views, nil
+}
+
+// Now Playing ranks. They mirror the system media controller's candidate
+// ranks (internal/daemon/media_control.go): an application player that is
+// playing (3) or paused (2) is the circle key's target before the Bluetooth
+// source, and any other application state (1) comes after it.
+const (
+	nowPlayingRankPlaying   = 3
+	nowPlayingRankPaused    = 2
+	bluetoothNowPlayingRank = 1
+	nowPlayingRankBuffering = 0
+)
+
+// nowPlayingRank decides whether an application player is a Now Playing row
+// and how it orders. Playing and buffering (a started play still waiting for
+// audio, for example a radio re-dialling after Play) are rows; a paused player
+// is a row only while it advertises MEDIA_PLAY, because the card's control for
+// it is Play. Stopped and unspecified players are discovery, not Now Playing.
+func nowPlayingRank(p *mediav1.PlayerStatus) (int, bool) {
+	switch p.GetPlaybackState() {
+	case mediav1.PlaybackState_PLAYBACK_PLAYING:
+		return nowPlayingRankPlaying, true
+	case mediav1.PlaybackState_PLAYBACK_BUFFERING:
+		return nowPlayingRankBuffering, true
+	case mediav1.PlaybackState_PLAYBACK_PAUSED:
+		for _, action := range p.GetSupportedActions() {
+			if action == mediav1.MediaAction_MEDIA_PLAY {
+				return nowPlayingRankPaused, true
+			}
+		}
+	}
+	return 0, false
 }
 
 func providesMedia(a *frameworkv1.InstalledApplication) bool {

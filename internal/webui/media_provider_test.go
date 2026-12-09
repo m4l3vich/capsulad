@@ -214,15 +214,22 @@ func waitOverview(t *testing.T, conn *wsTestConn, check func(*webv1.OverviewView
 	}
 }
 
-// TestOverviewNowPlayingKeepsOnlyPlayingPlayers is the projection regression:
-// a paused sibling and a stopped provider must not become rows, while a
-// playing sibling stays visible. The last transition to paused leaves the
-// overview with no media at all.
-func TestOverviewNowPlayingKeepsOnlyPlayingPlayers(t *testing.T) {
+// TestOverviewNowPlayingKeepsResumablePausedPlayers is the projection rule for
+// application providers: playing and buffering players are rows, a paused
+// player is a row while it advertises PLAY (the card's control for it), and a
+// stopped player or a paused one that cannot be resumed is not. Each row
+// carries its own playback state, so the card shows paused as paused. When the
+// last row stops the provider leaves the overview.
+func TestOverviewNowPlayingKeepsResumablePausedPlayers(t *testing.T) {
 	env := newTestEnv(t)
+	unresumable := mediaPlayer("unresumable", mediav1.PlaybackState_PLAYBACK_PAUSED, "Cannot resume")
+	unresumable.SupportedActions = []mediav1.MediaAction{mediav1.MediaAction_MEDIA_PAUSE}
 	env.back.setMediaPlayers("org.example.player",
 		mediaPlayer("paused", mediav1.PlaybackState_PLAYBACK_PAUSED, "Paused track"),
 		mediaPlayer("playing", mediav1.PlaybackState_PLAYBACK_PLAYING, "Playing track"),
+		mediaPlayer("buffering", mediav1.PlaybackState_PLAYBACK_BUFFERING, "Buffering track"),
+		mediaPlayer("stopped", mediav1.PlaybackState_PLAYBACK_STOPPED, "Stopped track"),
+		unresumable,
 	)
 	conn, _, _ := connectSession(t, env)
 
@@ -230,26 +237,33 @@ func TestOverviewNowPlayingKeepsOnlyPlayingPlayers(t *testing.T) {
 		SnapshotRequest: &webv1.SnapshotRequest{Topic: webv1.Topic_TOPIC_OVERVIEW},
 	}})
 	overview := conn.waitSnapshot(t, 80).GetOverview()
-	if len(overview.GetProviders()) != 1 {
-		t.Fatalf("providers = %v, want the one provider with a playing player", overview.GetProviders())
+	if len(overview.GetProviders()) != 1 || overview.GetProviders()[0].GetAppId() != "org.example.player" {
+		t.Fatalf("providers = %v, want the one provider", overview.GetProviders())
 	}
-	provider := overview.GetProviders()[0]
-	if provider.GetAppId() != "org.example.player" {
-		t.Fatalf("provider = %v", provider)
+	got := map[string]string{}
+	for _, player := range overview.GetProviders()[0].GetPlayers() {
+		got[player.GetPlayerId()] = player.GetPlaybackState()
 	}
-	players := provider.GetPlayers()
-	if len(players) != 1 || players[0].GetPlayerId() != "playing" ||
-		players[0].GetPlaybackState() != "PLAYBACK_PLAYING" {
-		t.Fatalf("players = %v, want only the playing sibling", players)
+	want := map[string]string{
+		"paused": "PLAYBACK_PAUSED", "playing": "PLAYBACK_PLAYING", "buffering": "PLAYBACK_BUFFERING",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("rows = %v, want %v", got, want)
+	}
+	for id, state := range want {
+		if got[id] != state {
+			t.Fatalf("rows = %v, want %v", got, want)
+		}
 	}
 	raw, err := proto.Marshal(overview)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if bytes.Contains(raw, []byte("Paused track")) {
-		t.Fatalf("overview carries a paused player: %q", raw)
+	if bytes.Contains(raw, []byte("Stopped track")) || bytes.Contains(raw, []byte("Cannot resume")) {
+		t.Fatalf("overview carries a stopped or unresumable player: %q", raw)
 	}
 
+	// Everything paused: the paused rows keep the provider on the card.
 	env.back.setMediaPlayers("org.example.player",
 		mediaPlayer("paused", mediav1.PlaybackState_PLAYBACK_PAUSED, "Paused track"),
 		mediaPlayer("playing", mediav1.PlaybackState_PLAYBACK_PAUSED, "Playing track"),
@@ -258,8 +272,20 @@ func TestOverviewNowPlayingKeepsOnlyPlayingPlayers(t *testing.T) {
 		SnapshotRequest: &webv1.SnapshotRequest{Topic: webv1.Topic_TOPIC_OVERVIEW},
 	}})
 	overview = conn.waitSnapshot(t, 81).GetOverview()
+	if len(overview.GetProviders()) != 1 || len(overview.GetProviders()[0].GetPlayers()) != 2 {
+		t.Fatalf("providers = %v, want both paused players kept", overview.GetProviders())
+	}
+
+	// Everything stopped: nothing to resume, nothing on the card.
+	env.back.setMediaPlayers("org.example.player",
+		mediaPlayer("paused", mediav1.PlaybackState_PLAYBACK_STOPPED, "Paused track"),
+	)
+	conn.send(&webv1.ClientFrame{RequestId: 82, Body: &webv1.ClientFrame_SnapshotRequest{
+		SnapshotRequest: &webv1.SnapshotRequest{Topic: webv1.Topic_TOPIC_OVERVIEW},
+	}})
+	overview = conn.waitSnapshot(t, 82).GetOverview()
 	if len(overview.GetProviders()) != 0 {
-		t.Fatalf("providers = %v, want none after the final player paused", overview.GetProviders())
+		t.Fatalf("providers = %v, want none after the player stopped", overview.GetProviders())
 	}
 }
 
@@ -330,9 +356,9 @@ func TestOverviewNowPlayingShowsObservedBluetoothPlayback(t *testing.T) {
 
 // TestOverviewNowPlayingFollowsProviderPlayback covers the dev-media flow and
 // the radio/AirPlay lifecycle: a READY provider with no playing player is
-// absent, starts playing outside the browser, then disappears again when it
-// pauses. The WatchPlayers feed is the only trigger; no polling rebuilds the
-// page.
+// absent, starts playing outside the browser, stays as paused when it pauses,
+// stays through buffering when it resumes, and disappears when it stops. The
+// WatchPlayers feed is the only trigger; no polling rebuilds the page.
 func TestOverviewNowPlayingFollowsProviderPlayback(t *testing.T) {
 	env := newTestEnv(t)
 	env.back.setMediaPlayers("org.example.player",
@@ -357,16 +383,38 @@ func TestOverviewNowPlayingFollowsProviderPlayback(t *testing.T) {
 		t.Fatalf("live player title = %q, want Aurora", title)
 	}
 
+	// Paused: the row stays, as paused, with its title.
 	env.back.setMediaPlayers("org.example.player",
 		mediaPlayer("local.player", mediav1.PlaybackState_PLAYBACK_PAUSED, "Aurora"))
+	waitOverview(t, conn, func(overview *webv1.OverviewView) bool {
+		provider := overviewProvider(overview, webv1.MediaProviderKind_MEDIA_PROVIDER_KIND_APP)
+		return provider != nil && len(provider.GetPlayers()) == 1 &&
+			provider.GetPlayers()[0].GetPlaybackState() == "PLAYBACK_PAUSED" &&
+			provider.GetPlayers()[0].GetTitle() == "Aurora"
+	})
+
+	// Play resumes through buffering without the row disappearing.
+	env.back.setMediaPlayers("org.example.player",
+		mediaPlayer("local.player", mediav1.PlaybackState_PLAYBACK_BUFFERING, "Aurora"))
+	waitOverview(t, conn, func(overview *webv1.OverviewView) bool {
+		provider := overviewProvider(overview, webv1.MediaProviderKind_MEDIA_PROVIDER_KIND_APP)
+		return provider != nil && len(provider.GetPlayers()) == 1 &&
+			provider.GetPlayers()[0].GetPlaybackState() == "PLAYBACK_BUFFERING"
+	})
+
+	// Stopped: the row goes away.
+	env.back.setMediaPlayers("org.example.player",
+		mediaPlayer("local.player", mediav1.PlaybackState_PLAYBACK_STOPPED, "Aurora"))
 	waitOverview(t, conn, func(overview *webv1.OverviewView) bool {
 		return len(overview.GetProviders()) == 0
 	})
 }
 
 // TestOverviewNowPlayingFollowsBluetoothPlayback covers the source transition
-// without a browser command: a phone starts and stops playing while the
-// Overview is open.
+// without a browser command: a phone that is connected but not resumable (it
+// never played in this connection) has no row, starts playing while the
+// Overview is open, and its row goes away when it stops (neither observed
+// playing nor paused-and-resumable).
 func TestOverviewNowPlayingFollowsBluetoothPlayback(t *testing.T) {
 	env := newTestEnv(t)
 	env.back.setMediaPlayers("org.example.player",

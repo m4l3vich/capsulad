@@ -242,8 +242,10 @@ func mcpStateTool() mcpTool {
 	}
 	tool := readTool("get_state", websecurity.ScopeOperator,
 		"Read one live snapshot the Web UI subscribes to. Topics: overview (device, audio, apps, runs, "+
-			"and the Now Playing media projection: only players that report PLAYBACK_PLAYING, with "+
-			"idle/paused/stopped providers omitted), settings, application (needs app_id), diagnostics "+
+			"and the Now Playing media projection: players that are PLAYBACK_PLAYING or PLAYBACK_BUFFERING, "+
+			"or PLAYBACK_PAUSED and resumable with PLAY, each with its playback_state; idle, stopped and "+
+			"never-played providers are omitted, first provider is the circle key's target), settings, "+
+			"application (needs app_id), diagnostics "+
 			"(logs and metrics), wakeword, access (the listener/credential status and the API-key list "+
 			"with its scopes) and wifi. Use this to observe state that a mutation streams to the Web UI, "+
 			"for example wakeword training progress.",
@@ -252,7 +254,8 @@ func mcpStateTool() mcpTool {
 	assistantSchema["if"] = map[string]any{"properties": map[string]any{"topic": map[string]any{"const": "application"}}}
 	assistantSchema["then"] = map[string]any{"required": []string{"app_id"}}
 	variant := readTool(tool.Name, websecurity.ScopeAssistant,
-		"Read limited speaker state. overview lists installed apps, runs, volume and playing media; "+
+		"Read limited speaker state. overview lists installed apps, runs, volume and the playing or "+
+			"resumable paused media (see each player's playback_state); "+
 			"settings shows the speaker settings and their revision; application (requires app_id) shows app identity, "+
 			"runs and controls state for the built-in clock or ring.",
 		assistantSchema, mcpStateHandler(true))

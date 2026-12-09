@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc"
@@ -399,6 +400,10 @@ type Daemon struct {
 	btStreamGen      uint64
 	btStreamStart    bool
 	btStreamAgain    *btAcquireRequest
+	// btReceiveRuns numbers receiving runs across every A2DP stream: a run
+	// starts with the first packet after a silence longer than the receipt
+	// grace (or a new stream). See bluetoothReceiveRun.
+	btReceiveRuns atomic.Uint64
 
 	touchActivation string
 	touchAssistant  string

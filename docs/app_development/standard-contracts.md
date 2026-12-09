@@ -269,19 +269,29 @@ connected phone has no media app at all.
 The connected Bluetooth source is still visible and controllable without one. The framework's
 own `BluetoothMediaService` (see [services.md](services.md#bluetoothmediaservice)) is the data
 and command path: the Web UI "Now playing" panel lists the source as a framework-owned provider
-only while playback is observed (one player `bluetooth`), and its
+(one player `bluetooth`) while playback is observed, and as paused while the service reports it
+`observed_paused`, and its
 PLAY/PAUSE/SKIP_NEXT/SKIP_PREVIOUS buttons call that service, while the physical circle key and
 swipes use it directly whenever no standard player is playing or paused. Framework and
 application providers coexist; consumers discover every running application provider through
 `AppInterfaceService` and choose among the players they expose.
 
 "Now playing" is a projection, not provider discovery. The Web UI overview and the MCP
-`get_state` overview snapshot include only players that report `PLAYBACK_PLAYING`, and omit a
-provider that has none; a connected but idle, paused or stopped Bluetooth source, an installed
-media app with no ready run, and a provider whose players cannot be read add no row and no error
-card. This filtering does not change discovery or control: `ListPlayers`, `WatchPlayers`,
+`get_state` overview snapshot include a player that reports `PLAYBACK_PLAYING` or
+`PLAYBACK_BUFFERING`, and one that reports `PLAYBACK_PAUSED` while it lists `MEDIA_PLAY` in
+`supported_actions` — the consumer's control for a paused row is Play, which it sends as this
+contract's `Play`. Each row keeps the provider's `playback_state`, title and position, so a
+provider that reports a frozen `position_ms` while paused gets a frozen bar. A provider that has
+none of these is omitted; a `PLAYBACK_STOPPED` player, a paused one without `MEDIA_PLAY`, a
+connected Bluetooth source that has not played in its current connection or is stopped, an
+installed media app with no ready run, and a provider whose players cannot be read add no row and
+no error card. A provider therefore controls whether its paused player stays on the card: report
+`PLAYBACK_PAUSED` with `MEDIA_PLAY` while `Play` can resume it, and `PLAYBACK_STOPPED` (or remove
+the player) when it cannot. Providers are ordered like the physical circle key's targets (a
+playing player, then a paused one, then the Bluetooth source, then any other state). This filtering
+does not change discovery or control: `ListPlayers`, `WatchPlayers`,
 `AppInterfaceService.ListInterfaces`, `capsulad-cli media list` and the MCP `media_command` tool
-still report and address idle or paused providers, and the physical circle key falls back to
+still report and address idle or stopped providers, and the physical circle key falls back to
 `BluetoothMediaService` exactly as before.
 
 A provider is not required to be resident. An installed media app may end its run when it has

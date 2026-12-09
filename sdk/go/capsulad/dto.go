@@ -259,4 +259,10 @@ type BluetoothMediaState struct {
 	// surface should use this field; DirectionPlaying stays the Play/Pause
 	// choice so a toggle cannot invert relative to the last command.
 	ObservedPlaying bool `json:"observedPlaying,omitempty"`
+	// ObservedPaused is true when the source is paused with a track it can
+	// resume: not observed playing, observed playing earlier in its current
+	// connection, not stopped, and still publishing track metadata. Play
+	// resumes it. It is never true together with ObservedPlaying; a source
+	// that merely connected is neither.
+	ObservedPaused bool `json:"observedPaused,omitempty"`
 }

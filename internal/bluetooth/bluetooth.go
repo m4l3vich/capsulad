@@ -173,6 +173,13 @@ type Direction struct {
 	Present  bool
 	Playing  bool
 	Evidence string
+	// Confirmed is set only for a Playing direction that came from command
+	// memory: the source's own evidence (receipts, AVRCP status, transport
+	// state) already agrees that it is playing, so the Play this daemon sent
+	// has been acted on. Memory alone is never observed playback; memory plus
+	// agreeing peer evidence is, without waiting for the memory window to
+	// expire (an expiry publishes no event of its own).
+	Confirmed bool
 }
 
 // DirectionResolver is optionally implemented by a manager that can resolve the
@@ -237,6 +244,20 @@ type MediaState struct {
 	PositionMS    uint64
 	Revision      uint64
 	Detail        string
+	// Resumable reports that the displayed source holds a track it can resume:
+	// it was observed playing (AVRCP status or an active A2DP transport, never
+	// a command this daemon sent) at some point during its current
+	// connection, it still publishes track metadata, and its player does not
+	// report stopped. A Resumable source that is not playing is paused, and
+	// Play resumes it. The latch belongs to one connection: a disconnect
+	// clears it, so a phone that connects already paused with the previous
+	// session's metadata is not resumable until it plays again.
+	Resumable bool
+}
+
+// hasTrack reports whether the source publishes any track metadata.
+func (m MediaState) hasTrack() bool {
+	return m.Title != "" || m.Artist != "" || m.Album != ""
 }
 
 // Command is one AVRCP transport command.
@@ -442,6 +463,31 @@ type Memory struct {
 	// Next/Previous keep their historical no-op behavior by default.
 	playlist []string
 	track    int
+
+	// played is the per-connection "observed playing" latch for the displayed
+	// source (playedDevice); stopped models a player that reports stopped.
+	// Together they derive MediaState.Resumable exactly as the BlueZ manager
+	// does, so simulator and host tests exercise the same projection rule.
+	played       bool
+	playedDevice string
+	stopped      bool
+}
+
+// settleResumableLocked recomputes the displayed source's Resumable latch
+// after any change of m.media. Callers hold m.mu.
+func (m *Memory) settleResumableLocked() {
+	if !m.media.Present {
+		m.played, m.playedDevice, m.stopped = false, "", false
+		m.media.Resumable = false
+		return
+	}
+	if !strings.EqualFold(m.playedDevice, m.media.DeviceAddress) {
+		m.played, m.playedDevice = false, m.media.DeviceAddress
+	}
+	if m.media.Playing {
+		m.played, m.stopped = true, false
+	}
+	m.media.Resumable = m.played && !m.stopped && m.media.hasTrack()
 }
 
 // NewMemory returns a powered simulator adapter with no devices. Incoming
@@ -634,6 +680,7 @@ func (m *Memory) Command(_ context.Context, cmd Command) error {
 		m.mu.Unlock()
 		return ErrUnsupported
 	}
+	m.settleResumableLocked()
 	m.revision++
 	m.media.Revision = m.revision
 	event := Event{Kind: EventMedia, Media: m.media}
@@ -738,6 +785,11 @@ func (m *Memory) SimulateConnect(dev Device, media MediaState) {
 	m.revision++
 	media.Revision = m.revision
 	m.media = media
+	// A (re)connect starts a new connection: nothing has been observed
+	// playing on it yet.
+	m.played, m.playedDevice, m.stopped = false, dev.Address, false
+	m.settleResumableLocked()
+	media = m.media
 	m.playlist = nil
 	m.track = 0
 	m.hasVolume = true
@@ -781,6 +833,7 @@ func (m *Memory) SimulateDisconnect(address string) {
 		m.playlist = nil
 		m.track = 0
 	}
+	m.settleResumableLocked()
 	m.hasVolume = false
 	m.volume = 0
 	m.revision++
@@ -820,6 +873,7 @@ func (m *Memory) SetPlaylist(titles []string) {
 		m.media.Title = m.playlist[0]
 		m.media.PositionMS = 0
 	}
+	m.settleResumableLocked()
 	m.revision++
 	m.media.Revision = m.revision
 	event := Event{Kind: EventMedia, Media: m.media}
@@ -844,7 +898,31 @@ func (m *Memory) SetMedia(media MediaState) {
 	m.revision++
 	media.Revision = m.revision
 	m.media = media
+	// A replaced state for the same source keeps its connection's latch; the
+	// caller's Resumable is derived, not taken as given.
+	m.stopped = false
+	m.settleResumableLocked()
+	media = m.media
 	event := Event{Kind: EventMedia, Media: media}
+	m.mu.Unlock()
+	m.broadcast(event)
+}
+
+// SimulateStop models a source whose player reports stopped (not paused): it
+// is not playing and has nothing to resume, so it is not Resumable even after
+// it played. A later Play (or a state that is playing) clears it.
+func (m *Memory) SimulateStop() {
+	m.mu.Lock()
+	if !m.media.Present {
+		m.mu.Unlock()
+		return
+	}
+	m.media.Playing = false
+	m.stopped = true
+	m.settleResumableLocked()
+	m.revision++
+	m.media.Revision = m.revision
+	event := Event{Kind: EventMedia, Media: m.media}
 	m.mu.Unlock()
 	m.broadcast(event)
 }

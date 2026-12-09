@@ -302,15 +302,19 @@ feedback.
   no app id is reserved for one: when no media app is playing or paused — the normal case for a
   connected phone — the circle key and swipes drive the source through that public service, and the
   Web UI "Now playing" panel lists the same source from the same service as a framework-owned
-  provider with its PLAY/PAUSE/SKIP buttons mapped onto the same commands. That panel is a strict
-  now-playing projection rather than provider discovery: it lists only players that report
-  `PLAYBACK_PLAYING`, and for the framework source only while playback is *observed* — the peer's
-  own status, transport packet receipts or transport state, never this daemon's command memory, so
-  an acknowledged Play the peer did not act on cannot create a row. A connected but idle, paused or
-  stopped source therefore adds no row and no error card, while the physical key and the swipes
-  still drive it, and so does `BluetoothMediaService.GetState`/`Command` directly — from a
-  framework client on the socket or from the MCP `media_command` tool, neither of which needs a
-  panel row. Its transport buttons return to the panel as soon as playback is observed again.
+  provider with its PLAY/PAUSE/SKIP buttons mapped onto the same commands. That panel is a
+  now-playing projection rather than provider discovery (see **Web UI now playing**): the framework
+  source is a row while playback is *observed* — the peer's own status, transport packet receipts or
+  transport state, never this daemon's command memory alone — and, as a paused row with Play, while
+  it is `observed_paused`: it was observed playing during its current connection, its AVRCP player
+  still reports a status other than stopped, and it still carries its track. A Play this daemon sent
+  becomes observed playback as soon as the peer's own evidence agrees, so a resume from the panel
+  flips the row on the phone's first report rather than after the two-second memory window; a Play
+  the peer ignores leaves the row paused. A source that merely connected (even one that still
+  reports the previous session's track) or is stopped adds no row and no error card, while the
+  physical key and the swipes still drive it, and so does `BluetoothMediaService.GetState`/`Command`
+  directly — from a framework client on the socket or from the MCP `media_command` tool, neither of
+  which needs a panel row.
   Bluetooth uses
   only public BlueZ interfaces and the advertised device; a source without `MediaPlayer1` is driven
   through its public `MediaControl1`. A toggle's direction comes from the strongest available
@@ -318,7 +322,12 @@ feedback.
   toggle inverts it, because the peer's notification has not arrived yet), then — while this daemon
   owns the acquired A2DP transport and that transport is still present and `active` — the sink's own
   500 ms packet-receipt freshness (a fresh receipt is playing, no receipt while the transport is
-  owned is paused), then `MediaPlayer1.Status`, then
+  owned is paused) — except that a change of the source's own `MediaPlayer1.Status` is ordered
+  against the sink's receiving runs (a run starts when packets resume after more than 500 ms of
+  silence, or on a new stream): a pause the source reports during the run still being received
+  is paused, although its tail or the silence some phones keep sending still arrives and the
+  transport stays `active` for seconds; a `playing` it reports before any audio has arrived since
+  is playing; a run that starts after the report outranks it — then `MediaPlayer1.Status`, then
   the A2DP transport `active` state, then receipts again. Explicit Play/Pause/Next/Previous never
   consult that memory. The direction and the evidence (`memory|receipt|status|transport`) are logged
   at Debug; a failed AVRCP call is logged at Warn. That evidence is read-only, per connection, reset
@@ -469,24 +478,44 @@ feedback.
   has no app-visible side effect. A package without a guide is reported as having no guide, and an
   unreadable one (wrong file type, over 64 KiB, invalid UTF-8, empty) is reported separately
   without blocking install, launch or the rest of the page.
-- **Web UI now playing.** The Overview media card is a strict projection: only players reporting
-  `PLAYBACK_PLAYING` are listed, and a provider with none is omitted entirely, so an idle, paused
-  or unreadable provider never renders a row the user cannot act on and never an error card. It is
-  a display policy, not a change to discovery or control: the Overview app list still shows a
-  stopped or paused app with its launch control and its declared actions; a READY but idle or
-  paused provider is still reported and addressable through
-  `capsulad-cli media list`, `AppInterfaceService` and `ListPlayers`/`WatchPlayers`; and the
-  Bluetooth source stays readable and commandable through
-  `BluetoothMediaService.GetState`/`Command`, which need no panel row. A provider with no ready
-  run is not routable at all, which is a discovery fact, not this filtering. With nothing
-  playing the card says so. The card converges without
-  polling or reload: the daemon follows each READY media provider's `WatchPlayers` stream and
+- **Web UI now playing.** The Overview media card is a projection of current media, not provider
+  discovery. *Rows:* an application player that is `PLAYBACK_PLAYING` or `PLAYBACK_BUFFERING` (a
+  started Play still waiting for audio, so a resume does not blank the card); one that is
+  `PLAYBACK_PAUSED` and advertises `MEDIA_PLAY`; and the Bluetooth source while
+  `observed_playing` or `observed_paused` (above). Each row carries its own `playback_state`. A
+  stopped player, a paused one without Play, a phone that only connected, a provider whose players
+  cannot be read and an installed app without a ready run add no row and never an error card; a
+  provider with no row is omitted. *Feedback:* a playing or buffering row offers Pause (buffering
+  also shows a spinner by the time), a paused row offers Play and shows the position it paused at —
+  the overview is rebuilt only on visible changes, never on position ticks, so a paused bar does not
+  advance (the browser does not extrapolate the position; each rebuild shows the source's reported
+  position). A pause or resume made on the source itself is such a change: for a Bluetooth phone the
+  row turns paused on its `MediaPlayer1.Status` change, not when its transport goes idle seconds
+  later (see the evidence order under **Media control**). *Ownership and interruption:* Play/Pause are the provider's `MediaPlayerService` command
+  or `BluetoothMediaService.Command`; the card is never optimistic. After an accepted Play on a
+  paused row the row stays paused and its Play control shows a pending spinner until the overview
+  shows the row playing or buffering, the row leaves the card, Pause is pressed, or 10 s pass — then
+  the pending state ends with a warning toast and the row is simply paused again (a generation guard
+  keeps an old deadline from ending a newer press). *Dismissal:* a paused row goes away when its
+  source stops, disconnects or exits (for an app, when its run ends — the radio's one-minute pause
+  hold), or loses its track; there is no separate timeout, so a phone that stays connected and
+  paused keeps its card. *Which row is current:* the card shows the first provider, ordered by the
+  circle key's own target priority — an app with a playing player, then an app with a paused
+  player, then the Bluetooth source, then an app that is only buffering — so the card's default row
+  and the key agree; the provider badge still switches to another row. It is a display policy, not
+  a change to discovery or control: the Overview app list still shows a stopped or paused app with
+  its launch control and its declared actions; a READY but idle provider is still reported and
+  addressable through `capsulad-cli media list`, `AppInterfaceService` and
+  `ListPlayers`/`WatchPlayers`; and the Bluetooth source stays readable and commandable through
+  `BluetoothMediaService.GetState`/`Command`, which need no panel row. With nothing playing or
+  paused the card says "Nothing is playing." The card converges without polling or reload: the
+  daemon follows each READY media provider's `WatchPlayers` stream and
   `BluetoothMediaService.WatchState`, renewing a feed below the app bus's own call bound and
-  rebuilding the whole authoritative overview on an observed change, so a provider that starts
-  from stopped appears in an already-open page and the row disappears when playback stops. Feeds
-  exist only for READY providers, and a failed listing keeps the existing feeds rather than
-  tearing down a working projection; position ticks and a hidden player's metadata change are not
-  overview changes, so no timer polls a stopped app.
+  rebuilding the whole authoritative overview on an observed change (a row appearing, changing
+  between playing, buffering and paused, its metadata, or leaving). Feeds exist only for READY
+  providers, and a failed listing keeps the existing feeds rather than tearing down a working
+  projection; position ticks and a hidden player's metadata change are not overview changes, so no
+  timer polls a stopped app.
 - **Brightness.** Global brightness affects static frames too. Automatic mode retains the visible 5 %
   floor and discards stale cache entries when its mode changes; manual zero is explicit off. Ring
   frame deduplication keys on pixels **and** brightness, so a brightness-only change is still written.
@@ -688,9 +717,9 @@ feedback.
   tail chunk is written, EOF triggers the same bounded reconnects and the app then ends in the
   error state, while a live stream stays playing. The media contract keeps exactly one player, id
   `radio`, for as long as the run is alive: `ListPlayers`/`GetStatus` expose the paused entry
-  during its hold, so the selected station stays discoverable and `Play` can resume it (the strict
-  Web UI Now Playing projection hides non-playing entries — a consumer policy, not a different
-  contract), `GetStatus`/command calls require a non-empty `playerId` (`INVALID_ARGUMENT` when it
+  during its hold, so the selected station stays discoverable and `Play` can resume it (the Web UI
+  Now Playing card shows the paused entry with Play and hides a stopped one — a consumer policy,
+  not a different contract), `GetStatus`/command calls require a non-empty `playerId` (`INVALID_ARGUMENT` when it
   is missing, `NOT_FOUND` for an unknown player), and `WatchPlayers` sends a full snapshot first
   and then converges on each change without a slow watcher blocking playback. After the idle exit
   there is no ready provider to discover or command, and a new launch is the recovery.

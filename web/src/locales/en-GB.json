@@ -146,6 +146,7 @@
     "media": "Media",
     "mediaApp": "Media app",
     "nothingPlaying": "Nothing is playing.",
+    "resumeTimedOut": "The source did not start playing; it is still paused.",
     "untitledMedia": "Untitled media",
     "playerCount": "{count} player | {count} players",
     "stationSettingUnavailable": "The saved station setting is unavailable; check the application settings.",

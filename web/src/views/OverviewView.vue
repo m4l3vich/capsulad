@@ -16,6 +16,7 @@ import ApplicationView from './ApplicationView.vue'
 import Icon from '../components/Icon.vue'
 import { notify } from '../lib/toast.js'
 import { connectedBadge } from '../stores/overviewBluetooth.js'
+import { isActive, isBuffering, resumeOutcome, RESUME_PENDING_MS } from '../lib/nowPlaying.js'
 
 const { t } = useI18n()
 const { data, error, loading, refresh } = useTopic('overview')
@@ -38,11 +39,14 @@ const bluetoothReady = computed(() =>
 const bluetoothConnected = computed(() => connectedBadge(data.value?.pairedDevices))
 const apps = computed(() => data.value?.apps || [])
 const runs = computed(() => data.value?.runs || [])
-// The overview snapshot is the Now Playing projection: only players that
-// report PLAYBACK_PLAYING, and only providers that still have one. A connected
-// but paused source, an idle app and a provider whose players cannot be read
-// are absent, so the provider tabs and player list never offer a row the user
-// cannot act on. With none left the card falls back to "Nothing is playing."
+// The overview snapshot is the Now Playing projection: players that are
+// playing or buffering, or paused and resumable (a paused app player that
+// offers Play; a Bluetooth source that played during its current connection
+// and still holds its track), each with its own playbackState. A phone that
+// merely connected, a stopped player, an idle app and a provider whose players
+// cannot be read are absent, so the provider tabs and player list never offer a
+// row the user cannot act on. The first provider is the circle key's target.
+// With none left the card falls back to "Nothing is playing."
 const providers = computed(() => data.value?.providers || [])
 const selected = computed(() => data.value?.selectedProviders || {})
 
@@ -485,27 +489,69 @@ function supports(player, action) {
   return (player.supportedActions || []).includes(action)
 }
 
-function playing(player) {
-  return String(player.playbackState || '').includes('PLAYING')
-}
-
 function showPlay(player) {
-  if (playing(player)) return supports(player, 'PAUSE') && !supports(player, 'PLAY')
+  if (isActive(player)) return supports(player, 'PAUSE') && !supports(player, 'PLAY')
   return supports(player, 'PLAY')
 }
 
 function showPause(player) {
-  return playing(player) && supports(player, 'PAUSE')
+  return isActive(player) && supports(player, 'PAUSE')
 }
 
+function rowKey(provider, player) {
+  return `${providerKey(provider)}:${player.playerId}`
+}
+
+// A Play on a paused row is accepted before the source acts on it, so the row
+// stays paused (the snapshot is authoritative) and its Play control shows a
+// pending spinner. The pending state ends when the live overview shows the row
+// playing or buffering, when the row leaves the card, on Pause, or at the
+// deadline, after which the row is plainly paused again with a toast. The
+// generation guard keeps an old deadline from ending a newer press.
+const resumePending = ref('')
+let resumeGeneration = 0
+let resumeTimer = null
+
+function clearResume() {
+  resumeGeneration++
+  if (resumeTimer) clearTimeout(resumeTimer)
+  resumeTimer = null
+  resumePending.value = ''
+}
+
+function startResume(key) {
+  clearResume()
+  // The live overview may already show the row playing (its event can arrive
+  // before the command's reply); then there is nothing to wait for.
+  if (resumeOutcome(providers.value, key, rowKey) !== 'pending') return
+  const generation = resumeGeneration
+  resumePending.value = key
+  resumeTimer = setTimeout(() => {
+    if (generation !== resumeGeneration) return
+    resumeTimer = null
+    resumePending.value = ''
+    notify.warning(t('overview.resumeTimedOut'))
+  }, RESUME_PENDING_MS)
+}
+
+watch(providers, (list) => {
+  if (resumePending.value && resumeOutcome(list, resumePending.value, rowKey) !== 'pending') clearResume()
+})
+
+onUnmounted(clearResume)
+
 async function mediaAction(provider, player, action) {
-  const ok = await run(`media:${providerKey(provider)}:${player.playerId}:${action}`, {
+  const resume = action === 'play' && !isActive(player)
+  if (action === 'pause') clearResume()
+  const ok = await run(`media:${rowKey(provider, player)}:${action}`, {
     media: {
       kind: provider.kind, appId: provider.appId, playerId: player.playerId, action: media[action]
     }
   })
+  if (ok && resume) startResume(rowKey(provider, player))
   // Media transitions are asynchronous on the provider; one explicit resync
-  // shows the accepted state without polling.
+  // shows the accepted state without polling, and the live overview carries
+  // the transition the source makes afterwards.
   if (ok) await refresh()
 }
 
@@ -609,7 +655,8 @@ function trackTime(ms) {
                       {{ [player.artist, player.album].filter(Boolean).join(' · ') || player.sourceName || player.playerId }}
                     </p>
                   </div>
-                  <span class="text-[11px] tabular-nums">
+                  <span class="flex items-center gap-1 text-[11px] tabular-nums">
+                    <span v-if="isBuffering(player)" class="loading loading-spinner loading-xs"></span>
                     {{ trackTime(player.positionMs) }} / {{ trackTime(player.durationMs) }}
                   </span>
                 </div>
@@ -618,10 +665,11 @@ function trackTime(ms) {
                     v-if="showPlay(player) && !showPause(player)"
                     type="button"
                     class="btn btn-primary btn-xs"
-                    :disabled="!!busy || liveState !== 'open'"
+                    :disabled="!!busy || liveState !== 'open' || resumePending === rowKey(activeProvider, player)"
                     @click="mediaAction(activeProvider, player, 'play')"
                   >
-                    <Icon size="20px">play_arrow</Icon>
+                    <span v-if="resumePending === rowKey(activeProvider, player)" class="loading loading-spinner loading-xs"></span>
+                    <Icon v-else size="20px">play_arrow</Icon>
                   </button>
                   <button
                     v-if="showPause(player)"

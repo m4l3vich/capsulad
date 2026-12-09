@@ -467,6 +467,37 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
   `active`, so a replaced or suspended transport falls back to `MediaPlayer1.Status`. How the
   stock BlueZ on the device numbers transports across a source's suspend/start (same object or a
   new one) and whether a suspended transport's descriptor ever reports hangup are not observed.
+- Paused Now Playing rows are covered at host level only. `internal/bluetooth` pins the
+  per-connection latch over BlueZ object trees (a phone that connects already paused with a track is
+  not resumable; AVRCP `playing` or an active transport latches it; `paused` and seek states stay
+  resumable, `stopped`/`error`, lost metadata and a disconnect do not; a reconnect starts unlatched;
+  command memory never latches) and that a remembered Play is confirmed by the peer's status. A
+  running simulator daemon with the fake A2DP transport model drives the Web UI's exact
+  `BluetoothMediaService.Command` calls over the socket: playing row, Pause (the phone suspends) →
+  `observed_paused` with title, artist, position and duration kept and the change published on
+  `WatchState`; Play → one AVRCP play sent and the row still paused until the phone acts; the phone
+  resumes on a reconfigured transport → acquired once, decoded audio on the simulator output,
+  `observed_playing`; two round trips leave one stream and no double release; a Play the phone
+  ignores leaves the row paused with no stream; a disconnect while paused removes it. The Web UI
+  package proves the projection against a fake framework: the paused Bluetooth row with Play, the
+  BLUETOOTH_MEDIA_PLAY command, the live flip to playing, no row for an idle connected phone,
+  application rows for playing/buffering/paused-with-Play but not stopped or paused-without-Play,
+  provider order equal to the circle key's priority, and the MCP assistant overview carrying
+  `PLAYBACK_PAUSED`. The SPA's pending-Play rule is a Node unit test; the rendered card, its
+  spinner and the 10 s fallback toast are not observed in a browser.
+- A pause made on the phone itself is covered at host level only. `internal/bluetooth` pins the
+  evidence order over BlueZ object trees with a fake sink probe: an owned `active` transport whose
+  packets still arrive in the same receiving run, plus a `MediaPlayer1.Status` change to `paused`
+  with a new `Position`, resolves to paused from the status (toggle sends Play) and stays resumable
+  at that position; a phone-side `playing` before its audio is playing; audio restarting in a new
+  run without a report is playing; a reported `playing` whose audio then stops is paused from
+  receipts; a status first seen without a change never outranks receipts; records are dropped on
+  disconnect. The daemon pins the receiving-run counter (same run during continuous audio, new run
+  after more than the 500 ms grace or on a new stream, 0 without a stream) and, on the simulator
+  with the fake A2DP transport still streaming, that `WatchState` publishes the paused row with the
+  reported position and no command sent, then playing on the phone's resume. Whether a real
+  iPhone's AVRCP `paused` notification arrives before, during or after its last media packets, and
+  whether it keeps sending silence, is not observed.
 - Multi-word detection is covered at the model store (import, per-word enablement and binding), the
   ensemble (single-model score parity, deterministic arbitration, one global cooldown) and delivery
   (a bound app, no rerouting when it is unready).
@@ -794,6 +825,17 @@ and simulator display frames cannot certify physical audio drain, suspend or pow
     refused, and that the framework bridge still cannot reach install, settings, pairing or other
     administrator methods. Host regressions cover the bus binding and bridge decisions; no
     device inter-app call is recorded.
+22. **Paused Now Playing card with a real phone.** On the unit with an iPhone (and one Android
+    phone): play → Pause on the Web UI card → the card stays, shows the track as paused with Play
+    and a frozen position, and the phone shows paused; Play on the card → the phone resumes, the
+    daemon logs the new transport being acquired, and the card turns to playing within a second
+    or two (no fallback toast). Pause on the phone itself → the card turns paused; resume on the
+    phone → playing. Disconnect the phone while paused → the card reads "Nothing is playing".
+    Connect a phone that is already paused (not playing since it connected) → no card. With two
+    phones connected, pause one and play the other → the card follows the playing one. Record
+    `busctl introspect org.bluez <player path>` while paused to confirm the phone keeps its
+    `MediaPlayer1` with `Status=paused` and its `Track`; a phone that drops the player on pause
+    shows no paused row, which is the documented limit.
 
 ## Fat Capsula (jailbroken stock, host-verified; hardware gates open)
 

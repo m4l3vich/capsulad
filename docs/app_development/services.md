@@ -628,7 +628,8 @@ Exposes the connected A2DP source's AVRCP state to apps.
 | `Command` | unary `BluetoothMediaState` | any local caller | `PLAY`, `PAUSE`, `TOGGLE`, `NEXT`, `PREVIOUS`. |
 
 `BluetoothMediaState` = `{present, playing, device_address, device_name, title, artist, album,
-duration_ms, position_ms, revision, detail, direction_known, direction_playing, observed_playing}`.
+duration_ms, position_ms, revision, detail, direction_known, direction_playing, observed_playing,
+observed_paused}`.
 For a supervised app caller `device_address` and `device_name` are empty; metadata fields remain.
 
 `playing` is the source-published AVRCP status. A source that exposes only `MediaControl1`, or
@@ -649,13 +650,35 @@ transport state, or `MediaPlayer1.Status`; for a backend that publishes only its
 follows `playing`. Packet receipts are evidence only while the transport this sink acquired is
 still present and `active`: after the source suspends its stream, or resumes it on a new transport
 object, the published status decides until the new transport is acquired and its packets arrive,
-so a resumed source is reported as playing again rather than as paused by a transport it left. It is false when the only evidence is command memory (the daemon sent a command
-the source has not acted on) and whenever `present` is false. In particular, a stale cached
-`playing=true` after this daemon paused the source is not observed playback.
-A Now Playing surface uses this field: the Web UI overview and the MCP overview snapshot list the
-source only while `observed_playing` is true, so an acknowledged but unobserved Play does not
-create a row, while a `MediaControl1`-only source stays visible from receipt/transport evidence.
-Discovery and the physical key keep using the unfiltered source and `direction_playing`.
+so a resumed source is reported as playing again rather than as paused by a transport it left.
+While the receipts decide, a change of the source's own `MediaPlayer1.Status` still wins when it
+is newer than the audio being received: a pause made on the phone is published (as
+`observed_paused` when the source is resumable) on the status change itself, even though its last
+packets, or the silence some phones keep sending, arrive and the transport stays `active` for
+seconds; a `playing` the phone reports before its audio arrives is published as playing; audio that
+starts again after the report decides again. It is false when the only evidence is command memory (the daemon sent a command
+the source has not acted on) and whenever `present` is false. A `PLAY` this daemon sent counts as
+soon as the source's own evidence (status, transport or receipts) agrees, without waiting for the
+two-second memory window. In particular, a stale cached `playing=true` after this daemon paused the
+source is not observed playback.
+
+`observed_paused` answers "is the source paused with something Play resumes". It is true when
+`present` is true, `observed_playing` is false, and the source was observed playing — its own
+AVRCP status or an active A2DP transport, never a command this daemon sent — at some point during
+its current connection, its `MediaPlayer1` still reports a `Status` other than `stopped` or
+`error`, and it still publishes track metadata (title, artist or album). The two fields are never
+both true. The observation is per connection: a disconnect clears it, so a phone that connects
+already paused while still reporting the previous session's track is neither playing nor paused
+until it plays again. A source that drops its `MediaPlayer1` while paused, reports `stopped`, or
+loses its metadata stops being `observed_paused`; there is no timeout otherwise. A simulator
+backend applies the same rule to its own exact state.
+A Now Playing surface uses these fields: the Web UI overview and the MCP overview snapshot list the
+source as playing while `observed_playing` is true and as paused (with Play) while
+`observed_paused` is true, and not at all otherwise, so an acknowledged but unobserved Play does
+not turn a row into playing, a merely connected phone adds no row, and a `MediaControl1`-only
+source stays visible from receipt/transport evidence while it plays. Discovery and the physical
+key keep using the unfiltered source and `direction_playing`. Both fields are additive: an older
+consumer that reads only `observed_playing` keeps its previous behaviour.
 
 
 `detail` is bounded display text, not playback state and not an error: it explains why a field is

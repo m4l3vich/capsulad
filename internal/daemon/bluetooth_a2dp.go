@@ -472,6 +472,13 @@ type a2dpStream struct {
 	// receipts can never answer for another device. Nothing acts on this value
 	// by itself; only a media toggle consults it.
 	lastPacketNS atomic.Int64
+	// receiveRun is the daemon-wide number of this stream's current receiving
+	// run (Daemon.btReceiveRuns), renumbered when a packet follows a silence
+	// longer than a2dpReceiptGrace. It lets the Bluetooth manager tell whether
+	// the source's own pause report came during the audio it is still
+	// receiving (a tail or silence: paused) or before audio that started again
+	// (a resume the source did not report: playing).
+	receiveRun atomic.Uint64
 
 	playbackMu sync.Mutex
 	playback   *audio.Playback
@@ -497,7 +504,11 @@ const a2dpReceiptGrace = 500 * time.Millisecond
 
 // notePacket records that the transport delivered audio just now.
 func (s *a2dpStream) notePacket() {
-	s.lastPacketNS.Store(int64(s.d.clock.NowNS()))
+	now := int64(s.d.clock.NowNS())
+	last := s.lastPacketNS.Swap(now)
+	if last == 0 || now < last || now-last > int64(a2dpReceiptGrace) {
+		s.receiveRun.Store(s.d.btReceiveRuns.Add(1))
+	}
 }
 
 // receivingWithin reports whether this stream delivered a packet inside grace.
@@ -528,6 +539,27 @@ func (d *Daemon) bluetoothReceivingAudio(address string) bool {
 		return false
 	}
 	return stream.receivingWithin(d.clock.NowNS(), a2dpReceiptGrace)
+}
+
+// bluetoothReceiveRun reports the receiving run of the framework-owned sink's
+// current stream for address: a number that changes whenever audio starts
+// again after a silence or on a new stream, and 0 when there is no stream for
+// that source or it has received nothing. It is read-only evidence for the
+// Bluetooth manager, which records it when the source's AVRCP status changes.
+func (d *Daemon) bluetoothReceiveRun(address string) uint64 {
+	d.btStreamMu.Lock()
+	stream := d.btStream
+	d.btStreamMu.Unlock()
+	if stream == nil {
+		return 0
+	}
+	if address != "" && !strings.EqualFold(stream.address, address) {
+		return 0
+	}
+	if stream.lastPacketNS.Load() == 0 {
+		return 0
+	}
+	return stream.receiveRun.Load()
 }
 
 func (s *a2dpStream) start() error {

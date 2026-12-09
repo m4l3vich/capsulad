@@ -236,8 +236,9 @@ display window — the player is reported:
 
 `ListPlayers` and `GetStatus` expose the paused/stopped entry during its hold,
 so the selected station remains discoverable and `Play` can resume it. The Web UI's
-strict Now Playing panel only lists actively playing entries; that is a consumer
-policy, not a different contract. `GetStatus`/command calls require a non-empty
+Now Playing panel lists the buffering, playing and paused entry (paused with its
+`MEDIA_PLAY` action, so the card offers Play) and omits the stopped one; that is a
+consumer policy, not a different contract. `GetStatus`/command calls require a non-empty
 `playerId` (`INVALID_ARGUMENT`), and an unknown id is `NOT_FOUND`.
 `WatchPlayers` sends a full snapshot first and then converges on the newest
 status after each change; a slow watcher never blocks playback. A provider with
