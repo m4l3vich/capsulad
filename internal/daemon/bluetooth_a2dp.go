@@ -758,35 +758,45 @@ func (s *a2dpStream) stop() {
 // Connecting the audio profiles is a request, not a result: BlueZ answers
 // ConnectProfile for a profile the peer merely has registered, and the source
 // can still end up on a Headset-only or ACL-only link. The session is therefore
-// asserted after the request. When A2DP is missing the daemon asks for that one
-// profile, once per source, and never disconnects the peer: dropping a user's
-// phone off the adapter stops their audio and cannot be undone by the daemon.
+// asserted from the observed transport. The source that opened the link gets
+// the first window to set A2DP up itself; when A2DP is still missing the daemon
+// asks for that one profile, once per connection, and never disconnects the
+// peer: dropping a user's phone off the adapter stops their audio and cannot be
+// undone by the daemon.
 
 var (
-	// btSessionVerifyDeadline is how long a source has to produce an A2DP
-	// transport, counted from the end of the profile request. Healthy setups on
-	// this unit measured 156-496 ms, so two seconds leaves room for a slow SBC
-	// negotiation without making the user wait five seconds for a link the peer
-	// is not going to open — the field report is "it recovered a couple of
-	// seconds later", which is this deadline. Asking for the profile while AVDTP
-	// is already starting is harmless: BlueZ answers InProgress and the transport
-	// arrives anyway.
+	// btSessionVerifyDeadline is the source's own window to produce an A2DP
+	// transport, counted from the sink being ready for it; the daemon issues no
+	// profile request inside it. Healthy setups on this unit measured 156-496
+	// ms, so two seconds leaves room for a slow SBC negotiation without making
+	// the user wait five seconds for a link the peer is not going to open — the
+	// field report is "it recovered a couple of seconds later", which is this
+	// deadline. Asking for the profile while a connect is already in flight is
+	// refused by BlueZ as busy; that answer is waited out, not reported.
 	btSessionVerifyDeadline = 2 * time.Second
-	// btSessionRequestDeadline bounds the one A2DP profile request per source.
+	// btSessionRequestDeadline bounds the one A2DP profile request per source,
+	// and separately the wait for a connect BlueZ reported already in flight.
 	btSessionRequestDeadline = 15 * time.Second
 	// btRequestWindow is how long a source is left alone after a profile
 	// request. Requesting it creates a new connection generation, so without
 	// this window a source that keeps landing on a non-A2DP profile would be
 	// asked again in a loop.
 	btRequestWindow = 2 * time.Minute
+	// btAVRCPWindow is how long a source with an A2DP transport has to open
+	// AVRCP itself before the daemon asks for it once.
+	btAVRCPWindow = 2 * time.Second
 )
 
-// isProfileInProgress recognizes BlueZ's answer when the profile the daemon asked
-// for is already connecting: the request is redundant, not failed, and the
-// transport arrives on its own.
+// isProfileInProgress recognizes BlueZ's answer when a connect is already in
+// flight on the source: the request is redundant, not failed, and the connect in
+// flight decides the link. BlueZ 5.65 words that refusal "br-connection-busy",
+// so the manager's ErrProfileBusy is the signal, not the text.
 func isProfileInProgress(err error) bool {
 	if err == nil {
 		return false
+	}
+	if errors.Is(err, bluetooth.ErrProfileBusy) {
+		return true
 	}
 	detail := strings.ToLower(err.Error())
 	return strings.Contains(detail, "inprogress") || strings.Contains(detail, "in progress") ||
@@ -836,7 +846,33 @@ func newBTSessionGuard() *btSessionGuard {
 // profile. A new connection generation always may; within one generation the
 // request is allowed once per btRequestWindow.
 func (g *btSessionGuard) claimRequest(address string, generation uint64, now time.Time) bool {
+	return g.claim(btGuardKey(address, ""), generation, now)
+}
+
+func (g *btSessionGuard) finishRequest(address string, generation uint64, now time.Time) {
+	g.finish(btGuardKey(address, ""), generation, now)
+}
+
+// claimAVRCPRequest is the same once-per-connection bound for the AVRCP
+// request that follows a source's A2DP transport; it is tracked apart from the
+// A2DP request, which the same connection may already have used.
+func (g *btSessionGuard) claimAVRCPRequest(address string, generation uint64, now time.Time) bool {
+	return g.claim(btGuardKey(address, "avrcp"), generation, now)
+}
+
+func (g *btSessionGuard) finishAVRCPRequest(address string, generation uint64, now time.Time) {
+	g.finish(btGuardKey(address, "avrcp"), generation, now)
+}
+
+func btGuardKey(address, profile string) string {
 	key := strings.ToUpper(strings.TrimSpace(address))
+	if key == "" || profile == "" {
+		return key
+	}
+	return key + "/" + profile
+}
+
+func (g *btSessionGuard) claim(key string, generation uint64, now time.Time) bool {
 	if key == "" {
 		return false
 	}
@@ -854,8 +890,7 @@ func (g *btSessionGuard) claimRequest(address string, generation uint64, now tim
 	return true
 }
 
-func (g *btSessionGuard) finishRequest(address string, generation uint64, now time.Time) {
-	key := strings.ToUpper(strings.TrimSpace(address))
+func (g *btSessionGuard) finish(key string, generation uint64, now time.Time) {
 	if key == "" {
 		return
 	}
@@ -866,12 +901,18 @@ func (g *btSessionGuard) finishRequest(address string, generation uint64, now ti
 }
 
 // awaitBluetoothA2DP waits for the source's audio link to become A2DP until it
-// does, the source leaves, or the deadline passes.
+// does, the source leaves, or limit passes.
+func (d *Daemon) awaitBluetoothA2DP(ctx context.Context, verifier bluetooth.A2DPSession, address string, limit time.Duration) (bluetooth.AudioLink, btLinkWait) {
+	return d.awaitBluetoothLink(ctx, verifier, address, limit, bluetooth.AudioLink.A2DP)
+}
+
+// awaitBluetoothLink waits until the source's audio link satisfies ready (the
+// btLinkVerified outcome), the source leaves, or limit passes.
 //
 // The wait is signal-driven: the manager's own event stream is the wake-up, and
 // each event is one reason to re-read the link. There is no observation
 // interval and no periodic object-tree read; the deadline is the only timer.
-func (d *Daemon) awaitBluetoothA2DP(ctx context.Context, verifier bluetooth.A2DPSession, address string) (bluetooth.AudioLink, btLinkWait) {
+func (d *Daemon) awaitBluetoothLink(ctx context.Context, verifier bluetooth.A2DPSession, address string, limit time.Duration, ready func(bluetooth.AudioLink) bool) (bluetooth.AudioLink, btLinkWait) {
 	var last bluetooth.AudioLink
 	// Subscribe before the first read: a transport that appears between the
 	// read and the wait is then queued on the watcher instead of being missed.
@@ -882,7 +923,7 @@ func (d *Daemon) awaitBluetoothA2DP(ctx context.Context, verifier bluetooth.A2DP
 	if d.bt != nil {
 		events = d.bt.Watch(watchCtx)
 	}
-	deadline := time.NewTimer(btSessionVerifyDeadline)
+	deadline := time.NewTimer(limit)
 	defer deadline.Stop()
 	for {
 		callCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
@@ -895,7 +936,7 @@ func (d *Daemon) awaitBluetoothA2DP(ctx context.Context, verifier bluetooth.A2DP
 			switch {
 			case !link.Connected, !link.AudioSource:
 				return link, btLinkGone
-			case link.A2DP():
+			case ready(link):
 				return link, btLinkVerified
 			}
 		}
@@ -934,10 +975,11 @@ func (d *Daemon) verifyBluetoothSession(ctx context.Context, address string, aud
 	case <-ctx.Done():
 		return
 	}
-	link, state := d.awaitBluetoothA2DP(ctx, verifier, address)
+	link, state := d.awaitBluetoothA2DP(ctx, verifier, address, btSessionVerifyDeadline)
 	switch state {
 	case btLinkVerified:
 		d.logs.Debugf("bluetooth", "", "audio link for %s is A2DP (%s)", address, link)
+		d.ensureBluetoothAVRCP(ctx, verifier, address, guard, generation, current)
 		return
 	case btLinkGone:
 		return
@@ -966,12 +1008,118 @@ func (d *Daemon) verifyBluetoothSession(ctx context.Context, address string, aud
 	cancel()
 	guard.finishRequest(address, generation, time.Now())
 	if err != nil {
-		if isProfileInProgress(err) {
-			d.logs.Debugf("bluetooth", "", "A2DP profile for %s is already being set up: %v", address, err)
+		if !isProfileInProgress(err) {
+			d.logs.Warnf("bluetooth", "", "A2DP profile request for %s failed: %v; the source stays connected", address, err)
 			return
 		}
-		d.logs.Warnf("bluetooth", "", "A2DP profile request for %s failed: %v; the source stays connected", address, err)
+		if d.awaitBluetoothConnectInFlight(ctx, verifier, address, err) {
+			d.ensureBluetoothAVRCP(ctx, verifier, address, guard, generation, current)
+		}
 		return
 	}
 	d.logs.Infof("bluetooth", "", "A2DP profile requested for %s; the source stays connected", address)
+	// BlueZ answers the request before AVDTP finishes: AVRCP may only follow
+	// the transport itself, never the reply.
+	link, state = d.awaitBluetoothA2DP(ctx, verifier, address, btSessionRequestDeadline)
+	switch state {
+	case btLinkVerified:
+		d.logs.Infof("bluetooth", "", "audio link for %s is A2DP (%s)", address, link)
+		d.ensureBluetoothAVRCP(ctx, verifier, address, guard, generation, current)
+	case btLinkAbsent:
+		d.logs.Warnf("bluetooth", "", "%s still has no A2DP transport after the request (profiles up: %s); not repeating it, the source stays connected",
+			address, strings.Join(link.ProfilesUp(), ","))
+	}
 }
+
+// awaitBluetoothConnectInFlight follows a request BlueZ refused because another
+// connect is in flight on the source. That connect - the source's own, or one
+// BlueZ started - decides the link, so its outcome is observed (bounded by
+// btSessionRequestDeadline) instead of being reported as a failed request or
+// answered with another one. The request was this connection's only one either
+// way. It reports whether the link became A2DP.
+func (d *Daemon) awaitBluetoothConnectInFlight(ctx context.Context, verifier bluetooth.A2DPSession, address string, busy error) bool {
+	d.logs.Infof("bluetooth", "", "A2DP profile for %s: a connect is already in flight (%v); waiting for its outcome", address, busy)
+	link, state := d.awaitBluetoothA2DP(ctx, verifier, address, btSessionRequestDeadline)
+	switch state {
+	case btLinkVerified:
+		d.logs.Infof("bluetooth", "", "audio link for %s is A2DP (%s)", address, link)
+		return true
+	case btLinkAbsent:
+		advertised := strings.Join(link.Advertised, ",")
+		if advertised == "" {
+			advertised = "none"
+		}
+		d.logs.Warnf("bluetooth", "", "%s still has no A2DP transport after the connect in flight (profiles up: %s; peer advertises: %s); not repeating the request, the source stays connected",
+			address, strings.Join(link.ProfilesUp(), ","), advertised)
+	}
+	return false
+}
+
+// ensureBluetoothAVRCP brings AVRCP up behind a source's A2DP transport when
+// nothing else will. It runs only once the transport exists, on every path that
+// reaches one: the source's own setup, the daemon's A2DP request, and a connect
+// that was already in flight. Ordering it strictly after A2DP is the point: the
+// AVDTP channel then holds the link, so a refused AVRCP connect costs media
+// commands, never the link or the audio, and the request cannot compete with
+// the A2DP setup for BlueZ's single per-device connect.
+//
+// The source gets btAVRCPWindow to open AVRCP itself; its player appearing ends
+// the wait early. bluetoothd on the stock firmware runs only its a2dp and avrcp
+// plugins, so no BlueZ policy connects AVRCP after A2DP, and a source that
+// leaves it closed (observed on a connected iPhone after a daemon restart)
+// would never get media commands. The request is once per connection, guarded
+// by the same generation as the A2DP request; a busy device is waited out, not
+// asked again.
+func (d *Daemon) ensureBluetoothAVRCP(ctx context.Context, verifier bluetooth.A2DPSession, address string, guard *btSessionGuard, generation uint64, current func() bool) {
+	_, state := d.awaitBluetoothLink(ctx, verifier, address, btAVRCPWindow, avrcpConfirmed)
+	if state != btLinkAbsent {
+		return
+	}
+	// Re-read at the deadline: BlueZ signals nothing when an AVCTP connect
+	// starts, so the last event-driven read can miss a source that is
+	// connecting.
+	callCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	link, err := verifier.Session(callCtx, address)
+	cancel()
+	if err != nil {
+		d.logs.Debugf("bluetooth", "", "audio link for %s: %v", address, err)
+		return
+	}
+	switch {
+	case !link.Connected, !link.AudioSource, !link.A2DP():
+		return
+	case link.AVRCP, link.AVRCPControl:
+		// Connecting or connected: a request now could only be refused as
+		// busy or answered as already connected.
+		d.logs.Debugf("bluetooth", "", "AVRCP for %s is connecting or up (%s); not requesting it", address, link)
+		return
+	}
+	if !current() {
+		return
+	}
+	if !guard.claimAVRCPRequest(address, generation, time.Now()) {
+		d.logs.Debugf("bluetooth", "", "%s has no AVRCP; it was already requested for this connection, not repeating", address)
+		return
+	}
+	d.logs.Infof("bluetooth", "", "%s has A2DP but no AVRCP (%s); requesting its AVRCP profile", address, link)
+	requestCtx, cancel := context.WithTimeout(ctx, btSessionRequestDeadline)
+	err = verifier.RequestAVRCPProfile(requestCtx, address)
+	cancel()
+	guard.finishAVRCPRequest(address, generation, time.Now())
+	switch {
+	case err == nil:
+		d.logs.Infof("bluetooth", "", "AVRCP profile requested for %s", address)
+	case isProfileInProgress(err):
+		d.logs.Infof("bluetooth", "", "AVRCP for %s: a connect is already in flight (%v); waiting for its outcome", address, err)
+		if link, state := d.awaitBluetoothLink(ctx, verifier, address, btSessionRequestDeadline, avrcpConfirmed); state == btLinkAbsent {
+			d.logs.Warnf("bluetooth", "", "AVRCP for %s is still not up after the connect in flight (%s); not repeating the request, A2DP audio continues",
+				address, link)
+		}
+	default:
+		d.logs.Warnf("bluetooth", "", "AVRCP profile request for %s failed: %v; the source stays connected and its A2DP audio continues without media commands",
+			address, err)
+	}
+}
+
+// avrcpConfirmed reports a completed AVRCP session: the source's player exists.
+func avrcpConfirmed(link bluetooth.AudioLink) bool { return link.AVRCP }

@@ -503,11 +503,19 @@ feedback.
   display baseline is never covered by a disconnect notice. The native A2DP sink is verified armed
   for the current adapter generation before the adapter can be made connectable or discoverable; a
   lost registration is repaired before the next connect and a failed one is reported as not ready.
-  A connection is also verified to have an A2DP transport: within about five seconds of the profile
-  request, a source without a
+  A connection is also verified to have an A2DP transport. The source that connected sets up its
+  own profiles first: the native sink asks it for none while it does, because an outgoing request
+  at that moment competes with the source's setup for BlueZ's single per-device profile connect.
+  Within about two seconds of the sink being ready, a source without a
   `MediaTransport1` carrying the A2DP sink UUID is reported with the sentence "audio link is not
   A2DP" and the daemon asks that source for its A2DP source profile (`Device1.ConnectProfile`,
-  UUID `0000110a`) once per connection — it never disconnects the source to renegotiate, so a peer
+  UUID `0000110a`) once per connection; a "busy" answer (a connect already in flight) is waited
+  out for up to 15 s rather than reported as a failure or repeated. Media commands need AVRCP,
+  which no BlueZ plugin on the stock firmware connects for the source: once the A2DP transport
+  exists, a source that has not opened AVRCP within about two seconds is asked for it
+  (`0000110e`) once per connection, never together with the A2DP request; a refusal leaves the link
+  and audio playing and only media commands unavailable. It never disconnects the
+  source to renegotiate, so a peer
   that will not bring A2DP up keeps its link and its verdict; a second verdict inside the same
   connection is refused, bounded by a two-minute window, and a newer connection or a disconnect
   cancels a pending verdict. A source's pause and resume follow its A2DP transport: when the source

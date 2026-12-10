@@ -1181,8 +1181,10 @@ func TestAudioLinkAssertsA2DPTransport(t *testing.T) {
 	if link.Detail() != "audio link is not A2DP" {
 		t.Fatalf("detail = %q, want the bounded non-A2DP sentence", link.Detail())
 	}
-	if got := strings.Join(link.ProfilesUp(), ","); got != "avrcp" {
-		t.Fatalf("profiles up = %q, want avrcp only", got)
+	// BlueZ reports MediaControl1.Connected from the moment an AVCTP connect
+	// starts, so on its own it is not an AVRCP channel that is up.
+	if got := strings.Join(link.ProfilesUp(), ","); got != "avrcp-unconfirmed" {
+		t.Fatalf("profiles up = %q, want the unconfirmed AVRCP control only", got)
 	}
 	if got := strings.Join(link.Advertised, ","); got != "a2dp-source,avrcp-controller,handsfree" {
 		t.Fatalf("advertised = %q", got)
@@ -1200,9 +1202,17 @@ func TestAudioLinkAssertsA2DPTransport(t *testing.T) {
 	if !link.A2DP() || link.A2DPState != "pending" || link.Detail() != "" {
 		t.Fatalf("link with an SBC transport = %+v", link)
 	}
-	if got := strings.Join(link.ProfilesUp(), ","); got != "a2dp,avrcp" {
+	if got := strings.Join(link.ProfilesUp(), ","); got != "a2dp,avrcp-unconfirmed" {
+		t.Fatalf("profiles up = %q, want a2dp and the unconfirmed AVRCP control", got)
+	}
+	// The source's MediaPlayer1 exists only once the AVCTP channel is connected.
+	objs[dev+"/player0"] = obj("org.bluez.MediaPlayer1", map[string]dbus.Variant{
+		"Device": dbus.MakeVariant(dev),
+	})
+	if got := strings.Join(audioLinkFrom(objs, addr).ProfilesUp(), ","); got != "a2dp,avrcp" {
 		t.Fatalf("profiles up = %q, want a2dp and avrcp", got)
 	}
+	delete(objs, dev+"/player0")
 
 	// Another codec on the A2DP sink UUID is a different transport.
 	delete(objs, dev+"/sep2/fd1")
@@ -1503,5 +1513,119 @@ func TestMemorySetAdapterName(t *testing.T) {
 	case ev := <-events:
 		t.Fatalf("a refused name published %+v", ev)
 	default:
+	}
+}
+
+// profileCalls records the ConnectProfile UUIDs connectAudioProfiles issued and
+// answers each from a script, so the BlueZ request order is pinned without a bus.
+type profileCalls struct {
+	uuids   []string
+	answers map[string][]error
+	block   map[string]bool
+}
+
+func (p *profileCalls) connect(ctx context.Context, uuid string) error {
+	p.uuids = append(p.uuids, uuid)
+	if p.block[uuid] {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	queue := p.answers[uuid]
+	if len(queue) == 0 {
+		return nil
+	}
+	p.answers[uuid] = queue[1:]
+	return queue[0]
+}
+
+func busyError() error {
+	return dbus.Error{Name: "org.bluez.Error.InProgress", Body: []any{"br-connection-busy"}}
+}
+
+// The field sequence: AVRCP and A2DP were requested concurrently, AVRCP won
+// BlueZ's single per-device connect, A2DP was refused "br-connection-busy" and
+// that refusal read as success, so A2DP was never requested at all. A2DP is now
+// requested first and alone; a busy device ends the request instead of being
+// mistaken for a connected profile, and nothing is retried behind it.
+func TestConnectAudioProfilesRequestsA2DPFirstAndStopsWhenBusy(t *testing.T) {
+	calls := &profileCalls{answers: map[string][]error{a2dpSourceProfile: {busyError()}}}
+	err := connectAudioProfiles(context.Background(), calls.connect)
+	if !errors.Is(err, ErrProfileBusy) {
+		t.Fatalf("err = %v, want ErrProfileBusy", err)
+	}
+	if got := strings.Join(calls.uuids, ","); got != a2dpSourceProfile {
+		t.Fatalf("requests = %s, want one A2DP request and no AVRCP behind a busy device", got)
+	}
+
+	// AVRCP follows only once A2DP is up, so AVDTP holds the link if the peer
+	// refuses AVRCP; its own busy answer is reported, not retried.
+	calls = &profileCalls{answers: map[string][]error{avrcpProfile: {busyError()}}}
+	err = connectAudioProfiles(context.Background(), calls.connect)
+	if !errors.Is(err, ErrProfileBusy) || !strings.Contains(err.Error(), "avrcp") {
+		t.Fatalf("err = %v, want AVRCP's busy answer", err)
+	}
+	if got := strings.Join(calls.uuids, ","); got != a2dpSourceProfile+","+avrcpProfile {
+		t.Fatalf("requests = %s, want A2DP then AVRCP", got)
+	}
+
+	// BlueZ's generic busy text contains "already"; it is still busy, not a
+	// connected profile.
+	calls = &profileCalls{answers: map[string][]error{a2dpSourceProfile: {
+		dbus.Error{Name: "org.bluez.Error.InProgress", Body: []any{"Operation already in progress"}},
+	}}}
+	if err := connectAudioProfiles(context.Background(), calls.connect); !errors.Is(err, ErrProfileBusy) {
+		t.Fatalf("err = %v, want the generic in-progress text treated as busy", err)
+	}
+}
+
+func TestConnectAudioProfilesRetriesOnlyARealRefusal(t *testing.T) {
+	// An already-connected profile is success.
+	calls := &profileCalls{answers: map[string][]error{
+		a2dpSourceProfile: {dbus.Error{Name: "org.bluez.Error.AlreadyConnected", Body: []any{"Already Connected"}}},
+	}}
+	if err := connectAudioProfiles(context.Background(), calls.connect); err != nil {
+		t.Fatalf("already connected: %v", err)
+	}
+
+	// A real refusal (the remote handler not ready right after a bond) is
+	// retried once.
+	calls = &profileCalls{answers: map[string][]error{
+		a2dpSourceProfile: {dbus.Error{Name: "org.bluez.Error.Failed", Body: []any{"Protocol not available"}}},
+	}}
+	if err := connectAudioProfiles(context.Background(), calls.connect); err != nil {
+		t.Fatalf("retried refusal: %v", err)
+	}
+	if got := strings.Join(calls.uuids, ","); got != a2dpSourceProfile+","+a2dpSourceProfile+","+avrcpProfile {
+		t.Fatalf("requests = %s, want one retry of A2DP then AVRCP", got)
+	}
+
+	// A request that outlived its deadline is not repeated: bluetoothd still
+	// owns that connect, so a repeat could only be refused as busy.
+	calls = &profileCalls{block: map[string]bool{a2dpSourceProfile: true}}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	if err := connectAudioProfiles(ctx, calls.connect); err == nil {
+		t.Fatal("a timed-out request reported success")
+	}
+	if got := strings.Join(calls.uuids, ","); got != a2dpSourceProfile {
+		t.Fatalf("requests = %s, want the timed-out request issued once", got)
+	}
+}
+
+// A profile request's busy refusal is marked for the caller; godbus's Error()
+// is only BlueZ's text, which does not say "in progress".
+func TestProfileRequestErrorMarksBusy(t *testing.T) {
+	const addr = "AA:BB:CC:DD:EE:01"
+	busy := profileRequestError("AVRCP", addr, busyError())
+	if !errors.Is(busy, ErrProfileBusy) || !strings.Contains(busy.Error(), "br-connection-busy") ||
+		!strings.Contains(busy.Error(), "AVRCP") {
+		t.Fatalf("busy = %v, want ErrProfileBusy carrying the profile and BlueZ's text", busy)
+	}
+	failed := profileRequestError("A2DP source", addr, dbus.Error{Name: "org.bluez.Error.Failed", Body: []any{"Connection refused"}})
+	if failed == nil || errors.Is(failed, ErrProfileBusy) {
+		t.Fatalf("failed = %v, want a plain failure", failed)
+	}
+	if profileRequestError("A2DP source", addr, nil) != nil {
+		t.Fatal("a successful request reported an error")
 	}
 }

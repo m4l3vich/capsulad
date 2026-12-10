@@ -533,10 +533,8 @@ func (b *BlueZ) Unpair(ctx context.Context, address string) error {
 
 // ConnectAudio asks the source to connect its Audio Source and AVRCP profiles.
 // macOS and some phones otherwise leave the link at ACL/HFP and the A2DP sink
-// never appears. The two profiles are connected concurrently: sequentially they
-// added ~3 s of latency on a source that was already streaming, and one slow
-// profile must not delay the other. The watcher publishes the resulting
-// transport through signals, so no object-tree refresh is forced here.
+// never appears. The watcher publishes the resulting transport through
+// signals, so no object-tree refresh is forced here.
 func (b *BlueZ) ConnectAudio(ctx context.Context, address string) error {
 	objs, err := b.objects(ctx)
 	if err != nil {
@@ -546,64 +544,98 @@ func (b *BlueZ) ConnectAudio(ctx context.Context, address string) error {
 	if path == "" {
 		return ErrNoSource
 	}
-	profiles := [2]struct{ name, uuid string }{
-		{"a2dp-source", "0000110a-0000-1000-8000-00805f9b34fb"},
-		{"avrcp", "0000110e-0000-1000-8000-00805f9b34fb"},
-	}
-	var wg sync.WaitGroup
-	var errMu sync.Mutex
-	var failures []string
-	for _, profile := range profiles {
-		wg.Add(1)
-		go func(name, uuid string) {
-			defer wg.Done()
-			var last error
-			// An already-connected profile reports an error that is not a
-			// failure. A real failure is retried once: on the first connection
-			// after a bond the remote's profile handler is sometimes not ready
-			// when BlueZ asks, and giving up left the source with no audio
-			// profile until it reconnected.
-			for attempt := 0; attempt < 2; attempt++ {
-				callCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
-				err := b.conn.Object(bluezService, path).CallWithContext(callCtx,
-					"org.bluez.Device1.ConnectProfile", 0, uuid).Err
-				cancel()
-				if err == nil || isAlreadyConnected(err) {
-					return
-				}
-				last = err
-				if attempt == 0 {
-					select {
-					case <-ctx.Done():
-						return
-					case <-time.After(250 * time.Millisecond):
-					}
-				}
-			}
-			errMu.Lock()
-			failures = append(failures, fmt.Sprintf("%s: %v", name, last))
-			errMu.Unlock()
-		}(profile.name, profile.uuid)
-	}
-	wg.Wait()
-	if len(failures) > 0 {
-		sort.Strings(failures)
-		return fmt.Errorf("connect audio profiles: %s", strings.Join(failures, "; "))
+	obj := b.conn.Object(bluezService, path)
+	return connectAudioProfiles(ctx, func(ctx context.Context, uuid string) error {
+		return obj.CallWithContext(ctx, "org.bluez.Device1.ConnectProfile", 0, uuid).Err
+	})
+}
+
+// avrcpProfile is the peer's AVRCP remote-control service.
+const avrcpProfile = "0000110e-0000-1000-8000-00805f9b34fb"
+
+// connectAudioProfiles requests A2DP and then AVRCP through connect, one
+// Device1.ConnectProfile call at a time.
+//
+// BlueZ runs one profile connect per device: while one is in flight every other
+// ConnectProfile on that device is refused with InProgress ("br-connection-busy").
+// Issuing the two concurrently therefore guaranteed that one of them was refused,
+// and when AVRCP won, A2DP - the profile the speaker needs - was never asked for
+// at all while the refusal read as success. A2DP goes first; AVRCP follows only
+// once A2DP is up or already connected, so the AVDTP channel holds the link and a
+// failed AVRCP connect cannot leave it with nothing open. A busy device ends the
+// request with ErrProfileBusy instead of queuing behind a connect the daemon does
+// not own.
+func connectAudioProfiles(ctx context.Context, connect func(ctx context.Context, uuid string) error) error {
+	for _, profile := range [2]struct{ name, uuid string }{
+		{"a2dp-source", a2dpSourceProfile},
+		{"avrcp", avrcpProfile},
+	} {
+		if err := connectProfileOnce(ctx, connect, profile.uuid); err != nil {
+			return fmt.Errorf("connect audio profiles: %s: %w", profile.name, err)
+		}
 	}
 	return nil
 }
 
-// isAlreadyConnected recognizes the benign errors BlueZ returns for a profile
-// that is up or being connected by the source itself.
+// connectProfileOnce issues one profile request. A real refusal is retried
+// once: on the first connection after a bond the remote's profile handler is
+// sometimes not ready when BlueZ asks, and giving up left the source with no
+// audio profile until it reconnected. A busy device and a request that outlived
+// its own deadline are not retried: in both cases bluetoothd still owns a
+// connect on the device (the D-Bus deadline does not cancel it), so a repeat
+// could only be refused as busy.
+func connectProfileOnce(ctx context.Context, connect func(ctx context.Context, uuid string) error, uuid string) error {
+	var last error
+	for attempt := 0; attempt < 2; attempt++ {
+		callCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		err := connect(callCtx, uuid)
+		timedOut := callCtx.Err() != nil
+		cancel()
+		switch {
+		case err == nil:
+			return nil
+		case isProfileBusy(err):
+			// Checked first: BlueZ's generic busy text is "Operation already
+			// in progress", which is not an already-connected profile.
+			return fmt.Errorf("%w: %w", ErrProfileBusy, err)
+		case isAlreadyConnected(err):
+			return nil
+		case timedOut, ctx.Err() != nil:
+			return err
+		}
+		last = err
+		if attempt == 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(250 * time.Millisecond):
+			}
+		}
+	}
+	return last
+}
+
+// isAlreadyConnected recognizes the benign error BlueZ returns for a profile
+// that is already up.
 func isAlreadyConnected(err error) bool {
 	var dbusErr dbus.Error
 	if !errors.As(err, &dbusErr) {
 		return false
 	}
 	detail := strings.ToLower(dbusErr.Name + " " + fmt.Sprint(dbusErr.Body))
-	return strings.Contains(detail, "already") ||
-		strings.Contains(detail, "inprogress") ||
-		strings.Contains(detail, "in progress")
+	return strings.Contains(detail, "already")
+}
+
+// isProfileBusy recognizes BlueZ's refusal of a profile request while another
+// connect is in flight on the device. BlueZ 5.65 answers
+// org.bluez.Error.InProgress with the text "br-connection-busy"; the error name,
+// not the text, is the contract (godbus's Error() is only the text).
+func isProfileBusy(err error) bool {
+	var dbusErr dbus.Error
+	if !errors.As(err, &dbusErr) {
+		return false
+	}
+	return dbusErr.Name == "org.bluez.Error.InProgress"
 }
 
 // SetTrusted marks a paired device trusted in the local BlueZ bond. Source

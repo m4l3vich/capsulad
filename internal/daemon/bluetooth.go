@@ -455,7 +455,9 @@ func (d *Daemon) watchBluetooth() {
 			return
 		}
 		stopVerify()
-		ctx, cancel := context.WithTimeout(d.ctx, btSessionVerifyDeadline+btSessionRequestDeadline+30*time.Second)
+		// The verdict's worst case: the source's window, the A2DP request and
+		// its transport wait, then the AVRCP window, request and its wait.
+		ctx, cancel := context.WithTimeout(d.ctx, btSessionVerifyDeadline+btAVRCPWindow+4*btSessionRequestDeadline+30*time.Second)
 		verifyCancel = cancel
 		current := gen.Add(1)
 		go d.verifyBluetoothSession(ctx, address, audioReady, sessions, current, func() bool {
@@ -635,11 +637,12 @@ func (d *Daemon) observeBluetoothCommands() {
 	})
 }
 
-// connectBluetoothAudio brings up the source's A2DP/AVRCP profiles before
-// loading the audio route. Sources often connect at ACL level only. The returned
-// channel is closed when the profile request has finished (immediately when the
-// daemon does not request one), so session verification can judge the link after
-// the request instead of racing it.
+// connectBluetoothAudio prepares the audio owner for a connected source. The
+// native sink only arms itself and leaves the profile setup to the source (the
+// session verification asks for A2DP when the source does not); the PulseAudio
+// fallback still requests A2DP/AVRCP before loading its route. The returned
+// channel is closed when that preparation has finished, so session verification
+// can judge the link after it instead of racing it.
 func (d *Daemon) connectBluetoothAudio(address string) <-chan struct{} {
 	done := make(chan struct{})
 	if d.bt == nil || strings.TrimSpace(address) == "" {
@@ -673,14 +676,23 @@ func (d *Daemon) connectBluetoothAudio(address string) <-chan struct{} {
 	return done
 }
 
-// connectBluetoothAudioNative registers/verifies the native sink and then asks
-// the source for its audio profiles. The sink must be armed first: a source
-// that is asked for A2DP before the endpoint exists answers "profile
-// unavailable". The request uses Device1.ConnectProfile on the already-connected
-// device, so it does not open a second connection; live MacBook evidence shows
-// that request brings up A2DP/AVRCP on an ACL-only link. Whether a source that
-// already abandoned A2DP during the pre-registration window honors the request
-// without reconnecting is device-dependent and remains a hardware gate.
+// connectBluetoothAudioNative registers/verifies the native sink for a newly
+// connected source. The sink must be armed before the source sets up A2DP: a
+// source that is asked for A2DP before the endpoint exists answers "profile
+// unavailable".
+//
+// It deliberately asks the source for no profile. The source opened this link
+// and sets up its own profiles right after the ACL; an outgoing ConnectProfile
+// issued at that moment races the source's setup, and BlueZ runs only one
+// profile connect per device. In the field an iPhone held such an outgoing
+// AVRCP connect for 40 s and then refused it; for that whole time every further
+// profile request was refused "br-connection-busy", no A2DP transport appeared,
+// and once the refused channel closed nothing was left holding the link, so it
+// dropped. The single A2DP request belongs to the session verification
+// (verifyBluetoothSession), which makes it only after the source had its window
+// and did not bring A2DP up itself - the ACL-only MacBook case. AVRCP follows the
+// A2DP transport (ensureBluetoothAVRCP): the source gets a window to open it, and
+// otherwise the daemon asks once, strictly after A2DP is up.
 func (d *Daemon) connectBluetoothAudioNative(address string) {
 	start := time.Now()
 	ctx, cancel := context.WithTimeout(d.ctx, 15*time.Second)
@@ -695,27 +707,8 @@ func (d *Daemon) connectBluetoothAudioNative(address string) {
 			d.logs.Debugf("bluetooth", "", "trust %s: %v", address, err)
 		}
 	}
-	if err := d.bt.ConnectAudio(ctx, address); err != nil {
-		d.logs.Warnf("bluetooth", "", "audio profiles for %s failed after %s: %v",
-			address, time.Since(start).Round(time.Millisecond), err)
-	} else if verifier, ok := d.bt.(bluetooth.A2DPSession); ok {
-		// The ConnectProfile calls not failing only means BlueZ accepted the
-		// request. Only the observed transport says the session is A2DP, so log
-		// what was actually observed; the session verification follows it.
-		linkCtx, cancel := context.WithTimeout(d.ctx, 3*time.Second)
-		link, linkErr := verifier.Session(linkCtx, address)
-		cancel()
-		if linkErr != nil {
-			d.logs.Infof("bluetooth", "", "audio profiles accepted for %s in %s; audio link unreadable: %v",
-				address, time.Since(start).Round(time.Millisecond), linkErr)
-		} else {
-			d.logs.Infof("bluetooth", "", "audio profiles accepted for %s in %s; audio link %s",
-				address, time.Since(start).Round(time.Millisecond), link)
-		}
-	} else {
-		d.logs.Infof("bluetooth", "", "audio profiles accepted for %s in %s",
-			address, time.Since(start).Round(time.Millisecond))
-	}
+	d.logs.Infof("bluetooth", "", "A2DP sink ready for %s in %s; waiting for the source to set up its audio profiles",
+		address, time.Since(start).Round(time.Millisecond))
 	d.startBluetoothStream(address)
 }
 
