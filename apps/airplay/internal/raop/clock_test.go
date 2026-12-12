@@ -35,6 +35,9 @@ func TestClockDiscipline(t *testing.T) {
 	}
 
 	clock := NewClock(sampleRate)
+	if _, ok := clock.PlayoutTime(1234, 0); ok {
+		t.Error("PlayoutTime succeeded before any exchange")
+	}
 	var (
 		anchorRTP   uint32
 		anchorLocal int64
@@ -65,6 +68,11 @@ func TestClockDiscipline(t *testing.T) {
 		}
 		if i < 2 && ok {
 			t.Errorf("exchange %d: ok = true before three agreeing samples", i+1)
+		}
+		if i < 2 {
+			if _, playOK := clock.PlayoutTime(localRTP, 0); playOK {
+				t.Errorf("exchange %d: PlayoutTime succeeded before discipline", i+1)
+			}
 		}
 		if i == 2 && !ok {
 			t.Error("exchange 3: ok = false with three agreeing samples")
@@ -118,29 +126,6 @@ func TestClockDiscipline(t *testing.T) {
 	}
 	if !before.Before(anchorPlayout) {
 		t.Errorf("playout before the anchor = %v, not before %v", before, anchorPlayout)
-	}
-}
-
-func TestClockUndisciplined(t *testing.T) {
-	clock := NewClock(44100)
-	if _, ok := clock.PlayoutTime(1234, 0); ok {
-		t.Error("PlayoutTime succeeded before any exchange")
-	}
-
-	// One good exchange is not enough for the quality flag.
-	now := time.Unix(0, 1_700_000_000_000_000_000)
-	clock.now = func() time.Time { return now }
-	t1 := now.UnixNano()
-	_, ok := clock.Update(unixNanosToNTP(t1), 0, TimingPacket{
-		Kind:      KindTimingReply,
-		NTPRemote: unixNanosToNTP(t1 + int64(time.Millisecond)),
-		NTPNow:    unixNanosToNTP(t1 + int64(time.Millisecond)),
-	})
-	if ok {
-		t.Error("ok = true after one sample")
-	}
-	if _, ok := clock.PlayoutTime(0, 0); ok {
-		t.Error("PlayoutTime succeeded after one sample")
 	}
 }
 

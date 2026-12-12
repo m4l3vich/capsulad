@@ -34,23 +34,20 @@ test('run readiness accepts the proto state shapes', () => {
   assert.equal(hasLiveRun(stopped), false)
 })
 
-test('the radio stopped Play launches with the saved station', () => {
+test('the radio stopped Play launches with the saved station over the default', () => {
   assert.deepEqual(coldPlayLaunch(play, radio, stopped, settings, stored), {
     arguments: [{ name: 'station', value: '2' }]
   })
+  assert.deepEqual(
+    coldPlayLaunch(play, radio, stopped, settings, [{ key: 'station', valueJson: '"Tone B"', hasValue: true }]),
+    { arguments: [{ name: 'station', value: 'Tone B' }] }
+  )
 })
 
 test('the setting default seeds a launch before a snapshot arrives', () => {
   assert.deepEqual(coldPlayLaunch(play, radio, stopped, settings, []), {
     arguments: [{ name: 'station', value: '1' }]
   })
-})
-
-test('a stored value wins over the schema default', () => {
-  assert.deepEqual(
-    coldPlayLaunch(play, radio, stopped, settings, [{ key: 'station', valueJson: '"Tone B"', hasValue: true }]),
-    { arguments: [{ name: 'station', value: 'Tone B' }] }
-  )
 })
 
 test('only the shipped radio contract is a cold Play', () => {

@@ -44,6 +44,9 @@ func TestFramingRoundTripSizes(t *testing.T) {
 		if err != nil || n != size {
 			t.Fatalf("size %d: Write = %d,%v", size, n, err)
 		}
+		if epA.writes != 1 {
+			t.Fatalf("size %d: underlying Write called %d times, want 1", size, epA.writes)
+		}
 		got := make([]byte, size)
 		if _, err := io.ReadFull(sB, got); err != nil {
 			t.Fatalf("size %d: ReadFull: %v", size, err)
@@ -121,35 +124,6 @@ func readN(t *testing.T, s *Session, n int) []byte {
 		off += m
 	}
 	return out
-}
-
-func TestTamperedBlockFails(t *testing.T) {
-	k1 := bytes.Repeat([]byte{0x44}, 32)
-	k2 := bytes.Repeat([]byte{0x55}, 32)
-	epA, epB := duplex()
-	sA, _ := NewSession(epA, k1, k2)
-	sB, _ := NewSession(epB, k2, k1)
-
-	if _, err := sA.Write(bytes.Repeat([]byte{0x7f}, 64)); err != nil {
-		t.Fatal(err)
-	}
-	// Flip one ciphertext byte (offset 2 is the first ciphertext byte).
-	epB.rd.Bytes()[2] ^= 0x01
-	if _, err := sB.ReadOne(); err == nil {
-		t.Fatal("expected tag verification failure")
-	}
-}
-
-func TestSingleWriteCall(t *testing.T) {
-	k := bytes.Repeat([]byte{0x66}, 32)
-	epA, _ := duplex()
-	sA, _ := NewSession(epA, k, k)
-	if _, err := sA.Write(bytes.Repeat([]byte{0x01}, 2048)); err != nil {
-		t.Fatal(err)
-	}
-	if epA.writes != 1 {
-		t.Fatalf("underlying Write called %d times, want 1", epA.writes)
-	}
 }
 
 func TestKeys(t *testing.T) {
@@ -247,74 +221,79 @@ func (r *failingRW) Read(p []byte) (int, error) {
 
 func (r *failingRW) Write(p []byte) (int, error) { return len(p), nil }
 
-func TestReadOutcomeCleanClose(t *testing.T) {
-	session := newKeySession(t, bytes.NewBuffer(nil))
-	if _, err := session.ReadOne(); err != io.EOF {
-		t.Fatalf("ReadOne on an empty stream = %v, want io.EOF", err)
+func TestReadOutcomes(t *testing.T) {
+	cases := []struct {
+		name        string
+		session     func(*testing.T) *Session
+		wantErr     error
+		wantExact   string
+		wantContain string
+		wantOutcome ReadOutcome
+		wantToken   string
+	}{
+		{
+			name:        "clean close",
+			session:     func(t *testing.T) *Session { return newKeySession(t, bytes.NewBuffer(nil)) },
+			wantErr:     io.EOF,
+			wantOutcome: ReadClosed,
+			wantToken:   "eof",
+		},
+		{
+			name:        "partial length",
+			session:     func(t *testing.T) *Session { return newKeySession(t, bytes.NewBuffer([]byte{0x05})) },
+			wantErr:     io.ErrUnexpectedEOF,
+			wantContain: "block length",
+			wantOutcome: ReadTruncatedLength,
+			wantToken:   "partial-length",
+		},
+		{
+			name: "partial body",
+			// Length 8 promises 8 ciphertext bytes and a 16-byte tag; deliver 3.
+			session:     func(t *testing.T) *Session { return newKeySession(t, bytes.NewBuffer([]byte{0x08, 0x00, 0xaa, 0xbb, 0xcc})) },
+			wantErr:     io.ErrUnexpectedEOF,
+			wantContain: "block body",
+			wantOutcome: ReadTruncatedBlock,
+			wantToken:   "partial-body",
+		},
+		{
+			name: "bad tag",
+			session: func(t *testing.T) *Session {
+				k1 := bytes.Repeat([]byte{0x44}, 32)
+				k2 := bytes.Repeat([]byte{0x55}, 32)
+				epA, epB := duplex()
+				sA, _ := NewSession(epA, k1, k2)
+				sB, _ := NewSession(epB, k2, k1)
+				if _, err := sA.Write(bytes.Repeat([]byte{0x7f}, 64)); err != nil {
+					t.Fatal(err)
+				}
+				epB.rd.Bytes()[2] ^= 0x01
+				return sB
+			},
+			wantExact:   errBadTag.Error(),
+			wantOutcome: ReadAuthFailed,
+			wantToken:   "bad-tag",
+		},
 	}
-	if got := ReadOutcomeOf(io.EOF); got != ReadClosed {
-		t.Fatalf("ReadOutcomeOf(io.EOF) = %v, want ReadClosed", got)
-	}
-	blocks, outcome := session.ReadStats()
-	if blocks != 0 || outcome != "eof" {
-		t.Fatalf("ReadStats = %d,%q, want 0,eof", blocks, outcome)
-	}
-}
-
-func TestReadOutcomePartialLength(t *testing.T) {
-	session := newKeySession(t, bytes.NewBuffer([]byte{0x05}))
-	_, err := session.ReadOne()
-	if !errors.Is(err, io.ErrUnexpectedEOF) {
-		t.Fatalf("ReadOne = %v, want io.ErrUnexpectedEOF", err)
-	}
-	if got := ReadOutcomeOf(err); got != ReadTruncatedLength {
-		t.Fatalf("ReadOutcomeOf = %v, want ReadTruncatedLength", got)
-	}
-	if !strings.Contains(err.Error(), "block length") {
-		t.Fatalf("error text changed: %q", err)
-	}
-	if blocks, outcome := session.ReadStats(); blocks != 0 || outcome != "partial-length" {
-		t.Fatalf("ReadStats = %d,%q, want 0,partial-length", blocks, outcome)
-	}
-}
-
-func TestReadOutcomePartialBody(t *testing.T) {
-	// Length 8 promises 8 ciphertext bytes and a 16-byte tag; deliver 3.
-	session := newKeySession(t, bytes.NewBuffer([]byte{0x08, 0x00, 0xaa, 0xbb, 0xcc}))
-	_, err := session.ReadOne()
-	if !errors.Is(err, io.ErrUnexpectedEOF) {
-		t.Fatalf("ReadOne = %v, want io.ErrUnexpectedEOF", err)
-	}
-	if got := ReadOutcomeOf(err); got != ReadTruncatedBlock {
-		t.Fatalf("ReadOutcomeOf = %v, want ReadTruncatedBlock", got)
-	}
-	if !strings.Contains(err.Error(), "block body") {
-		t.Fatalf("error text changed: %q", err)
-	}
-	if blocks, outcome := session.ReadStats(); blocks != 0 || outcome != "partial-body" {
-		t.Fatalf("ReadStats = %d,%q, want 0,partial-body", blocks, outcome)
-	}
-}
-
-func TestReadOutcomeBadTag(t *testing.T) {
-	k1 := bytes.Repeat([]byte{0x44}, 32)
-	k2 := bytes.Repeat([]byte{0x55}, 32)
-	epA, epB := duplex()
-	sA, _ := NewSession(epA, k1, k2)
-	sB, _ := NewSession(epB, k2, k1)
-	if _, err := sA.Write(bytes.Repeat([]byte{0x7f}, 64)); err != nil {
-		t.Fatal(err)
-	}
-	epB.rd.Bytes()[2] ^= 0x01
-	_, err := sB.ReadOne()
-	if err == nil || err.Error() != errBadTag.Error() {
-		t.Fatalf("ReadOne = %v, want the tag-mismatch message", err)
-	}
-	if got := ReadOutcomeOf(err); got != ReadAuthFailed {
-		t.Fatalf("ReadOutcomeOf = %v, want ReadAuthFailed", got)
-	}
-	if blocks, outcome := sB.ReadStats(); blocks != 0 || outcome != "bad-tag" {
-		t.Fatalf("ReadStats = %d,%q, want 0,bad-tag", blocks, outcome)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			session := tc.session(t)
+			_, err := session.ReadOne()
+			if tc.wantErr != nil && !errors.Is(err, tc.wantErr) {
+				t.Fatalf("ReadOne = %v, want %v", err, tc.wantErr)
+			}
+			if tc.wantExact != "" && (err == nil || err.Error() != tc.wantExact) {
+				t.Fatalf("ReadOne = %v, want %q", err, tc.wantExact)
+			}
+			if tc.wantContain != "" && (err == nil || !strings.Contains(err.Error(), tc.wantContain)) {
+				t.Fatalf("error text changed: %q", err)
+			}
+			if got := ReadOutcomeOf(err); got != tc.wantOutcome {
+				t.Fatalf("ReadOutcomeOf = %v, want %v", got, tc.wantOutcome)
+			}
+			if blocks, outcome := session.ReadStats(); blocks != 0 || outcome != tc.wantToken {
+				t.Fatalf("ReadStats = %d,%q, want 0,%s", blocks, outcome, tc.wantToken)
+			}
+		})
 	}
 }
 
@@ -456,54 +435,65 @@ func TestWriteCompletesShortWrites(t *testing.T) {
 	}
 }
 
-func TestWriteNoProgressIsShortWrite(t *testing.T) {
-	key := bytes.Repeat([]byte{0x6b}, 32)
-	writer := &zeroWriter{}
-	session, err := NewSession(writer, key, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	n, err := session.Write([]byte("payload"))
-	if n != 0 || !errors.Is(err, io.ErrShortWrite) {
-		t.Fatalf("Write = %d,%v, want 0,io.ErrShortWrite", n, err)
-	}
-	if writer.calls != 1 {
-		t.Fatalf("underlying Write called %d times, want 1 (no spin)", writer.calls)
-	}
-}
-
-func TestWriteInvalidCountIsShortWrite(t *testing.T) {
-	key := bytes.Repeat([]byte{0x6c}, 32)
-	session, err := NewSession(&errWriter{n: 100, err: nil}, key, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	n, err := session.Write([]byte("payload"))
-	if n != 0 || !errors.Is(err, io.ErrShortWrite) {
-		t.Fatalf("Write = %d,%v, want 0,io.ErrShortWrite", n, err)
-	}
-}
-
-func TestWritePropagatesErrors(t *testing.T) {
-	key := bytes.Repeat([]byte{0x6d}, 32)
+func TestWriteErrors(t *testing.T) {
 	sentinel := errors.New("stream closed")
-	writer := &errWriter{n: 3, err: sentinel}
-	session, err := NewSession(writer, key, key)
-	if err != nil {
-		t.Fatal(err)
+	cases := []struct {
+		name      string
+		writer    func() (io.ReadWriter, func() int)
+		wantErr   error
+		wantCalls int
+	}{
+		{
+			name: "no progress is short write without spin",
+			writer: func() (io.ReadWriter, func() int) {
+				w := &zeroWriter{}
+				return w, func() int { return w.calls }
+			},
+			wantErr:   io.ErrShortWrite,
+			wantCalls: 1,
+		},
+		{
+			name: "invalid count is short write",
+			writer: func() (io.ReadWriter, func() int) {
+				w := &errWriter{n: 100}
+				return w, func() int { return w.calls }
+			},
+			wantErr: io.ErrShortWrite,
+		},
+		{
+			name: "partial error propagates",
+			writer: func() (io.ReadWriter, func() int) {
+				w := &errWriter{n: 3, err: sentinel}
+				return w, func() int { return w.calls }
+			},
+			wantErr: sentinel,
+		},
+		{
+			// A late error must not be reported as accepted plaintext either:
+			// payload + 2-byte length + 16-byte tag accepts the full ciphertext
+			// and then reports the error.
+			name: "full-count error propagates",
+			writer: func() (io.ReadWriter, func() int) {
+				w := &errWriter{n: len("payload") + 2 + 16, err: sentinel}
+				return w, func() int { return w.calls }
+			},
+			wantErr: sentinel,
+		},
 	}
-	n, err := session.Write([]byte("payload"))
-	if n != 0 || !errors.Is(err, sentinel) {
-		t.Fatalf("Write = %d,%v, want 0,%v", n, err, sentinel)
-	}
-	// A late error must not be reported as accepted plaintext either. The
-	// sealed frame is the payload plus a 2-byte length and a 16-byte tag, so
-	// this writer accepts the full ciphertext and then reports the error.
-	session, err = NewSession(&errWriter{n: len("payload") + 2 + 16, err: sentinel}, key, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if n, err := session.Write([]byte("payload")); n != 0 || !errors.Is(err, sentinel) {
-		t.Fatalf("full-count error Write = %d,%v, want 0,%v", n, err, sentinel)
+	key := bytes.Repeat([]byte{0x6b}, 32)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w, calls := tc.writer()
+			session, err := NewSession(w, key, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n, err := session.Write([]byte("payload")); n != 0 || !errors.Is(err, tc.wantErr) {
+				t.Fatalf("Write = %d,%v, want 0,%v", n, err, tc.wantErr)
+			}
+			if tc.wantCalls > 0 && calls() != tc.wantCalls {
+				t.Fatalf("underlying Write called %d times, want %d", calls(), tc.wantCalls)
+			}
+		})
 	}
 }

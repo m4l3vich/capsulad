@@ -184,38 +184,23 @@ func TestStoreSessionRetriesAfterAStatusOnlyWrite(t *testing.T) {
 	}
 }
 
-func TestStoreSessionSupersededOnAStaleToken(t *testing.T) {
-	caller := &fakeSettingsCaller{revision: 7, staleFirst: true}
-	a := storeSessionApp(caller, "TOKEN")
-	caller.onUpdate = func() {
-		a.mu.Lock()
-		a.values.VKAccessToken = "NEWER"
-		a.mu.Unlock()
-	}
-
-	err := a.storeSession(context.Background(),
-		vkSession{ID: "sid", Secret: "secret", AccountID: "acct"},
-		"ok: session accepted from the VK access token", "TOKEN")
-	if !errors.Is(err, errReauthSuperseded) {
-		t.Fatalf("error = %v, want errReauthSuperseded", err)
-	}
-	if caller.updates != 1 || caller.gets != 1 {
-		t.Fatalf("updates = %d gets = %d; a superseded exchange must not retry",
-			caller.updates, caller.gets)
-	}
-	if a.values.VKAccessToken != "NEWER" {
-		t.Fatalf("the newer token was changed: %q", a.values.VKAccessToken)
-	}
-	if a.revision != 7 {
-		t.Fatalf("revision = %d, want 7", a.revision)
-	}
-}
-
-func TestStoreSessionSupersededBeforeTheTokenRetry(t *testing.T) {
+func TestStoreSessionSuperseded(t *testing.T) {
 	for name, tc := range map[string]struct {
-		onGet func(*app)
-		wait  time.Duration
+		onUpdate func(*app)
+		onGet    func(*app)
+		wait     time.Duration
+		wantTok  string
+		wantRev  uint64
 	}{
+		"token arrives during Update": {
+			onUpdate: func(a *app) {
+				a.mu.Lock()
+				a.values.VKAccessToken = "NEWER"
+				a.mu.Unlock()
+			},
+			wantTok: "NEWER",
+			wantRev: 7,
+		},
 		"token arrives during Get": {
 			onGet: func(a *app) {
 				a.mu.Lock()
@@ -223,9 +208,13 @@ func TestStoreSessionSupersededBeforeTheTokenRetry(t *testing.T) {
 				a.revision = 8
 				a.mu.Unlock()
 			},
+			wantTok: "NEWER",
+			wantRev: 8,
 		},
 		"event timeout": {
-			wait: 30 * time.Millisecond,
+			wait:    30 * time.Millisecond,
+			wantTok: "TOKEN",
+			wantRev: 7,
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -233,6 +222,10 @@ func TestStoreSessionSupersededBeforeTheTokenRetry(t *testing.T) {
 			a := storeSessionApp(caller, "TOKEN")
 			if tc.wait != 0 {
 				a.settingsWait = tc.wait
+			}
+			if tc.onUpdate != nil {
+				caller.revision = 7
+				caller.onUpdate = func() { tc.onUpdate(a) }
 			}
 			if tc.onGet != nil {
 				caller.onGet = func() { tc.onGet(a) }
@@ -245,20 +238,14 @@ func TestStoreSessionSupersededBeforeTheTokenRetry(t *testing.T) {
 				t.Fatalf("error = %v, want errReauthSuperseded", err)
 			}
 			if caller.updates != 1 || caller.gets != 1 {
-				t.Fatalf("updates = %d gets = %d; want one stale attempt and one Get",
+				t.Fatalf("updates = %d gets = %d; a superseded exchange must not retry",
 					caller.updates, caller.gets)
 			}
-			wantToken := "TOKEN"
-			wantRevision := uint64(7)
-			if tc.onGet != nil {
-				wantToken = "NEWER"
-				wantRevision = 8
+			if a.values.VKAccessToken != tc.wantTok {
+				t.Fatalf("token = %q, want %q", a.values.VKAccessToken, tc.wantTok)
 			}
-			if a.values.VKAccessToken != wantToken {
-				t.Fatalf("token = %q, want %q", a.values.VKAccessToken, wantToken)
-			}
-			if a.revision != wantRevision {
-				t.Fatalf("revision = %d, want %d (no retry CAS)", a.revision, wantRevision)
+			if a.revision != tc.wantRev {
+				t.Fatalf("revision = %d, want %d (no retry CAS)", a.revision, tc.wantRev)
 			}
 		})
 	}

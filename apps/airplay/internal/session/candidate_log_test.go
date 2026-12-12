@@ -170,6 +170,24 @@ func TestCandidateSummaryCountsReservationRefusal(t *testing.T) {
 	if response.status != 503 {
 		t.Fatalf("blocked ANNOUNCE = %d, want 503", response.status)
 	}
+	if mgr.Active() != nil {
+		t.Fatal("a candidate without ownership became the live session")
+	}
+	// The refusal is followed by a closed control connection and one summary.
+	readDone := make(chan error, 1)
+	go func() {
+		buf := make([]byte, 1)
+		_, err := blockedClient.reader.Read(buf)
+		readDone <- err
+	}()
+	select {
+	case err := <-readDone:
+		if err == nil {
+			t.Fatal("the refused connection stayed open")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the refused connection was not closed")
+	}
 	waitUntil(t, "the refusal summary", func() bool {
 		return len(logs.matching("last ANNOUNCE -> 503")) == 1
 	})
@@ -390,87 +408,70 @@ func TestRTSPParseClassSeparatesHAPFromRTSP(t *testing.T) {
 	}
 }
 
-// TestEncryptedCandidateSummaryAttributesTruncatedBlockToHAP sends a HAP
-// length prefix with an incomplete ciphertext/tag. RTSP may replace the
-// hapcrypt error with a bare header/body EOF while reading; the recorded HAP
-// outcome must keep the summary's RTSP class empty.
-func TestEncryptedCandidateSummaryAttributesTruncatedBlockToHAP(t *testing.T) {
-	mgr, transport, _, _, _, clientKey, pairingID := newTestManager(t)
-	logs := &logCollector{}
-	mgr.logf = logs.logf
-	if err := mgr.Start(); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	defer mgr.Close()
+// TestEncryptedCandidateSummaryDistinguishesHAPAndRTSPTruncation pins the
+// attribution boundary when a declared RTSP body is cut off: an incomplete raw
+// HAP frame is reported as hap=partial-body with rtsp=none, whereas a clean HAP
+// EOF after the header block reports both hap=eof and rtsp=body.
+func TestEncryptedCandidateSummaryDistinguishesHAPAndRTSPTruncation(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		trailing []byte
+		want     []string
+		forbid   []string
+	}{
+		{
+			name:     "truncated HAP block",
+			trailing: []byte{0x10, 0x00, 0x01},
+			want:     []string{"hap=partial-body/1", "rtsp=none"},
+			forbid:   []string{"rtsp=body", "rtsp=headers"},
+		},
+		{
+			name: "truncated RTSP body at clean HAP EOF",
+			want: []string{"hap=eof/1", "rtsp=body"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mgr, transport, _, _, _, clientKey, pairingID := newTestManager(t)
+			logs := &logCollector{}
+			mgr.logf = logs.logf
+			if err := mgr.Start(); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			defer mgr.Close()
 
-	stream, client := dialSender(t, mgr, transport)
-	waitUntil(t, "the candidate", func() bool { return pendingCount(mgr) == 1 })
-	shared := pairVerify(t, client, pairingID, clientKey)
-	control := hapcrypt.ControlChannelKeys(shared)
-	encrypted, err := hapcrypt.NewSession(stream, control.Inbound, control.Outbound)
-	if err != nil {
-		t.Fatalf("client channel: %v", err)
-	}
-	// One complete HAP block carries RTSP headers that declare a body. The
-	// body is then cut off by an incomplete raw HAP frame, so the RTSP body
-	// read sees a partial encrypted block rather than a clean EOF or a first
-	// frame truncation in Peek.
-	if _, err := encrypted.Write([]byte("SETUP /1 RTSP/1.0\r\nCSeq: 3\r\nContent-Length: 10\r\n\r\n")); err != nil {
-		t.Fatalf("write header block: %v", err)
-	}
-	if _, err := stream.Write([]byte{0x10, 0x00, 0x01}); err != nil {
-		t.Fatalf("write truncated HAP block: %v", err)
-	}
-	if err := stream.Close(); err != nil {
-		t.Fatalf("close: %v", err)
-	}
-	waitUntil(t, "the truncated-block summary", func() bool {
-		return len(logs.matching("ended before starting a session")) == 1
-	})
-	line := logs.matching("ended before starting a session")[0]
-	for _, want := range []string{"hap=partial-body/1", "rtsp=none"} {
-		if !strings.Contains(line, want) {
-			t.Fatalf("summary %q does not contain %q", line, want)
-		}
-	}
-	if strings.Contains(line, "rtsp=body") || strings.Contains(line, "rtsp=headers") {
-		t.Fatalf("HAP truncation was mislabeled as an RTSP parse failure: %q", line)
-	}
-}
-
-// TestEncryptedCandidateSummaryReportsTruncatedRTSPBody sends a complete HAP
-// block carrying RTSP headers whose declared body never arrives. That is a real
-// RTSP body failure at a clean HAP EOF, so both classes may be reported.
-func TestEncryptedCandidateSummaryReportsTruncatedRTSPBody(t *testing.T) {
-	mgr, transport, _, _, _, clientKey, pairingID := newTestManager(t)
-	logs := &logCollector{}
-	mgr.logf = logs.logf
-	if err := mgr.Start(); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	defer mgr.Close()
-
-	stream, client := dialSender(t, mgr, transport)
-	waitUntil(t, "the candidate", func() bool { return pendingCount(mgr) == 1 })
-	shared := pairVerify(t, client, pairingID, clientKey)
-	control := hapcrypt.ControlChannelKeys(shared)
-	encrypted, err := hapcrypt.NewSession(stream, control.Inbound, control.Outbound)
-	if err != nil {
-		t.Fatalf("client channel: %v", err)
-	}
-	if _, err := encrypted.Write([]byte("SETUP /1 RTSP/1.0\r\nCSeq: 3\r\nContent-Length: 10\r\n\r\n")); err != nil {
-		t.Fatalf("write encrypted truncated body: %v", err)
-	}
-	if err := stream.Close(); err != nil {
-		t.Fatalf("close: %v", err)
-	}
-	waitUntil(t, "the truncated-body summary", func() bool {
-		return len(logs.matching("ended before starting a session")) == 1
-	})
-	line := logs.matching("ended before starting a session")[0]
-	for _, want := range []string{"hap=eof/1", "rtsp=body"} {
-		if !strings.Contains(line, want) {
-			t.Fatalf("summary %q does not contain %q", line, want)
-		}
+			stream, client := dialSender(t, mgr, transport)
+			waitUntil(t, "the candidate", func() bool { return pendingCount(mgr) == 1 })
+			shared := pairVerify(t, client, pairingID, clientKey)
+			control := hapcrypt.ControlChannelKeys(shared)
+			encrypted, err := hapcrypt.NewSession(stream, control.Inbound, control.Outbound)
+			if err != nil {
+				t.Fatalf("client channel: %v", err)
+			}
+			if _, err := encrypted.Write([]byte("SETUP /1 RTSP/1.0\r\nCSeq: 3\r\nContent-Length: 10\r\n\r\n")); err != nil {
+				t.Fatalf("write header block: %v", err)
+			}
+			if len(tc.trailing) > 0 {
+				if _, err := stream.Write(tc.trailing); err != nil {
+					t.Fatalf("write truncated HAP block: %v", err)
+				}
+			}
+			if err := stream.Close(); err != nil {
+				t.Fatalf("close: %v", err)
+			}
+			waitUntil(t, "the truncation summary", func() bool {
+				return len(logs.matching("ended before starting a session")) == 1
+			})
+			line := logs.matching("ended before starting a session")[0]
+			for _, want := range tc.want {
+				if !strings.Contains(line, want) {
+					t.Fatalf("summary %q does not contain %q", line, want)
+				}
+			}
+			for _, forbid := range tc.forbid {
+				if strings.Contains(line, forbid) {
+					t.Fatalf("summary %q unexpectedly contains %q", line, forbid)
+				}
+			}
+		})
 	}
 }

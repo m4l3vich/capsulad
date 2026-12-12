@@ -184,58 +184,9 @@ func TestMiniStockRingUsesLogicalOrder(t *testing.T) {
 	}
 }
 
-// TestMiniListeningPaletteUsesLevel pins the zero-duration shape: all 51
-// frames are a palette selected by the normalized microphone level, not a
-// timeline. Frame 0 stays visible, and updates preserve the effect phase.
-func TestMiniListeningPaletteUsesLevel(t *testing.T) {
-	frames := make([]map[string]any, 51)
-	for i := range frames {
-		colors := make([]string, 12)
-		for pixel := range colors {
-			colors[pixel] = fmt.Sprintf("#0001%02x", i)
-		}
-		frames[i] = map[string]any{"duration": 0, "colors": colors}
-	}
-	a, err := LoadStockRingAnimation(writeStockFrames(t, "listening.json", frames), StockRingOptions{Entries: 12, AllowLevelPalette: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !a.levelIndexed {
-		t.Fatal("zero-duration listening table was treated as a timeline")
-	}
-	m := NewManager(ids.NewClock(), nil, nil)
-	m.SetStockRingAnimations(map[string]*StockRingAnimation{"system.ring.assistant.listening": a})
-	p := m.Open("light.ring.main", "app", "run", Ring)
-	if err := m.Update(p, RingEffect("system.ring.assistant.listening", presets.Params{"level": 0.5})); err != nil {
-		t.Fatal(err)
-	}
-	start := p.effectStart
-	px, ok := p.RenderRing(backend.RingCaps{PixelCount: 12}, start)
-	if !ok || px[0].B != 25 {
-		t.Fatalf("level 0.5 frame = %v", px)
-	}
-	if err := m.Update(p, RingEffect("system.ring.assistant.listening", presets.Params{"level": 1.0})); err != nil {
-		t.Fatal(err)
-	}
-	if p.effectStart != start {
-		t.Fatal("level update restarted the listening phase")
-	}
-	px, _ = p.RenderRing(backend.RingCaps{PixelCount: 12}, start)
-	if px[0].B != 50 {
-		t.Fatalf("level 1.0 frame = %v", px)
-	}
-	if err := m.Update(p, RingEffect("system.ring.assistant.listening", presets.Params{"level": 0.0})); err != nil {
-		t.Fatal(err)
-	}
-	px, _ = p.RenderRing(backend.RingCaps{PixelCount: 12}, start)
-	if px[0].B != 0 || px[0].G != 1 {
-		t.Fatalf("level 0 frame = %v", px)
-	}
-}
-
 // TestMiniListeningIntroThenPalette pins the recovered stock sequence: one
-// timed listening_start pass ending at the level-zero palette, then the level
-// palette. The intro is visible immediately (the existing dark-frame safety
+// timed listening_start pass ending at the level-zero palette, then the 51-frame
+// level-indexed palette. The intro is visible immediately (dark-frame safety
 // applies) and never restarts on level updates.
 func TestMiniListeningIntroThenPalette(t *testing.T) {
 	black := make([]string, 12)
@@ -266,6 +217,9 @@ func TestMiniListeningIntroThenPalette(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if !a.levelIndexed {
+		t.Fatal("zero-duration listening table was treated as a timeline")
+	}
 	if err := a.SetIntro(intro); err != nil {
 		t.Fatal(err)
 	}
@@ -291,6 +245,16 @@ func TestMiniListeningIntroThenPalette(t *testing.T) {
 	px, _ = p.RenderRing(backend.RingCaps{PixelCount: 12}, start+650000000)
 	if px[0].G != 1 || px[0].B != 25 {
 		t.Fatalf("intro replayed after its single pass: %v", px)
+	}
+	if err := m.Update(p, RingEffect("system.ring.assistant.listening", presets.Params{"level": 1.0})); err != nil {
+		t.Fatal(err)
+	}
+	if p.effectStart != start {
+		t.Fatal("level update restarted the listening phase")
+	}
+	px, _ = p.RenderRing(backend.RingCaps{PixelCount: 12}, start+650000000)
+	if px[0].B != 50 {
+		t.Fatalf("level 1.0 frame = %v", px)
 	}
 	if err := m.Update(p, RingEffect("system.ring.assistant.listening", presets.Params{"level": 0.0})); err != nil {
 		t.Fatal(err)

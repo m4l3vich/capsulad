@@ -232,12 +232,29 @@ func TestVolumeTransportTargetsDisplayedSource(t *testing.T) {
 		t.Fatalf("foreign acquired transport captured the displayed volume = %d ok=%v", volume, ok)
 	}
 	b.transport = displayedTransport
+	objs[displayed+"/sep2/fd1"] = obj("org.bluez.MediaTransport1", map[string]dbus.Variant{
+		"Device": dbus.MakeVariant(displayed), "State": dbus.MakeVariant("active"), "Volume": dbus.MakeVariant(uint16(100)),
+	})
+	if volume, ok := volumeVia(b, objs, "AA:BB:CC:DD:EE:01"); !ok || volume != 40 {
+		t.Fatalf("acquired transport volume = %d ok=%v, want 40", volume, ok)
+	}
 	delete(objs[displayedTransport]["org.bluez.MediaTransport1"], "Volume")
 	if path, _, hasVolume := b.volumeTarget(objs, "AA:BB:CC:DD:EE:01"); path != displayedTransport || hasVolume {
 		t.Fatalf("acquired target = %q hasVolume=%v, want it without Volume", path, hasVolume)
 	}
+	b.transport = foreignTransport
+	if path, _, hasVolume := b.volumeTarget(objs, "AA:BB:CC:DD:EE:01"); path != displayed+"/sep2/fd1" || !hasVolume {
+		t.Fatalf("fallback target = %q hasVolume=%v, want second transport with Volume", path, hasVolume)
+	}
+	delete(objs, displayed+"/sep2/fd1")
+	if path, _, hasVolume := b.volumeTarget(objs, "AA:BB:CC:DD:EE:01"); path != "" || hasVolume {
+		t.Fatalf("transport without Volume resolved %q", path)
+	}
 	if path, _ := findVolumeTransport(objs, ""); path != "" {
 		t.Fatalf("empty device selected %q", path)
+	}
+	if path, _, _ := b.volumeTarget(objs, "AA:BB:CC:DD:EE:77"); path != "" {
+		t.Fatalf("unknown device resolved transport %q", path)
 	}
 }
 
@@ -1227,67 +1244,6 @@ func TestAudioLinkAssertsA2DPTransport(t *testing.T) {
 	}
 	if got := strings.Join(peripheral.ProfilesUp(), ","); got != "acl-only" {
 		t.Fatalf("peripheral profiles up = %q", got)
-	}
-}
-
-// The transport acquired by this sink is the first volume target, and a target
-// without the Volume property reports "no absolute volume" rather than "no
-// transport" - that distinction is the whole defect.
-func TestVolumeTargetPrefersAcquiredTransport(t *testing.T) {
-	const addr = "AA:BB:CC:DD:EE:01"
-	dev := dbus.ObjectPath("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01")
-	acquired := dev + "/sep1/fd0"
-	second := dev + "/sep1/fd1"
-	objs := map[dbus.ObjectPath]map[string]map[string]dbus.Variant{
-		dev: obj("org.bluez.Device1", map[string]dbus.Variant{
-			"Address": dbus.MakeVariant(addr), "Alias": dbus.MakeVariant("Phone"),
-			"Connected": dbus.MakeVariant(true),
-		}),
-		acquired: obj("org.bluez.MediaTransport1", map[string]dbus.Variant{
-			"UUID": dbus.MakeVariant(a2dpSinkUUID), "Codec": dbus.MakeVariant(byte(0)),
-			"State": dbus.MakeVariant("active"), "Device": dbus.MakeVariant(dev),
-			"Volume": dbus.MakeVariant(uint16(64)),
-		}),
-		second: obj("org.bluez.MediaTransport1", map[string]dbus.Variant{
-			"UUID": dbus.MakeVariant(a2dpSinkUUID), "Codec": dbus.MakeVariant(byte(0)),
-			"State": dbus.MakeVariant("active"), "Device": dbus.MakeVariant(dev),
-			"Volume": dbus.MakeVariant(uint16(100)),
-		}),
-	}
-	b := &BlueZ{}
-	b.transport = acquired
-	path, props, hasVolume := b.volumeTarget(objs, addr)
-	if path != acquired || !hasVolume || transportVolumeValue(props) != 64 {
-		t.Fatalf("target = %q hasVolume=%v volume=%d, want the acquired transport with 64",
-			path, hasVolume, transportVolumeValue(props))
-	}
-
-	// BlueZ has not created Volume yet: the acquired transport is still the
-	// target, so the caller can tell "no absolute volume" from "no transport".
-	delete(objs[acquired]["org.bluez.MediaTransport1"], "Volume")
-	path, _, hasVolume = b.volumeTarget(objs, addr)
-	if path != acquired || hasVolume {
-		t.Fatalf("target = %q hasVolume=%v, want the acquired transport without Volume", path, hasVolume)
-	}
-
-	// An acquired transport of another source must not be used.
-	other := dbus.ObjectPath("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_09")
-	objs[other] = obj("org.bluez.Device1", map[string]dbus.Variant{
-		"Address": dbus.MakeVariant("AA:BB:CC:DD:EE:09"), "Connected": dbus.MakeVariant(true),
-	})
-	foreign := other + "/sep1/fd0"
-	objs[foreign] = obj("org.bluez.MediaTransport1", map[string]dbus.Variant{
-		"Device": dbus.MakeVariant(other), "State": dbus.MakeVariant("active"),
-		"Volume": dbus.MakeVariant(uint16(10)),
-	})
-	b.transport = foreign
-	if path, _, hasVolume = b.volumeTarget(objs, addr); path != second || !hasVolume {
-		t.Fatalf("target = %q hasVolume=%v, want the displayed source's volume transport", path, hasVolume)
-	}
-
-	// No transport at all is not an absolute-volume verdict.
-	if path, _, _ = b.volumeTarget(objs, "AA:BB:CC:DD:EE:77"); path != "" {
-		t.Fatalf("unknown device resolved transport %q", path)
 	}
 }
 

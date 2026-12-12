@@ -56,15 +56,13 @@ func TestCatalogAuthenticatedInstall(t *testing.T) {
 		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), ContentLength: int64(len(body)), Request: r}, nil
 	}))
 	called := false
+	var lastConfirmed string
 	env.srv.InstallOfficial = func(_ context.Context, r io.Reader, id, version, confirmed string) (*frameworkv1.InstallApplicationResult, error) {
 		data, err := io.ReadAll(r)
 		if err != nil || string(data) != archive || id != "org.capsulad.airplay" || version != "1.1.0" {
 			t.Errorf("installation: %q %q %q: %v", data, id, version, err)
 		}
-		if confirmed != "" {
-			t.Errorf("unexpected confirmation digest %q", confirmed)
-		}
-		called = true
+		called, lastConfirmed = true, confirmed
 		return &frameworkv1.InstallApplicationResult{}, nil
 	}
 	c := env.client(t)
@@ -94,8 +92,15 @@ func TestCatalogAuthenticatedInstall(t *testing.T) {
 	}
 	body = fmt.Sprintf(`{"id":"org.capsulad.airplay","version":"1.1.0","token":%q}`, offers[0].Token)
 	code, result := rawRequest(t, c, http.MethodPost, env.ts.URL+"/api/apps/catalog", strings.NewReader(body), "application/json", map[string]string{"X-Capsulad-CSRF": token})
-	if code != http.StatusOK || !called {
-		t.Fatalf("install status = %d, result = %v, called = %v", code, result, called)
+	if code != http.StatusOK || !called || lastConfirmed != "" {
+		t.Fatalf("install status = %d, result = %v, called = %v, confirmed = %q", code, result, called, lastConfirmed)
+	}
+	called = false
+	confirmedBody := fmt.Sprintf(`{"id":"org.capsulad.airplay","version":"1.1.0","token":%q,"confirmed_unattested_sha256":%q}`,
+		offers[0].Token, testUnattestedSHA)
+	code, result = rawRequest(t, c, http.MethodPost, env.ts.URL+"/api/apps/catalog", strings.NewReader(confirmedBody), "application/json", map[string]string{"X-Capsulad-CSRF": token})
+	if code != http.StatusOK || !called || lastConfirmed != testUnattestedSHA {
+		t.Fatalf("confirmed catalog install = %d %v, called=%v confirmed=%q", code, result, called, lastConfirmed)
 	}
 	called = false
 	newSum := sha256.Sum256([]byte("replacement package"))

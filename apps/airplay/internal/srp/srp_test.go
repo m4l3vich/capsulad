@@ -51,7 +51,14 @@ func TestServerAcceptsCorrectProof(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	A, m1, m2, K := client(t, "Pair-Setup", "", s.Salt(), s.PublicKey())
+	B := s.PublicKey()
+	if len(B) == 0 || B[0] == 0 {
+		t.Fatalf("public key is not minimal-length: %x", B[:min(4, len(B))])
+	}
+	if len(s.Salt()) != 16 {
+		t.Fatalf("salt length = %d", len(s.Salt()))
+	}
+	A, m1, m2, K := client(t, "Pair-Setup", "", s.Salt(), B)
 	if err := s.SetClientPublicKey(A); err != nil {
 		t.Fatal(err)
 	}
@@ -95,19 +102,5 @@ func TestSetClientPublicKeyValidation(t *testing.T) {
 	}
 	if err := s.SetClientPublicKey(bigN.Bytes()); err == nil {
 		t.Fatal("expected rejection of A = 0 mod N")
-	}
-}
-
-func TestPublicKeyMinimal(t *testing.T) {
-	s, err := NewServer("Pair-Setup", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	B := s.PublicKey()
-	if len(B) == 0 || B[0] == 0 {
-		t.Fatalf("public key is not minimal-length: %x", B[:min(4, len(B))])
-	}
-	if len(s.Salt()) != 16 {
-		t.Fatalf("salt length = %d", len(s.Salt()))
 	}
 }

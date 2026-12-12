@@ -146,14 +146,10 @@ func TestWifiConnectSendsTheBodyAndNeverPrintsThePassphrase(t *testing.T) {
 	}
 }
 
-func TestWifiConnectRejectsConflictingPasswordFlags(t *testing.T) {
-	err := runWifi([]string{"connect", "Home", "-password", "a", "-password-stdin"}, t.TempDir(), "", false)
-	if err == nil || !strings.Contains(err.Error(), "not both") {
+func TestWifiConnectRejectsBadPasswordArgs(t *testing.T) {
+	if err := runWifi([]string{"connect", "Home", "-password", "a", "-password-stdin"}, t.TempDir(), "", false); err == nil || !strings.Contains(err.Error(), "not both") {
 		t.Fatalf("conflicting password flags: %v", err)
 	}
-}
-
-func TestWifiConnectDoesNotEchoPositionalPassphrase(t *testing.T) {
 	err := runWifi([]string{"connect", "Home", "hunter2-positional"}, t.TempDir(), "", false)
 	if err == nil {
 		t.Fatal("a positional passphrase was accepted")
@@ -262,30 +258,6 @@ func TestWifiReportsUninitialisedWebUI(t *testing.T) {
 	err := runWifi([]string{"status", "-web-url", "https://127.0.0.1:8443"}, t.TempDir(), "", false)
 	if err == nil || !strings.Contains(err.Error(), "auth init") {
 		t.Fatalf("uninitialised store: %v", err)
-	}
-}
-
-func TestReadStdinLine(t *testing.T) {
-	for _, tc := range []struct {
-		input string
-		want  string
-		fail  bool
-	}{
-		{input: "correct horse\n", want: "correct horse"},
-		{input: "correct horse\r\n", want: "correct horse"},
-		{input: "\n", want: ""},
-		{input: "", fail: true},
-	} {
-		got, err := readStdinLine(strings.NewReader(tc.input))
-		if tc.fail {
-			if err == nil {
-				t.Errorf("input %q: expected an error, got %q", tc.input, got)
-			}
-			continue
-		}
-		if err != nil || got != tc.want {
-			t.Errorf("input %q: got %q, %v; want %q", tc.input, got, err, tc.want)
-		}
 	}
 }
 

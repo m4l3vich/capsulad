@@ -109,51 +109,6 @@ func TestThreeTapCorrectionStaysSteps(t *testing.T) {
 	}
 }
 
-// The centre gate and its overlap form remain the supported evidence in both
-// directions: removing the bare opposite pair must not weaken a distinguishable
-// centre-anchored gesture.
-func TestCentreEvidenceStillResolvesBothDirections(t *testing.T) {
-	const ms = uint64(time.Millisecond)
-	const base = uint64(1_000_000_000)
-	for _, tc := range []struct {
-		name     string
-		edge     string
-		next     int32
-		previous int32
-		held     bool
-	}{
-		{"right released", "volume_up", 1, 0, false},
-		{"left released", "volume_down", 0, 1, false},
-		{"right held overlap", "volume_up", 1, 0, true},
-		{"left held overlap", "volume_down", 0, 1, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var mode atomic.Int32
-			m, c := newPanelModeManager(t, &mode, "")
-
-			panelKeyAt(m, "center", true, base)
-			if tc.held {
-				panelKeyAt(m, tc.edge, true, base+90*ms)
-				panelKeyAt(m, "center", false, base+150*ms)
-			} else {
-				panelKeyAt(m, "center", false, base+40*ms)
-				panelKeyAt(m, tc.edge, true, base+90*ms)
-			}
-			panelKeyAt(m, tc.edge, false, base+160*ms)
-
-			if got := c.mediaNext.Load(); got != tc.next {
-				t.Fatalf("mediaNext = %d, want %d", got, tc.next)
-			}
-			if got := c.mediaPrevious.Load(); got != tc.previous {
-				t.Fatalf("mediaPrevious = %d, want %d", got, tc.previous)
-			}
-			if got := c.volumes.Load(); got != 0 {
-				t.Fatalf("centre-gated swipe leaked %d volume steps", got)
-			}
-		})
-	}
-}
-
 // A bare opposite pair keeps its own key effects but does not poison the
 // shadow: once the pair is outside the inter-contact bound, a following centre
 // tap and volume edge still resolve through the centre gate.

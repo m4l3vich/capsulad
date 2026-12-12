@@ -291,7 +291,7 @@ func TestPortalRejectsInvalidConnectWithoutCallingBackend(t *testing.T) {
 	}
 }
 
-func TestPortalTokenExpiryBoundary(t *testing.T) {
+func TestPortalTokenExpiryBoundaryAndGETScanDisallowed(t *testing.T) {
 	backend := &fakeController{status: Status{Available: true, State: StateAPFallback, APActive: true}}
 	p, h := testPortal(t, backend)
 	token := portalToken(t, h, "192.168.4.50:1234")
@@ -305,18 +305,8 @@ func TestPortalTokenExpiryBoundary(t *testing.T) {
 	if expired.Code != http.StatusForbidden {
 		t.Fatalf("token one second past expiry = %d", expired.Code)
 	}
-}
 
-func TestPortalTokenExpiresAndGETScanIsNotAllowed(t *testing.T) {
-	backend := &fakeController{status: Status{Available: true, State: StateAPFallback, APActive: true}}
-	p, h := testPortal(t, backend)
-	token := portalToken(t, h, "192.168.4.50:1234")
-	p.now = func() time.Time { return time.Unix(1_700_000_000+int64(portalTokenLifetime/time.Second)+120, 0) }
-	rec := portalPost(h, "/scan", "192.168.4.50:1234", "192.168.4.1", "", url.Values{"token": {token}})
-	if rec.Code != http.StatusForbidden {
-		t.Fatalf("expired token = %d", rec.Code)
-	}
-
+	beforeScans := backend.scanCount()
 	get := httptest.NewRequest(http.MethodGet, "http://192.168.4.1/scan", nil)
 	get.RemoteAddr = "192.168.4.50:1234"
 	get.Host = "192.168.4.1"
@@ -325,7 +315,7 @@ func TestPortalTokenExpiresAndGETScanIsNotAllowed(t *testing.T) {
 	if getRec.Code != http.StatusMethodNotAllowed && getRec.Code != http.StatusNotFound && getRec.Code != http.StatusFound {
 		t.Fatalf("GET /scan = %d", getRec.Code)
 	}
-	if backend.scanCount() != 0 {
+	if backend.scanCount() != beforeScans {
 		t.Fatal("GET /scan triggered a scan")
 	}
 }

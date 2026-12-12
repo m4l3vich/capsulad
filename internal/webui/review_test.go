@@ -188,107 +188,54 @@ func TestTrainingCleanEOFIsNotAnError(t *testing.T) {
 	}
 }
 
-// TestTrainingEOFWithoutInstallIsReported covers a stream that ends before the
-// installed event: success must never be synthesized.
-func TestTrainingEOFWithoutInstallIsReported(t *testing.T) {
-	c, _, id := startTraining(t, &scriptedTrainer{stages: []*frameworkv1.TrainWakewordEvent{{Stage: "fit"}}})
-	for {
-		p := waitTrainingFrame(t, c, id, 2*time.Second)
-		if p == nil {
-			t.Fatal("no error progress after an unconfirmed stream end")
-		}
-		if p.GetStage() == "error" {
-			if p.GetLog() != msgTrainingEndedWithoutInstall {
-				t.Fatalf("unconfirmed end message = %q, want %q", p.GetLog(), msgTrainingEndedWithoutInstall)
+// TestTrainingLocalCancelReportsUnknownModel covers local cancellation at
+// every stream lifecycle stage: before any progress, after early progress, and
+// during install. Because gRPC buffering and atomic rename races can hide a
+// later commit, all three report unknown outcome and cancel the upstream RPC.
+func TestTrainingLocalCancelReportsUnknownModel(t *testing.T) {
+	cases := []struct {
+		name   string
+		stages []*frameworkv1.TrainWakewordEvent
+	}{
+		{"before-any-progress", nil},
+		{"before-install", []*frameworkv1.TrainWakewordEvent{{Stage: "fit", Fraction: 0.4}}},
+		{"during-install", []*frameworkv1.TrainWakewordEvent{{Stage: "fit"}, {Stage: "install", Fraction: 0.98}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			trainer := &scriptedTrainer{
+				stages:    tc.stages,
+				block:     true,
+				cancelled: make(chan struct{}),
 			}
-			return
-		}
-	}
-}
-
-// TestTrainingCancelDuringInstallReportsUnknownModel covers the cancel/commit
-// race: once the run reported installation stages, a cancel may have lost to
-// the atomic rename, so the browser must not be told the old model is intact.
-func TestTrainingCancelDuringInstallReportsUnknownModel(t *testing.T) {
-	trainer := &scriptedTrainer{
-		stages:    []*frameworkv1.TrainWakewordEvent{{Stage: "fit"}, {Stage: "install", Fraction: 0.98}},
-		block:     true,
-		cancelled: make(chan struct{}),
-	}
-	c, _, id := startTraining(t, trainer)
-	if p := waitTrainingFrame(t, c, id, 2*time.Second); p == nil || p.GetStage() != "fit" {
-		t.Fatalf("fit progress: %+v", p)
-	}
-	if p := waitTrainingFrame(t, c, id, 2*time.Second); p == nil || p.GetStage() != "install" {
-		t.Fatalf("install progress: %+v", p)
-	}
-	c.cancelOperation(id)
-	p := waitTrainingFrame(t, c, id, 2*time.Second)
-	if p == nil || p.GetStage() != "error" {
-		t.Fatalf("cancellation progress: %+v", p)
-	}
-	if p.GetLog() != msgTrainingResultUnknown {
-		t.Fatalf("cancel during install message = %q, want %q", p.GetLog(), msgTrainingResultUnknown)
-	}
-	select {
-	case <-trainer.cancelled:
-	case <-time.After(2 * time.Second):
-		t.Fatal("training stream context was not cancelled")
-	}
-}
-
-// TestTrainingCancelBeforeInstallReportsUnknownModel covers a local cancel
-// after early progress. Last observed progress cannot prove the daemon never
-// reached installation: gRPC buffering and outbound backpressure can hide a
-// later stage, so the outcome stays unknown.
-func TestTrainingCancelBeforeInstallReportsUnknownModel(t *testing.T) {
-	trainer := &scriptedTrainer{
-		stages:    []*frameworkv1.TrainWakewordEvent{{Stage: "fit", Fraction: 0.4}},
-		block:     true,
-		cancelled: make(chan struct{}),
-	}
-	c, _, id := startTraining(t, trainer)
-	if p := waitTrainingFrame(t, c, id, 2*time.Second); p == nil || p.GetStage() != "fit" {
-		t.Fatalf("fit progress: %+v", p)
-	}
-	c.cancelOperation(id)
-	p := waitTrainingFrame(t, c, id, 2*time.Second)
-	if p == nil || p.GetStage() != "error" {
-		t.Fatalf("cancellation progress: %+v", p)
-	}
-	if p.GetLog() != msgTrainingResultUnknown {
-		t.Fatalf("early cancel message = %q, want %q", p.GetLog(), msgTrainingResultUnknown)
-	}
-	select {
-	case <-trainer.cancelled:
-	case <-time.After(2 * time.Second):
-		t.Fatal("training stream context was not cancelled")
-	}
-}
-
-// TestTrainingLocalCancelBeforeAnyProgressReportsUnknownModel covers a local
-// cancel on an established stream with no observed progress at all.
-func TestTrainingLocalCancelBeforeAnyProgressReportsUnknownModel(t *testing.T) {
-	trainer := &scriptedTrainer{
-		block:     true,
-		cancelled: make(chan struct{}),
-		started:   make(chan struct{}),
-	}
-	c, _, id := startTraining(t, trainer)
-	select {
-	case <-trainer.started:
-	case <-time.After(2 * time.Second):
-		t.Fatal("training stream was not established")
-	}
-	c.cancelOperation(id)
-	p := waitTrainingError(t, c, id)
-	if p == nil || p.GetLog() != msgTrainingResultUnknown {
-		t.Fatalf("empty-stage cancel = %+v, want %q", p, msgTrainingResultUnknown)
-	}
-	select {
-	case <-trainer.cancelled:
-	case <-time.After(2 * time.Second):
-		t.Fatal("training stream context was not cancelled")
+			if len(tc.stages) == 0 {
+				trainer.started = make(chan struct{})
+			}
+			c, _, id := startTraining(t, trainer)
+			if len(tc.stages) == 0 {
+				select {
+				case <-trainer.started:
+				case <-time.After(2 * time.Second):
+					t.Fatal("training stream was not established")
+				}
+			} else {
+				for _, want := range tc.stages {
+					if p := waitTrainingFrame(t, c, id, 2*time.Second); p == nil || p.GetStage() != want.GetStage() {
+						t.Fatalf("%s progress: %+v", want.GetStage(), p)
+					}
+				}
+			}
+			c.cancelOperation(id)
+			p := waitTrainingError(t, c, id)
+			if p == nil || p.GetLog() != msgTrainingResultUnknown {
+				t.Fatalf("cancel progress = %+v, want %q", p, msgTrainingResultUnknown)
+			}
+			select {
+			case <-trainer.cancelled:
+			case <-time.After(2 * time.Second):
+				t.Fatal("training stream context was not cancelled")
+			}
+		})
 	}
 }
 
@@ -307,60 +254,54 @@ func waitTrainingError(t *testing.T, c *wsConn, trainingID string) *webv1.Progre
 	return nil
 }
 
-// TestTrainingExplicitPrecommitCancelIsUnchanged covers the daemon's explicit
-// precommit cancellation status, which is the only generic-Canceled shape that
-// proves the model file was not replaced.
-func TestTrainingExplicitPrecommitCancelIsUnchanged(t *testing.T) {
-	c, _, id := startTraining(t, &scriptedTrainer{
-		stages: []*frameworkv1.TrainWakewordEvent{{Stage: "fit"}},
-		endErr: status.Error(codes.Canceled, "training cancelled"),
-	})
-	p := waitTrainingError(t, c, id)
-	if p == nil || p.GetLog() != msgTrainingCancelledUnchanged {
-		t.Fatalf("precommit cancellation = %+v, want %q", p, msgTrainingCancelledUnchanged)
+// TestTrainingTerminalErrorMessages pins how upstream stream terminations
+// map to user-visible error logs: only the daemon's explicit precommit
+// cancellation guarantees the previous model is intact.
+func TestTrainingTerminalErrorMessages(t *testing.T) {
+	cases := []struct {
+		name    string
+		stages  []*frameworkv1.TrainWakewordEvent
+		endErr  error
+		wantLog string
+	}{
+		{
+			name:    "eof-without-install",
+			stages:  []*frameworkv1.TrainWakewordEvent{{Stage: "fit"}},
+			wantLog: msgTrainingEndedWithoutInstall,
+		},
+		{
+			name:    "explicit-precommit-cancel",
+			stages:  []*frameworkv1.TrainWakewordEvent{{Stage: "fit"}},
+			endErr:  status.Error(codes.Canceled, "training cancelled"),
+			wantLog: msgTrainingCancelledUnchanged,
+		},
+		{
+			name:    "generic-cancel-after-install",
+			stages:  []*frameworkv1.TrainWakewordEvent{{Stage: "fit"}, {Stage: "install"}},
+			endErr:  status.Error(codes.Canceled, "context canceled"),
+			wantLog: msgTrainingResultUnknown,
+		},
+		{
+			name:    "generic-cancel-early",
+			stages:  []*frameworkv1.TrainWakewordEvent{{Stage: "fit"}},
+			endErr:  status.Error(codes.Canceled, "context canceled"),
+			wantLog: msgTrainingResultUnknown,
+		},
+		{
+			name:    "deadline-exceeded",
+			stages:  []*frameworkv1.TrainWakewordEvent{{Stage: "fit"}},
+			endErr:  status.Error(codes.DeadlineExceeded, "training timed out"),
+			wantLog: msgTrainingResultUnknown,
+		},
 	}
-}
-
-// TestTrainingGenericCancelAfterInstallReportsUnknownModel covers a Canceled
-// status without the daemon's precommit message: the final installed send can
-// fail after the rename committed, so the UI must not claim the model is
-// unchanged.
-func TestTrainingGenericCancelAfterInstallReportsUnknownModel(t *testing.T) {
-	c, _, id := startTraining(t, &scriptedTrainer{
-		stages: []*frameworkv1.TrainWakewordEvent{{Stage: "fit"}, {Stage: "install"}},
-		endErr: status.Error(codes.Canceled, "context canceled"),
-	})
-	p := waitTrainingError(t, c, id)
-	if p == nil || p.GetLog() != msgTrainingResultUnknown {
-		t.Fatalf("generic late cancellation = %+v, want %q", p, msgTrainingResultUnknown)
-	}
-}
-
-// TestTrainingGenericCancelEarlyReportsUnknownModel covers a generic Canceled
-// after only early progress. Even then the daemon may have advanced past the
-// browser's last observed event.
-func TestTrainingGenericCancelEarlyReportsUnknownModel(t *testing.T) {
-	c, _, id := startTraining(t, &scriptedTrainer{
-		stages: []*frameworkv1.TrainWakewordEvent{{Stage: "fit"}},
-		endErr: status.Error(codes.Canceled, "context canceled"),
-	})
-	p := waitTrainingError(t, c, id)
-	if p == nil || p.GetLog() != msgTrainingResultUnknown {
-		t.Fatalf("generic early cancellation = %+v, want %q", p, msgTrainingResultUnknown)
-	}
-}
-
-// TestTrainingDeadlineReportsUnknownModel covers a deadline-shaped stream end
-// on the established-stream path: trainErrorMessage's "unchanged" deadline
-// text must not be reachable after a possible commit.
-func TestTrainingDeadlineReportsUnknownModel(t *testing.T) {
-	c, _, id := startTraining(t, &scriptedTrainer{
-		stages: []*frameworkv1.TrainWakewordEvent{{Stage: "fit"}},
-		endErr: status.Error(codes.DeadlineExceeded, "training timed out"),
-	})
-	p := waitTrainingError(t, c, id)
-	if p == nil || p.GetLog() != msgTrainingResultUnknown {
-		t.Fatalf("deadline cancellation = %+v, want %q", p, msgTrainingResultUnknown)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _, id := startTraining(t, &scriptedTrainer{stages: tc.stages, endErr: tc.endErr})
+			p := waitTrainingError(t, c, id)
+			if p == nil || p.GetLog() != tc.wantLog {
+				t.Fatalf("terminal error = %+v, want %q", p, tc.wantLog)
+			}
+		})
 	}
 }
 
@@ -412,7 +353,32 @@ func TestSubscribeSnapshotPrecedesRacingEvent(t *testing.T) {
 			t.Fatalf("event revision %d is not newer than snapshot revision %d",
 				event.GetRevision(), snapshot.GetRevision())
 		}
-		return
+		break
+	}
+	// Coalescing check: a second trigger while overviewPusher is blocked inside
+	// overviewView must coalesce rather than spawning a second goroutine.
+	gate2 := make(chan struct{})
+	entered2 := make(chan struct{}, 1)
+	env.back.mu.Lock()
+	env.back.overviewGate = gate2
+	env.back.overviewEntered = entered2
+	env.back.mu.Unlock()
+	c2 := testWsConn(env.srv)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	p := &overviewPusher{s: env.srv, c: c2, ctx: ctx}
+	p.trigger()
+	select {
+	case <-entered2:
+	case <-time.After(3 * time.Second):
+		t.Fatal("overviewPusher never entered overviewView")
+	}
+	p.trigger()
+	close(gate2)
+	for range 2 {
+		if frame := nextServerFrame(c2, 2*time.Second); frame == nil || frame.GetEvent().GetOverview() == nil {
+			t.Fatalf("coalesced overview event = %+v", frame)
+		}
 	}
 }
 
@@ -436,6 +402,11 @@ func TestLogsTailKeepsNewestRecords(t *testing.T) {
 	}
 	if tail[0].TimeNS != 401 || tail[len(tail)-1].TimeNS != 600 {
 		t.Fatalf("tail covers %d..%d, want 401..600", tail[0].TimeNS, tail[len(tail)-1].TimeNS)
+	}
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if got := env.srv.logsTail(cancelled, "", 200); got != nil {
+		t.Fatalf("cancelled logsTail = %v, want nil", got)
 	}
 }
 
@@ -520,20 +491,6 @@ func TestControlResponseIsNeverSilentlyDropped(t *testing.T) {
 	case <-c.done:
 	case <-time.After(time.Second):
 		t.Fatal("a result that could not be queued did not close the socket")
-	}
-}
-
-func TestControlResponseFitsWhenTheWriterDrains(t *testing.T) {
-	c := testWsConn(&Server{})
-	c.sendResult(11, &webv1.Result{Value: &webv1.Result_ApiKey{ApiKey: &webv1.ApiKeyCreated{Name: "k", Value: "secret"}}})
-	frame := nextServerFrame(c, time.Second)
-	if frame == nil || frame.GetRequestId() != 11 || frame.GetResult().GetApiKey().GetValue() != "secret" {
-		t.Fatalf("control result = %+v", frame)
-	}
-	select {
-	case <-c.done:
-		t.Fatal("healthy control delivery closed the socket")
-	default:
 	}
 }
 

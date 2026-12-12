@@ -198,56 +198,58 @@ func silentPCM(frames int) []byte {
 	return make([]byte, frames*4)
 }
 
-func TestEnvelopeAttackAndRelease(t *testing.T) {
-	e := NewEnvelope()
-	if got := e.Update(nil); got != 0 {
-		t.Fatalf("initial level = %v, want 0", got)
-	}
-	if got := e.Update([]byte{1, 2}); got != 0 {
-		t.Fatalf("short input changed level to %v", got)
-	}
+func TestEnvelope(t *testing.T) {
+	t.Run("attack and release", func(t *testing.T) {
+		e := NewEnvelope()
+		if got := e.Update(nil); got != 0 {
+			t.Fatalf("initial level = %v, want 0", got)
+		}
+		if got := e.Update([]byte{1, 2}); got != 0 {
+			t.Fatalf("short input changed level to %v", got)
+		}
 
-	// 100 ms of 0.8-amplitude audio should approach, but not exceed, 0.8.
-	attack := e.Update(stereoPCM(4410, 0.8))
-	if attack < 0.5 || attack > 0.85 {
-		t.Fatalf("level after 100 ms attack = %v, want within (0.5, 0.85)", attack)
-	}
+		// 100 ms of 0.8-amplitude audio should approach, but not exceed, 0.8.
+		attack := e.Update(stereoPCM(4410, 0.8))
+		if attack < 0.5 || attack > 0.85 {
+			t.Fatalf("level after 100 ms attack = %v, want within (0.5, 0.85)", attack)
+		}
 
-	// Empty input is ignored.
-	if got := e.Update(nil); got != attack {
-		t.Fatalf("empty input changed level from %v to %v", attack, got)
-	}
+		// Empty input is ignored.
+		if got := e.Update(nil); got != attack {
+			t.Fatalf("empty input changed level from %v to %v", attack, got)
+		}
 
-	// 600 ms of silence decays by roughly one release time constant.
-	release := e.Update(silentPCM(26460))
-	if release >= attack*0.5 {
-		t.Fatalf("level after 600 ms release = %v, want well below %v", release, attack)
-	}
-	if release <= attack*0.2 {
-		t.Fatalf("release too fast: level = %v (attack %v)", release, attack)
-	}
+		// 600 ms of silence decays by roughly one release time constant.
+		release := e.Update(silentPCM(26460))
+		if release >= attack*0.5 {
+			t.Fatalf("level after 600 ms release = %v, want well below %v", release, attack)
+		}
+		if release <= attack*0.2 {
+			t.Fatalf("release too fast: level = %v (attack %v)", release, attack)
+		}
 
-	// Further silence decays towards zero.
-	if got := e.Update(silentPCM(44100 * 3)); got > 0.02 {
-		t.Fatalf("level after 3 s silence = %v, want near 0", got)
-	}
-}
+		// Further silence decays towards zero.
+		if got := e.Update(silentPCM(44100 * 3)); got > 0.02 {
+			t.Fatalf("level after 3 s silence = %v, want near 0", got)
+		}
+	})
 
-func TestEnvelopeFastAttack(t *testing.T) {
-	e := NewEnvelope()
-	// One 40 ms time constant at full scale reaches about 1 - 1/e = 0.63.
-	if got := e.Update(stereoPCM(1764, 1.0)); got < 0.5 {
-		t.Fatalf("level after 40 ms = %v, want > 0.5", got)
-	}
-}
+	t.Run("fast attack", func(t *testing.T) {
+		e := NewEnvelope()
+		// One 40 ms time constant at full scale reaches about 1 - 1/e = 0.63.
+		if got := e.Update(stereoPCM(1764, 1.0)); got < 0.5 {
+			t.Fatalf("level after 40 ms = %v, want > 0.5", got)
+		}
+	})
 
-func TestEnvelopeFullScaleNegativeSamples(t *testing.T) {
-	e := NewEnvelope()
-	// Two little-endian -32768 samples: one stereo frame.
-	got := e.Update([]byte{0x00, 0x80, 0x00, 0x80})
-	if got <= 0 || got > 1 {
-		t.Fatalf("level = %v, want within (0, 1]", got)
-	}
+	t.Run("full-scale negative samples", func(t *testing.T) {
+		e := NewEnvelope()
+		// Two little-endian -32768 samples: one stereo frame.
+		got := e.Update([]byte{0x00, 0x80, 0x00, 0x80})
+		if got <= 0 || got > 1 {
+			t.Fatalf("level = %v, want within (0, 1]", got)
+		}
+	})
 }
 
 func absDiff(a, b uint8) int {

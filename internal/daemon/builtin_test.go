@@ -147,6 +147,27 @@ func TestBuiltinSystemAppsWithoutInstalledPackages(t *testing.T) {
 	if kind := ring.ContentKind(); kind != presentations.ContentRingEffect {
 		t.Fatalf("ring baseline content = %v", kind)
 	}
+
+	// An external capture overrides the baseline and releasing it restores the built-in.
+	external := d.pres.Open("light.ring.main", "test.external", "run-external", presentations.Ring)
+	if err := d.pres.Update(external, presentations.RingFrame([]backend.RGB{{}, {}, {}})); err != nil {
+		t.Fatal(err)
+	}
+	cap, err := d.router.Acquire("light.ring.main", "test.external", "run-external", external.ID, routing.TouchNone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 5*time.Second, "external capture selected", func() bool {
+		return d.router.Current("light.ring.main").SelectedAppID == "test.external"
+	})
+	if !d.router.ForceRelease(cap.ID) {
+		t.Fatal("capture was not released")
+	}
+	waitFor(t, 5*time.Second, "ring app restored", func() bool {
+		sel := d.router.Current("light.ring.main")
+		return sel.SelectedAppID == ringAppID && sel.SelectedCaptureID == ""
+	})
+	d.pres.Close(external)
 }
 
 // A Fat install exposes Ring but no Clock settings, timers, or alert owner.
@@ -308,32 +329,6 @@ func TestBuiltinClockFailureCallbacksConvergeAcrossRestarts(t *testing.T) {
 	if !running {
 		t.Fatal("clock runtime did not recover after racing failures")
 	}
-}
-
-func TestBuiltinBaselineRestoredAfterCaptureRelease(t *testing.T) {
-	d := startEmptyDaemon(t, shortTempDir(t))
-	waitForAppSelection(t, d, "light.ring.main", ringAppID)
-
-	external := d.pres.Open("light.ring.main", "test.external", "run-external", presentations.Ring)
-	if err := d.pres.Update(external, presentations.RingFrame([]backend.RGB{{}, {}, {}})); err != nil {
-		t.Fatal(err)
-	}
-	cap, err := d.router.Acquire("light.ring.main", "test.external", "run-external", external.ID, routing.TouchNone)
-	if err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, 5*time.Second, "external capture selected", func() bool {
-		return d.router.Current("light.ring.main").SelectedAppID == "test.external"
-	})
-
-	if !d.router.ForceRelease(cap.ID) {
-		t.Fatal("capture was not released")
-	}
-	waitFor(t, 5*time.Second, "ring app restored", func() bool {
-		sel := d.router.Current("light.ring.main")
-		return sel.SelectedAppID == ringAppID && sel.SelectedCaptureID == ""
-	})
-	d.pres.Close(external)
 }
 
 func TestRingEffectsMapSettings(t *testing.T) {

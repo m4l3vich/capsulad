@@ -318,11 +318,6 @@ class ProtobufTest(unittest.TestCase):
             self.app.length_field(1, b"last")
         self.assertEqual(self.app.last_bytes(message, 1, True), b"last")
         self.assertEqual(self.app.last_bytes(message, 2, True), None)
-
-    def test_request_frame_decoding(self):
-        payload = b"\x00" * 32
-        frame = self.app.length_field(1, payload)
-        self.assertEqual(self.app.last_bytes(frame, 1, True), payload)
         self.assertEqual(self.app.last_bytes(b"", 1, True), None)
         # A length past the end of the message is a malformed request.
         with self.assertRaises(self.app.WaveError):

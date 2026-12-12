@@ -60,14 +60,6 @@ func TestGeneratePassword(t *testing.T) {
 	}
 }
 
-func TestAppInstallArgsCarryExplicitNonInteractiveOptIn(t *testing.T) {
-	got := strings.Join(AppInstallArgs("capsulad-cli", "/data/capsdemo", "/run/apps/app.tar.gz"), " ")
-	want := "capsulad-cli -data-dir /data/capsdemo app install /run/apps/app.tar.gz -allow-unattested"
-	if got != want {
-		t.Fatalf("args = %q, want %q", got, want)
-	}
-}
-
 func TestSelectedAppsOrderAndUnknown(t *testing.T) {
 	apps, err := SelectedApps(map[string]bool{
 		"org.capsulad.simon":   true,
@@ -186,6 +178,9 @@ func TestMarusiaSessionParse(t *testing.T) {
 	}
 	if _, ok := ParseMarusiaSession([]byte(`not json`)); ok {
 		t.Fatal("invalid JSON must not migrate")
+	}
+	if _, ok := ParseMarusiaSession([]byte(`{"session":"a\nb","secret":"c"}`)); ok {
+		t.Fatal("a multi-line session must not migrate through the one-line stdin form")
 	}
 	s, ok := ParseMarusiaSession([]byte(`{"session":" vendor-session-value ","secret":" vendor-secret-value "}`))
 	if !ok || s.Session != "vendor-session-value" || s.Secret != "vendor-secret-value" {
@@ -661,35 +656,6 @@ func TestEnsureStagingScriptCreatesStagingDir(t *testing.T) {
 		if got := info.Mode().Perm(); got != 0o700 {
 			t.Fatalf("%s mode = %o, want 700", p, got)
 		}
-	}
-}
-
-// errorDevice returns one canned result for every command.
-type errorDevice struct{ res device.Result }
-
-func (d errorDevice) Connect(context.Context) error { return nil }
-func (d errorDevice) Run(context.Context, device.Command) (device.Result, error) {
-	return d.res, nil
-}
-func (d errorDevice) Push(context.Context, string, string) error { return nil }
-func (d errorDevice) Addr() string                               { return "192.168.1.20:5555" }
-func (d errorDevice) Kind() string                               { return "adb" }
-func (d errorDevice) Close() error                               { return nil }
-
-func TestRunReportsMergedStdoutOnFailure(t *testing.T) {
-	i := &Installer{Dev: errorDevice{res: device.Result{
-		ExitCode: 1,
-		Stdout:   []byte("capsulad-installer: /tmp/capsulad-installer is a symlink\n"),
-	}}}
-	_, err := i.run(context.Background(), device.Command{Args: []string{"sh", "-c", "check"}})
-	if err == nil || !strings.Contains(err.Error(), "is a symlink") {
-		t.Fatalf("err = %v, want the device-side reason", err)
-	}
-}
-
-func TestMarusiaSessionRejectsMultilineSecrets(t *testing.T) {
-	if _, ok := ParseMarusiaSession([]byte(`{"session":"a\nb","secret":"c"}`)); ok {
-		t.Fatal("a multi-line session must not migrate through the one-line stdin form")
 	}
 }
 

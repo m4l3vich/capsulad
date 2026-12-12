@@ -55,22 +55,14 @@ class AppTestCase(unittest.TestCase):
         self.host, self.app = fake_capsulad.load_app()
 
 class SettingsTest(AppTestCase):
-    def test_snapshot_shape_applies_a_value(self):
-        self.app.apply_values([{"key": "max_seconds", "valueJson": "5", "hasValue": True}])
-        self.assertEqual(self.app.settings["max_seconds"], 5)
-
     def test_snapshot_shape_cleared_falls_back_to_the_default(self):
         self.app.settings["max_seconds"] = 7
         self.app.apply_values([{"key": "max_seconds", "valueJson": "7", "hasValue": False}])
         self.assertEqual(self.app.settings["max_seconds"], self.app.DEFAULT_MAX_SECONDS)
 
-    def test_event_shape_without_has_value_applies_the_value(self):
+    def test_settings_event_updates_the_effective_bound(self):
         # AppSettingsChanged carries {key, valueJson} only: an absent hasValue
         # means "stored value present", never "cleared".
-        self.app.apply_values([{"key": "max_seconds", "valueJson": "1"}])
-        self.assertEqual(self.app.settings["max_seconds"], 1)
-
-    def test_settings_event_updates_the_effective_bound(self):
         self.host.emit("settings_changed", {"revision": "3", "values": [{"key": "max_seconds", "valueJson": "2"}]})
         self.assertEqual(self.app.settings["max_seconds"], 2)
         self.assertIn("max_seconds=2", self.host.texts())
@@ -125,20 +117,13 @@ class StatusMappingTest(AppTestCase):
         for status, code in expected.items():
             with self.subTest(status=status):
                 call = fake_capsulad.ScriptedCall()
-                self.assertEqual(self.app.call_failure(call, OSError(status, "detail"))[0], code)
+                self.assertEqual(self.app.call_failure(call, OSError(status, "detail")), (code, "detail"))
 
     def test_call_terminal_status_wins_over_the_local_failure(self):
         call = fake_capsulad.ScriptedCall(terminal=(9, "no output endpoint"))
         code, detail = self.app.call_failure(call, OSError(4, "call already finished"))
         self.assertEqual(code, 9)
         self.assertEqual(detail, "no output endpoint")
-
-    def test_local_close_is_not_reported_as_a_deadline(self):
-        call = fake_capsulad.ScriptedCall()
-        code, detail = self.app.call_failure(call, OSError(4, "call already finished"))
-        self.assertEqual(code, self.app.UNAVAILABLE)
-        self.assertNotEqual(code, self.app.DEADLINE_EXCEEDED)
-        self.assertEqual(detail, "call already finished")
 
     def test_status_helpers_tolerate_a_host_without_args(self):
         self.assertEqual(self.app.status_of(OSError()), 0)
@@ -164,6 +149,8 @@ class ServePlayTest(AppTestCase):
         self.assertTrue(playback.half_closed)
         self.assertTrue(playback.cancelled)  # released after the drain
         self.assertEqual(call.ended[0], 0)
+        credits = [c for c in (fixtures.event_credit(m) for m in call.sent_bytes) if c is not None]
+        self.assertEqual(credits, [self.app.INITIAL_CREDITS, 1])
         reply = fixtures.last_result(call.sent_bytes)
         self.assertIsNotNone(reply)
         self.assertEqual(fixtures.field(reply, 1), 1)
@@ -172,29 +159,19 @@ class ServePlayTest(AppTestCase):
         self.assertEqual(fixtures.field(reply, 4), 1)
         self.assertIn(b"played 400 frames", fixtures.field(reply, 5))
 
-    def test_grants_initial_and_per_frame_credits(self):
-        data, _ = fixtures.wav(pcm=fixtures.square(400))
-        playback = fake_capsulad.ScriptedCall(byte_in=[None])
-        self.host.outbound.append(playback)
-        call = inbound([fixtures.play_request(data), None])
-
-        self.app.on_call(call)
-
-        credits = [fixtures.event_credit(message) for message in call.sent_bytes]
-        credits = [c for c in credits if c is not None]
-        self.assertEqual(credits, [self.app.INITIAL_CREDITS, 1])
-        self.assertIsNotNone(fixtures.last_result(call.sent_bytes))
-
     def test_plays_a_wav_split_across_request_frames(self):
+        # A 1-byte leading frame is progress, not an empty frame.
         pcm = fixtures.square(300)
         data, _ = fixtures.wav(pcm=pcm)
         playback = fake_capsulad.ScriptedCall(byte_in=[None])
         self.host.outbound.append(playback)
-        frames = [fixtures.play_request(data[0:3]), fixtures.play_request(data[3:40]),
+        frames = [fixtures.play_request(data[0:1]), fixtures.play_request(data[1:40]),
                   fixtures.play_request(data[40:])]
+        call = inbound(frames + [None])
 
-        self.app.on_call(inbound(frames + [None]))
+        self.app.on_call(call)
 
+        self.assertEqual(call.ended[0], 0)
         self.assertEqual(playback_chunks(playback), pcm)
         self.assertEqual(self.host.opened[0][3], 0)
 
@@ -243,17 +220,6 @@ class ServePlayTest(AppTestCase):
                 self.assertEqual(call.ended[0], app.INVALID_ARGUMENT)
                 self.assertIn("carries no WAV bytes", call.ended[1])
                 self.assertEqual(host.opened, [])
-
-    def test_a_one_byte_frame_is_progress_not_an_empty_frame(self):
-        data, _ = fixtures.wav(pcm=fixtures.square(2))
-        playback = fake_capsulad.ScriptedCall(byte_in=[None])
-        self.host.outbound.append(playback)
-        call = inbound([fixtures.play_request(data[0:1]), fixtures.play_request(data[1:]), None])
-
-        self.app.on_call(call)
-
-        self.assertEqual(call.ended[0], 0)
-        self.assertEqual(playback_chunks(playback), fixtures.square(2))
 
     def test_oversized_frame_is_rejected_before_playback(self):
         call = inbound([fixtures.play_request(b"\x00" * (self.app.MAX_FRAME_BYTES + 1)), None])
@@ -353,17 +319,12 @@ class ServePlayTest(AppTestCase):
         self.assertEqual(call.ended[0], self.app.UNAVAILABLE)
         self.assertNotEqual(call.ended[0], self.app.DEADLINE_EXCEEDED)
 
-    def test_unknown_method_is_unimplemented(self):
-        call = fake_capsulad.ScriptedCall(info={"call_id": "c", "grpc_service": self.app.SERVICE,
-                                               "rpc_name": "Stop"})
-        self.app.on_call(call)
-        self.assertEqual(call.ended[0], self.app.UNIMPLEMENTED)
-
-    def test_other_services_are_unimplemented(self):
-        call = fake_capsulad.ScriptedCall(info={"call_id": "c", "grpc_service": "other.Service",
-                                               "rpc_name": "Play"})
-        self.app.on_call(call)
-        self.assertEqual(call.ended[0], self.app.UNIMPLEMENTED)
+    def test_unknown_service_or_method_is_unimplemented(self):
+        for service, method in ((self.app.SERVICE, "Stop"), ("other.Service", "Play")):
+            with self.subTest(service=service, method=method):
+                call = fake_capsulad.ScriptedCall(info={"call_id": "c", "grpc_service": service, "rpc_name": method})
+                self.app.on_call(call)
+                self.assertEqual(call.ended[0], self.app.UNIMPLEMENTED)
 
 
 if __name__ == "__main__":

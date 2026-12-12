@@ -2,6 +2,7 @@ package webui
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -57,14 +58,22 @@ func serveGuide(t *testing.T, srv *Server, appID string) *httptest.ResponseRecor
 }
 
 func TestGuideHandlerServesPackageMarkdown(t *testing.T) {
+	env := newTestEnv(t)
 	reg, pkg := testRegistryWithGuide(t)
-	logs, _ := logbus.New(ids.NewClock(), 20, "")
-	srv := &Server{Apps: reg, Logs: logs}
-	rec := serveGuide(t, srv, "org.example.guide")
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d: %s", rec.Code, rec.Body.String())
+	env.srv.Apps = reg
+	c := env.client(t)
+	loginSession(t, env, c)
+
+	resp, err := c.Get(env.ts.URL + "/api/apps/org.example.guide/guide")
+	if err != nil {
+		t.Fatal(err)
 	}
-	headers := rec.Header()
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(resp.Body)
+		t.Fatalf("status = %d: %s", resp.StatusCode, raw)
+	}
+	headers := resp.Header
 	if headers.Get("Cache-Control") != "no-store" {
 		t.Fatalf("cache = %q", headers.Get("Cache-Control"))
 	}
@@ -74,6 +83,10 @@ func TestGuideHandlerServesPackageMarkdown(t *testing.T) {
 	if ct := headers.Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
 		t.Fatalf("content type = %q", ct)
 	}
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
 	var body struct {
 		AppID    string `json:"app_id"`
 		Title    string `json:"title"`
@@ -81,7 +94,7 @@ func TestGuideHandlerServesPackageMarkdown(t *testing.T) {
 		Format   string `json:"format"`
 		Markdown string `json:"markdown"`
 	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+	if err := json.Unmarshal(raw, &body); err != nil {
 		t.Fatal(err)
 	}
 	if body.AppID != "org.example.guide" || body.Title != "Guide Test" || body.Source != "package" || body.Format != "markdown" {
@@ -90,12 +103,12 @@ func TestGuideHandlerServesPackageMarkdown(t *testing.T) {
 	if !strings.Contains(body.Markdown, "Press the circle key") {
 		t.Fatalf("markdown = %q", body.Markdown)
 	}
-	if strings.Contains(rec.Body.String(), pkg) {
+	if strings.Contains(string(raw), pkg) {
 		t.Fatal("guide response reflected the package path")
 	}
 }
 
-func TestGuideHandlerDistinguishesMissingAndUnreadable(t *testing.T) {
+func TestGuideHandlerDistinguishesMissingUnreadableAndSymlinkEscape(t *testing.T) {
 	reg, pkg := testRegistryWithGuide(t)
 	logs, _ := logbus.New(ids.NewClock(), 20, "")
 	srv := &Server{Apps: reg, Logs: logs}
@@ -104,7 +117,8 @@ func TestGuideHandlerDistinguishesMissingAndUnreadable(t *testing.T) {
 		t.Fatalf("unknown app status = %d", rec.Code)
 	}
 
-	if err := os.Remove(filepath.Join(pkg, manifest.GuideFile)); err != nil {
+	declared := filepath.Join(pkg, manifest.GuideFile)
+	if err := os.Remove(declared); err != nil {
 		t.Fatal(err)
 	}
 	rec := serveGuide(t, srv, "org.example.guide")
@@ -115,9 +129,27 @@ func TestGuideHandlerDistinguishesMissingAndUnreadable(t *testing.T) {
 		t.Fatalf("missing guide body = %s", rec.Body.String())
 	}
 
+	// A symlink outside the package is rejected without exposing its target.
+	outside := filepath.Join(t.TempDir(), "outside.md")
+	if err := os.WriteFile(outside, []byte("# secret\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, declared); err == nil {
+		rec = serveGuide(t, srv, "org.example.guide")
+		if rec.Code != http.StatusUnprocessableEntity {
+			t.Fatalf("symlink status = %d: %s", rec.Code, rec.Body.String())
+		}
+		if strings.Contains(rec.Body.String(), "secret") {
+			t.Fatal("guide response exposed the symlink target")
+		}
+		if err := os.Remove(declared); err != nil {
+			t.Fatal(err)
+		}
+	}
+
 	// A directory at the fixed guide name is present but unreadable; it must
 	// not become a guide and must not leak the package layout.
-	if err := os.Mkdir(filepath.Join(pkg, manifest.GuideFile), 0o755); err != nil {
+	if err := os.Mkdir(declared, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	rec = serveGuide(t, srv, "org.example.guide")
@@ -129,30 +161,6 @@ func TestGuideHandlerDistinguishesMissingAndUnreadable(t *testing.T) {
 	}
 	if strings.Contains(rec.Body.String(), pkg) || strings.Contains(rec.Body.String(), manifest.GuideFile) {
 		t.Fatalf("unreadable guide leaked package detail: %s", rec.Body.String())
-	}
-}
-
-func TestGuideHandlerRejectsSymlinkEscape(t *testing.T) {
-	reg, pkg := testRegistryWithGuide(t)
-	logs, _ := logbus.New(ids.NewClock(), 20, "")
-	srv := &Server{Apps: reg, Logs: logs}
-	declared := filepath.Join(pkg, manifest.GuideFile)
-	if err := os.Remove(declared); err != nil {
-		t.Fatal(err)
-	}
-	outside := filepath.Join(t.TempDir(), "outside.md")
-	if err := os.WriteFile(outside, []byte("# secret\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(outside, declared); err != nil {
-		t.Skipf("symlinks unavailable: %v", err)
-	}
-	rec := serveGuide(t, srv, "org.example.guide")
-	if rec.Code != http.StatusUnprocessableEntity {
-		t.Fatalf("symlink status = %d: %s", rec.Code, rec.Body.String())
-	}
-	if strings.Contains(rec.Body.String(), "secret") {
-		t.Fatal("guide response exposed the symlink target")
 	}
 }
 
@@ -179,33 +187,5 @@ func TestGuideHandlerServesBuiltinGuide(t *testing.T) {
 	}
 	if !strings.Contains(rec.Body.String(), "Troubleshooting") {
 		t.Fatal("builtin clock guide missing")
-	}
-}
-
-func TestGuideRequiresAdminSession(t *testing.T) {
-	env := newTestEnv(t)
-	reg, _ := testRegistryWithGuide(t)
-	env.srv.Apps = reg
-	target := env.ts.URL + "/api/apps/org.example.guide/guide"
-
-	anon := env.ts.Client()
-	resp, err := anon.Get(target)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("anonymous status = %d", resp.StatusCode)
-	}
-
-	c := env.client(t)
-	loginSession(t, env, c)
-	resp, err = c.Get(target)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("session status = %d", resp.StatusCode)
 	}
 }

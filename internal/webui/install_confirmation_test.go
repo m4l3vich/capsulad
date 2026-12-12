@@ -2,11 +2,7 @@ package webui
 
 import (
 	"bytes"
-	"context"
-	"crypto/sha256"
 	"encoding/base64"
-	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -15,9 +11,6 @@ import (
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-
-	frameworkv1 "capsulad/gen/go/capsulad/framework/v1"
-	"capsulad/internal/firstparty"
 )
 
 const testUnattestedSHA = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -72,37 +65,28 @@ func TestAppInstallReturnsStructuredProvenanceChallenge(t *testing.T) {
 	env.back.installErr = nil
 	env.back.mu.Unlock()
 
+	archive := []byte("\x1f\x8b\x08\x00package-bytes")
 	code, body = rawRequest(t, c, http.MethodPost, env.ts.URL+"/api/apps",
-		strings.NewReader("archive"), "application/gzip", map[string]string{
+		bytes.NewReader(archive), "application/gzip", map[string]string{
 			"X-Capsulad-CSRF":            csrf,
 			provenanceConfirmationHeader: testUnattestedSHA,
 		})
 	if code != http.StatusOK {
 		t.Fatalf("confirmed retry = %d %v, want 200", code, body)
 	}
-	env.back.mu.Lock()
-	defer env.back.mu.Unlock()
-	if env.back.installConfirmedSHA != testUnattestedSHA {
-		t.Fatalf("daemon confirmation = %q, want the challenged digest", env.back.installConfirmedSHA)
+	if body["app_id"] != "org.example.new" || body["version"] != "1.2.0" ||
+		body["previous_version"] != "1.1.0" || body["replaced"] != true {
+		t.Fatalf("install outcome = %v", body)
 	}
-}
-
-func TestAppInstallOrdinaryConflictHasNoProvenanceCode(t *testing.T) {
-	env := newTestEnv(t)
-	c := env.client(t)
-	loginSession(t, env, c)
-	csrf := csrfToken(t, c, env.ts.URL)
 	env.back.mu.Lock()
-	env.back.installErr = status.Error(codes.FailedPrecondition, "app is running")
+	received := append([]byte(nil), env.back.installedArchive...)
+	confirmed := env.back.installConfirmedSHA
 	env.back.mu.Unlock()
-
-	code, body := rawRequest(t, c, http.MethodPost, env.ts.URL+"/api/apps",
-		strings.NewReader("archive"), "application/gzip", map[string]string{"X-Capsulad-CSRF": csrf})
-	if code != http.StatusConflict {
-		t.Fatalf("status = %d %v, want 409", code, body)
+	if !bytes.Equal(received, archive) {
+		t.Fatalf("daemon received %q, want %q", received, archive)
 	}
-	if _, present := body["code"]; present {
-		t.Fatalf("ordinary conflict carried a provenance code: %v", body)
+	if confirmed != testUnattestedSHA {
+		t.Fatalf("daemon confirmation = %q, want the challenged digest", confirmed)
 	}
 }
 
@@ -114,8 +98,13 @@ func TestAppURLInstallRetriesWithConfirmedDigest(t *testing.T) {
 
 	archive := []byte("\x1f\x8b\x08\x00url-provenance")
 	fetches := 0
-	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/fixtures/org.example.new.tar.gz" {
+			http.NotFound(w, r)
+			return
+		}
 		fetches++
+		w.Header().Set("Content-Type", "application/gzip")
 		_, _ = w.Write(archive)
 	}))
 	defer origin.Close()
@@ -123,7 +112,7 @@ func TestAppURLInstallRetriesWithConfirmedDigest(t *testing.T) {
 	env.back.installErr = provenanceChallenge(t, "URL Player", testUnattestedSHA)
 	env.back.mu.Unlock()
 
-	target := origin.URL + "/player.tar.gz"
+	target := origin.URL + "/fixtures/org.example.new.tar.gz"
 	code, body, _ := doJSON(t, c, http.MethodPost, env.ts.URL+"/api/apps/url",
 		map[string]string{"url": target}, map[string]string{"X-Capsulad-CSRF": csrf})
 	if code != http.StatusConflict || body["code"] != provenanceConfirmationCode {
@@ -139,54 +128,16 @@ func TestAppURLInstallRetriesWithConfirmedDigest(t *testing.T) {
 	code, body, _ = doJSON(t, c, http.MethodPost, env.ts.URL+"/api/apps/url",
 		map[string]string{"url": target, "confirmed_unattested_sha256": testUnattestedSHA},
 		map[string]string{"X-Capsulad-CSRF": csrf})
-	if code != http.StatusOK {
+	if code != http.StatusOK || body["app_id"] != "org.example.new" {
 		t.Fatalf("confirmed retry = %d %v", code, body)
 	}
 	env.back.mu.Lock()
 	defer env.back.mu.Unlock()
+	if !bytes.Equal(env.back.installedArchive, archive) {
+		t.Fatalf("daemon received %q, want %q", env.back.installedArchive, archive)
+	}
 	if env.back.installConfirmedSHA != testUnattestedSHA {
 		t.Fatalf("daemon confirmation = %q", env.back.installConfirmedSHA)
-	}
-}
-
-func TestAppCatalogInstallPassesConfirmedDigest(t *testing.T) {
-	env := newTestEnv(t)
-	env.srv.Platform = "CAPSULA_MINI_ROCKCHIP_STOCK"
-	archive := "official provenance bytes"
-	sum := sha256.Sum256([]byte(archive))
-	manifest := fmt.Sprintf(`{"schema":1,"version":"1","core":"0.0.1","firmwares":{"rockchip-stock":{"apps":[{"id":"org.capsulad.airplay","version":"1.1.0","path":"airplay.tar.gz","size":%d,"sha256":"%x"}]}}}`, len(archive), sum)
-	env.srv.catalogClient = firstparty.NewClientWithTransport(catalogTransport(func(r *http.Request) (*http.Response, error) {
-		body := archive
-		if strings.HasSuffix(r.URL.Path, "/apps.json") {
-			body = manifest
-		}
-		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header),
-			Body: io.NopCloser(strings.NewReader(body)), ContentLength: int64(len(body)), Request: r}, nil
-	}))
-	env.back.mu.Lock()
-	env.back.installErr = nil
-	env.back.mu.Unlock()
-	var confirmed string
-	called := false
-	env.srv.InstallOfficial = func(_ context.Context, r io.Reader, id, version, digest string) (*frameworkv1.InstallApplicationResult, error) {
-		if _, err := io.ReadAll(r); err != nil {
-			t.Errorf("read official package: %v", err)
-		}
-		called, confirmed = true, digest
-		return &frameworkv1.InstallApplicationResult{}, nil
-	}
-	c := env.client(t)
-	loginSession(t, env, c)
-	csrf := csrfToken(t, c, env.ts.URL)
-	body := fmt.Sprintf(`{"id":"org.capsulad.airplay","version":"1.1.0","token":"%x","confirmed_unattested_sha256":%q}`,
-		sum, testUnattestedSHA)
-	code, result := rawRequest(t, c, http.MethodPost, env.ts.URL+"/api/apps/catalog",
-		strings.NewReader(body), "application/json", map[string]string{"X-Capsulad-CSRF": csrf})
-	if code != http.StatusOK || !called {
-		t.Fatalf("catalog install = %d %v, called=%v", code, result, called)
-	}
-	if confirmed != testUnattestedSHA {
-		t.Fatalf("InstallOfficial confirmation = %q", confirmed)
 	}
 }
 
@@ -230,37 +181,5 @@ func TestMCPInstallAppReturnsChallengeAndAcceptsDigest(t *testing.T) {
 	defer env.back.mu.Unlock()
 	if env.back.installConfirmedSHA != testUnattestedSHA {
 		t.Fatalf("daemon confirmation = %q", env.back.installConfirmedSHA)
-	}
-}
-
-func TestMCPStagedAppUploadAcceptsDigest(t *testing.T) {
-	env := newTestEnv(t)
-	key := operatorKey(t, env, "ops")
-	session := mcpInitialize(t, env, key)
-	archive := []byte("staged unattested package")
-
-	isErr, result := callTool(t, env, key, session, "begin_upload", map[string]any{
-		"kind": "app", "filename": "staged.tar.gz", "confirmed_unattested_sha256": testUnattestedSHA,
-	})
-	if isErr {
-		t.Fatalf("begin_upload failed: %v", result)
-	}
-	uploadID := resultJSON(t, result)["upload_id"].(string)
-	for _, part := range [][]byte{archive[:7], archive[7:]} {
-		if isErr, result = callTool(t, env, key, session, "upload_chunk", map[string]any{
-			"upload_id": uploadID, "content_base64": base64.StdEncoding.EncodeToString(part),
-		}); isErr {
-			t.Fatalf("upload_chunk failed: %v", result)
-		}
-	}
-	if isErr, result = callTool(t, env, key, session, "complete_upload", map[string]any{
-		"upload_id": uploadID,
-	}); isErr {
-		t.Fatalf("complete_upload failed: %v", result)
-	}
-	env.back.mu.Lock()
-	defer env.back.mu.Unlock()
-	if !bytes.Equal(env.back.installedArchive, archive) || env.back.installConfirmedSHA != testUnattestedSHA {
-		t.Fatalf("staged upload bytes=%q confirmation=%q", env.back.installedArchive, env.back.installConfirmedSHA)
 	}
 }

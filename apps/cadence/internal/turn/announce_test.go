@@ -222,11 +222,22 @@ func TestDismissStopsAnnouncement(t *testing.T) {
 
 	h.message(announceStart("an1", ""))
 	waitFor(t, "playback", func() bool { return h.audio.playback(0) != nil })
+	pb := h.audio.playback(0)
+	select {
+	case <-pb.ctx.Done():
+		t.Fatal("playback context was already cancelled")
+	default:
+	}
 	h.ctrl.Dismiss()
 	waitFor(t, "announcement aborted", func() bool {
-		_, _, aborted := h.audio.playback(0).state()
+		_, _, aborted := pb.state()
 		return aborted
 	})
+	select {
+	case <-pb.ctx.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("aborting the announcement did not cancel the SDK playback context")
+	}
 	waitFor(t, "conversation closed", func() bool {
 		conv := h.audio.conversation(0)
 		return conv != nil && conv.closed.Load()
@@ -329,29 +340,6 @@ func TestAnnouncementStreamEndAfterFailureLogsFailure(t *testing.T) {
 	})
 	if strings.Contains(h.logBuf.String(), "announce_end stream=an1 code=ok") {
 		t.Fatal("a failed announcement ended as ok")
-	}
-}
-
-// The SDK playback is opened on the announcement's context, so a cut cancels
-// the handle instead of leaving it in a drain wait.
-func TestAnnouncementAbortCancelsPlaybackContext(t *testing.T) {
-	h := newHarness(t)
-	cancel := h.run(t)
-	defer cancel()
-
-	h.message(announceStart("an1", ""))
-	waitFor(t, "playback", func() bool { return h.audio.playback(0) != nil })
-	pb := h.audio.playback(0)
-	select {
-	case <-pb.ctx.Done():
-		t.Fatal("playback context was already cancelled")
-	default:
-	}
-	h.ctrl.Dismiss()
-	select {
-	case <-pb.ctx.Done():
-	case <-time.After(2 * time.Second):
-		t.Fatal("aborting the announcement did not cancel the SDK playback context")
 	}
 }
 

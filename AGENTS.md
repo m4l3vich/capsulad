@@ -201,6 +201,30 @@ or equate extra animation with polish.
   Linux sandboxing, physical timing, brightness/gamma, recognition accuracy, or peer-device
   behavior.
 
+### Keep test suites lean and non-redundant
+
+- **Extend existing tests before adding new ones.** Before writing a test, inspect the
+  package's existing test files for the subsystem you are changing. When an existing test
+  already drives the same lifecycle, endpoint, or harness, add your assertion or table row
+  there rather than adding a parallel top-level `Test*` function or a new single-test file.
+- **Test at the cheapest layer that proves the contract.** Put parser, protocol, DSP/VAD,
+  validation, and permutation coverage in fast unit tests inside the owning package or app
+  module — do not repeat unit-tested input/acoustic/error matrices as full-daemon E2E tests
+  or repeated subprocess launches in `internal/daemon`. Reserve daemon E2E tests for
+  cross-process boundaries (routing, ownership, cancellation, crash recovery, wire contracts).
+- **Use table-driven tests and share expensive fixtures.** Group repeated rejection matrices,
+  status/error mappings, and auth/CSRF/scope route guards into a single table-driven test
+  instead of copy-pasted per-case functions. Avoid booting a fresh daemon, building a fixture
+  binary, or running full password-hashing setup (such as `newTestEnv` PBKDF2 in
+  `internal/webui`) for each trivial variant when subtests can share one setup cleanly.
+- **Cover distinct branches and boundaries, not duplicate equivalence classes.** Each table row
+  or subtest should exercise a distinct branch, boundary, or documented failure mode rather
+  than repeating dummy inputs through the same code path.
+- **Remove superseded tests in the same change.** When a richer behavioral test or
+  consolidated table subsumes an older narrow smoke or duplicate test, delete the redundant
+  test (along with any dead helpers or emptied test files) rather than accumulating overlapping
+  tests.
+
 ## Package and deploy the actual changed stack
 
 - Device access/deployment permission is specific to the current task; approval given for one

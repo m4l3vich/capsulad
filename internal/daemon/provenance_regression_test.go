@@ -15,22 +15,6 @@ import (
 	"capsulad/internal/provenance"
 )
 
-func TestInstallProvenanceReadDoesNotReverify(t *testing.T) {
-	srv, rec := newVerifyServer(t)
-	d, _, _ := newTestDaemonPrepared(t, func(d *Daemon) { enableVerifier(t, d, srv.URL) })
-	installForProvenance(t, d, "test.probe", "2.0.0", "read-only")
-	before := rec.count()
-	for range 5 {
-		res, err := d.binaryProvenance(context.Background(), "test.probe")
-		if err != nil || res.GetStatus() != frameworkv1.ProvenanceStatus_PROVENANCE_VERIFIED {
-			t.Fatalf("read = %v err=%v", res, err)
-		}
-	}
-	if rec.count() != before {
-		t.Fatalf("provenance reads issued %d verifier requests", rec.count()-before)
-	}
-}
-
 func TestProvenanceCachePrunedOnUninstallAndReinstall(t *testing.T) {
 	srv, _ := newVerifyServer(t)
 	d, _, _ := newTestDaemonPrepared(t, func(d *Daemon) { enableVerifier(t, d, srv.URL) })

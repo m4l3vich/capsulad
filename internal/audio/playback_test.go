@@ -149,6 +149,9 @@ func TestPausedPlaybackBackpressuresAndCloseUnblocksWriter(t *testing.T) {
 		t.Fatalf("paused playback absorbed a whole clip instead of applying backpressure: %v", err)
 	case <-time.After(200 * time.Millisecond):
 	}
+	if got, bound := queuedBytes(p), playbackQueueBytes(m.PlaybackFormat()); got > bound {
+		t.Fatalf("paused queue holds %d bytes, bound %d", got, bound)
+	}
 	p.Close()
 	select {
 	case err := <-done:

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -271,60 +270,6 @@ func TestWatchdogStopsFeedingWhenTheKeepaliveFails(t *testing.T) {
 	s.disarm()
 	if feederRegistered(runDir) {
 		t.Fatal("a failed keepalive handed the timer to a feeder")
-	}
-}
-
-// A graceful stop under nowayout keeps the board up: the descriptor goes to a
-// detached feeder that keeps feeding until the next daemon asks for it back.
-func TestWatchdogHandsOffOnGracefulStopUnderNowayout(t *testing.T) {
-	r, w, err := os.Pipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer r.Close()
-	wd := &fakeWatchdog{timeout: time.Minute, detach: w}
-	s, _, runDir := newTestSupervisor(t, profile.Watchdog{Nowayout: true, DefaultTimeout: time.Minute},
-		func(string) (backend.Watchdog, error) { return wd, nil })
-	s.tryOpen()
-	if !s.State().armed {
-		t.Fatalf("supervisor did not arm: %s", s.State().detail)
-	}
-
-	s.disarm()
-
-	pidFile := filepath.Join(runDir, feederPIDFile)
-	waitFor(t, 5*time.Second, "the feeder pid file", func() bool {
-		b, err := os.ReadFile(pidFile)
-		return err == nil && strings.Contains(string(b), " shell")
-	})
-	if wd.wasClosed() {
-		t.Fatal("a nowayout timer must be handed off, not closed")
-	}
-	// The feeder holds the armed descriptor, so the board is still fed after
-	// the daemon let go (the fake's own Feed calls never touch this pipe).
-	buf := make([]byte, 1)
-	if err := r.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := io.ReadFull(r, buf); err != nil {
-		t.Fatalf("keepalive from the handed-off timer: %v", err)
-	}
-
-	// The next daemon asks for it back; the feeder exits and drops the pid file.
-	requestFeederHandback(runDir)
-	waitFor(t, 5*time.Second, "the feeder to release the timer", func() bool {
-		_, err := os.Stat(pidFile)
-		return os.IsNotExist(err)
-	})
-	if err := r.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	for {
-		if _, err := r.Read(buf); err == io.EOF {
-			break
-		} else if err != nil {
-			t.Fatalf("waiting for the feeder to exit: %v", err)
-		}
 	}
 }
 

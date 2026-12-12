@@ -49,38 +49,8 @@ func serveDev(t *testing.T, sock string, h http.Handler) {
 	})
 }
 
-// TestDevExchangeChunkedBody covers the response shape the daemon's writeJSON
-// produces for a populated /state: no Content-Length, so once the document
-// exceeds the server's 2 KiB header-buffer the body arrives with chunked
-// framing. The consumer must print the document, never the frame sizes.
-func TestDevExchangeChunkedBody(t *testing.T) {
-	_, sock := devTestSocket(t)
-	want := `{"platform":"simulator","settings":{"wakeword":"hey_capsula"},` +
-		`"routing":{"media":"builtin.media"},"ring":[` + strings.Repeat(`{"pixel":0},`, 200) + `{}]}`
-	srv := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		flusher := w.(http.Flusher)
-		_, _ = io.WriteString(w, want[:len(want)/2])
-		flusher.Flush() // forces Transfer-Encoding: chunked
-		_, _ = io.WriteString(w, want[len(want)/2:]+"\n")
-	})
-	serveDev(t, sock, srv)
-
-	got, err := devExchange(context.Background(), sock, "GET", "/state", nil)
-	if err != nil {
-		t.Fatalf("devExchange: %v", err)
-	}
-	if got != want {
-		t.Fatalf("chunked body decoded to %q, want %q", got, want)
-	}
-	var decoded map[string]any
-	if err := json.Unmarshal([]byte(got), &decoded); err != nil {
-		t.Fatalf("chunked body is not the JSON document: %v", err)
-	}
-}
-
-// TestDevExchangeRawChunked wire-checks the same edge with hand-written framing
-// split across several chunks, independent of the test server's buffering.
+// TestDevExchangeRawChunked wire-checks chunked framing split across several
+// chunks, independent of the test server's buffering.
 func TestDevExchangeRawChunked(t *testing.T) {
 	_, sock := devTestSocket(t)
 	body := `{"state":"` + strings.Repeat("y", 4096) + `"}`
@@ -121,46 +91,6 @@ func TestDevExchangeRawChunked(t *testing.T) {
 	}
 	if got != body {
 		t.Fatalf("chunked body decoded to %d bytes, want %d", len(got), len(body))
-	}
-}
-
-// TestDevExchangeRequestSemantics pins method, path, Content-Length framing and
-// the JSON body the command has always sent to the admin socket.
-func TestDevExchangeRequestSemantics(t *testing.T) {
-	_, sock := devTestSocket(t)
-	var seen struct {
-		method, path, contentType string
-		contentLength             int64
-		transferEncoding          []string
-		payload                   []byte
-	}
-	serveDev(t, sock, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		seen.method, seen.path = r.Method, r.URL.Path
-		seen.contentType = r.Header.Get("Content-Type")
-		seen.contentLength = r.ContentLength
-		seen.transferEncoding = r.TransferEncoding
-		seen.payload, _ = io.ReadAll(r.Body)
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = io.WriteString(w, `{"ok":true}`)
-	}))
-
-	payload := []byte(`{"key":"play_pause","pressed":true}`)
-	got, err := devExchange(context.Background(), sock, "POST", "/input/key", payload)
-	if err != nil {
-		t.Fatalf("devExchange: %v", err)
-	}
-	if got != `{"ok":true}` {
-		t.Fatalf("body = %q, want %q", got, `{"ok":true}`)
-	}
-	if seen.method != "POST" || seen.path != "/input/key" {
-		t.Fatalf("request = %s %s, want POST /input/key", seen.method, seen.path)
-	}
-	if seen.contentLength != int64(len(payload)) || len(seen.transferEncoding) != 0 {
-		t.Fatalf("body framing = ContentLength %d, TransferEncoding %v; want %d and none",
-			seen.contentLength, seen.transferEncoding, len(payload))
-	}
-	if string(seen.payload) != string(payload) {
-		t.Fatalf("payload = %q, want %q", seen.payload, payload)
 	}
 }
 
@@ -341,22 +271,21 @@ func TestRunDevStatePrintsChunkedJSON(t *testing.T) {
 	}
 }
 
-// TestRunDevKeySendsJSON keeps the injected-event path (POST with a JSON body)
-// printing the daemon's answer through the character-level CLI output.
+// TestRunDevKeySendsJSON keeps the injected-event path (POST with Content-Length
+// framing and a JSON body) printing the daemon's answer through the CLI output.
 func TestRunDevKeySendsJSON(t *testing.T) {
 	dataDir, sock := devTestSocket(t)
-	var gotKey string
-	var gotPressed bool
+	var seen struct {
+		method, path     string
+		contentLength    int64
+		transferEncoding []string
+		payload          []byte
+	}
 	serveDev(t, sock, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var req struct {
-			Key     string `json:"key"`
-			Pressed bool   `json:"pressed"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		gotKey, gotPressed = req.Key, req.Pressed
+		seen.method, seen.path = r.Method, r.URL.Path
+		seen.contentLength = r.ContentLength
+		seen.transferEncoding = r.TransferEncoding
+		seen.payload, _ = io.ReadAll(r.Body)
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = io.WriteString(w, "{\n  \"ok\": true\n}\n")
 	}))
@@ -365,8 +294,22 @@ func TestRunDevKeySendsJSON(t *testing.T) {
 	if err != nil {
 		t.Fatalf("runDev key: %v", err)
 	}
-	if gotKey != "play_pause" || !gotPressed {
-		t.Fatalf("injected key = (%q, %v), want (play_pause, true)", gotKey, gotPressed)
+	if seen.method != "POST" || seen.path != "/input/key" {
+		t.Fatalf("request = %s %s, want POST /input/key", seen.method, seen.path)
+	}
+	if seen.contentLength != int64(len(seen.payload)) || len(seen.transferEncoding) != 0 {
+		t.Fatalf("body framing = ContentLength %d, TransferEncoding %v; want %d and none",
+			seen.contentLength, seen.transferEncoding, len(seen.payload))
+	}
+	var req struct {
+		Key     string `json:"key"`
+		Pressed bool   `json:"pressed"`
+	}
+	if err := json.Unmarshal(seen.payload, &req); err != nil {
+		t.Fatalf("decode payload %q: %v", seen.payload, err)
+	}
+	if req.Key != "play_pause" || !req.Pressed {
+		t.Fatalf("injected key = (%q, %v), want (play_pause, true)", req.Key, req.Pressed)
 	}
 	if want := "{\n  \"ok\": true\n}\n"; out != want {
 		t.Fatalf("stdout = %q, want %q", out, want)

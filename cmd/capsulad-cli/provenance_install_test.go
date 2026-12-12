@@ -246,12 +246,43 @@ func TestConfirmationRequiredRejectsOtherErrors(t *testing.T) {
 	}
 }
 
-func TestAttachedEvidenceSkipsMissingPrompt(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "pkg")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	manifest := `id = "test.cli.evidence"
+func TestDeclaredEvidenceConsent(t *testing.T) {
+	validBundle := sigstoreTestBundle(t)
+	for _, tc := range []struct {
+		name       string
+		bundleName string
+		bundleBody string // empty means do not write bundle file
+		wantPrompt bool
+	}{
+		{
+			name:       "valid attached bundle skips prompt",
+			bundleName: "attestation.json",
+			bundleBody: validBundle,
+		},
+		{
+			name:       "empty verificationMaterial prompts",
+			bundleName: "attestation.json",
+			bundleBody: `{"mediaType":"application/vnd.dev.sigstore.bundle.v0.3+json","verificationMaterial":{},"messageSignature":{}}`,
+			wantPrompt: true,
+		},
+		{
+			name:       "null verificationMaterial prompts",
+			bundleName: "attestation.json",
+			bundleBody: `{"mediaType":"application/vnd.dev.sigstore.bundle.v0.3+json","verificationMaterial":null,"dsseEnvelope":null}`,
+			wantPrompt: true,
+		},
+		{
+			name:       "missing declared bundle prompts",
+			bundleName: "absent.json",
+			wantPrompt: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "pkg")
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			manifest := `id = "test.cli.evidence"
 name = "Evidence App"
 version = "1.0.0"
 
@@ -263,56 +294,7 @@ abi = "darwin"
 
 [github_attestation]
 subject = "app"
-bundle = "attestation.json"
-repository = "example/app"
-`
-	if err := os.WriteFile(filepath.Join(dir, "manifest.toml"), []byte(manifest), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "app"), append([]byte{0x7f, 'E', 'L', 'F'}, make([]byte, 64)...), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "attestation.json"), []byte(sigstoreTestBundle(t)), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	archive := filepath.Join(t.TempDir(), "evidence.tar.gz")
-	if err := artifact.Write(dir, archive); err != nil {
-		t.Fatal(err)
-	}
-	data := t.TempDir()
-	nonterminal := false
-	var output bytes.Buffer
-	if err := installAppPackage(archive, data, shortSocketPath(t), "", installOptions{terminal: &nonterminal, stderr: &output}); err != nil {
-		t.Fatalf("attached evidence still gated: %v", err)
-	}
-	if output.Len() != 0 {
-		t.Fatalf("unexpected prompt: %q", output.String())
-	}
-}
-
-func TestEmptyDeclaredEvidenceStillPrompts(t *testing.T) {
-	for _, bundle := range []string{
-		`{"mediaType":"application/vnd.dev.sigstore.bundle.v0.3+json","verificationMaterial":{},"messageSignature":{}}`,
-		`{"mediaType":"application/vnd.dev.sigstore.bundle.v0.3+json","verificationMaterial":null,"dsseEnvelope":null}`,
-	} {
-		t.Run(bundle[:20], func(t *testing.T) {
-			dir := filepath.Join(t.TempDir(), "pkg")
-			if err := os.MkdirAll(dir, 0o755); err != nil {
-				t.Fatal(err)
-			}
-			manifest := `id = "test.cli.empty-evidence"
-name = "Empty Evidence"
-version = "1.0.0"
-
-[entrypoint]
-runtime = "native"
-path = "app"
-architecture = "arm64"
-abi = "darwin"
-
-[github_attestation]
-subject = "app"
-bundle = "attestation.json"
+bundle = "` + tc.bundleName + `"
 repository = "example/app"
 `
 			if err := os.WriteFile(filepath.Join(dir, "manifest.toml"), []byte(manifest), 0o644); err != nil {
@@ -321,17 +303,29 @@ repository = "example/app"
 			if err := os.WriteFile(filepath.Join(dir, "app"), append([]byte{0x7f, 'E', 'L', 'F'}, make([]byte, 64)...), 0o755); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(filepath.Join(dir, "attestation.json"), []byte(bundle), 0o644); err != nil {
-				t.Fatal(err)
+			if tc.bundleBody != "" {
+				if err := os.WriteFile(filepath.Join(dir, tc.bundleName), []byte(tc.bundleBody), 0o644); err != nil {
+					t.Fatal(err)
+				}
 			}
-			archive := filepath.Join(t.TempDir(), "empty.tar.gz")
+			archive := filepath.Join(t.TempDir(), "evidence.tar.gz")
 			if err := artifact.Write(dir, archive); err != nil {
 				t.Fatal(err)
 			}
 			nonterminal := false
-			err := installAppPackage(archive, t.TempDir(), shortSocketPath(t), "", installOptions{terminal: &nonterminal})
-			if err == nil || !strings.Contains(err.Error(), "-allow-unattested") {
-				t.Fatalf("dummy declaration must still ask: %v", err)
+			var output bytes.Buffer
+			err := installAppPackage(archive, t.TempDir(), shortSocketPath(t), "", installOptions{terminal: &nonterminal, stderr: &output})
+			if tc.wantPrompt {
+				if err == nil || !strings.Contains(err.Error(), "-allow-unattested") {
+					t.Fatalf("missing or empty declaration must still ask: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("attached evidence still gated: %v", err)
+			}
+			if output.Len() != 0 {
+				t.Fatalf("unexpected prompt: %q", output.String())
 			}
 		})
 	}
@@ -348,43 +342,6 @@ func TestProvenanceTimeoutWithoutDigestAborts(t *testing.T) {
 	out, err := informationalCheckTimeout(provenance.InstallOutcome{Digest: valid}, context.DeadlineExceeded)
 	if err != nil || out.Status != provenance.InstallUnavailable || out.Digest != valid {
 		t.Fatalf("canonical digest did not become informational: %+v %v", out, err)
-	}
-}
-
-func TestDeclaredButMissingEvidenceStillPrompts(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "pkg")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	manifest := `id = "test.cli.missing-evidence"
-name = "Missing Evidence"
-version = "1.0.0"
-
-[entrypoint]
-runtime = "native"
-path = "app"
-architecture = "arm64"
-abi = "darwin"
-
-[github_attestation]
-subject = "app"
-bundle = "absent.json"
-repository = "example/app"
-`
-	if err := os.WriteFile(filepath.Join(dir, "manifest.toml"), []byte(manifest), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "app"), append([]byte{0x7f, 'E', 'L', 'F'}, make([]byte, 64)...), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	archive := filepath.Join(t.TempDir(), "missing.tar.gz")
-	if err := artifact.Write(dir, archive); err != nil {
-		t.Fatal(err)
-	}
-	nonterminal := false
-	err := installAppPackage(archive, t.TempDir(), shortSocketPath(t), "", installOptions{terminal: &nonterminal})
-	if err == nil || !strings.Contains(err.Error(), "-allow-unattested") {
-		t.Fatalf("a declaration without attached bytes must still ask: %v", err)
 	}
 }
 

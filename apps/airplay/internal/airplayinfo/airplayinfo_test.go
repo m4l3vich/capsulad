@@ -154,55 +154,11 @@ func TestDeviceInfoStageKeySets(t *testing.T) {
 	}
 }
 
-// TestDeviceInfoValueTypes checks every value's Go type, which is what fixes
-// the plist type the encoder will write.
-func TestDeviceInfoValueTypes(t *testing.T) {
-	doc, err := DeviceInfo(testConfig(t), testTXT(), true)
-	if err != nil {
-		t.Fatalf("DeviceInfo: %v", err)
-	}
-	wantTypes := map[string]any{
-		"deviceID":                 "",
-		"features":                 int64(0),
-		"model":                    "",
-		"name":                     "",
-		"pi":                       "",
-		"psi":                      "",
-		"pk":                       []byte(nil),
-		"protocolVersion":          "",
-		"sourceVersion":            "",
-		"statusFlags":              int64(0),
-		"keepAliveLowPower":        true,
-		"keepAliveSendStatsAsBody": false,
-		"audioLatencies":           []any(nil),
-		"supportedFormats":         map[string]any(nil),
-		"txtAirPlay":               []byte(nil),
-		"featuresEx":               "",
-		"vv":                       int64(0),
-		"volumeControlType":        int64(0),
-		"senderAddress":            "",
-		"playbackCapabilities":     map[string]any(nil),
-		"receiverHDRCapability":    "",
-		"initialVolume":            float64(0),
-		"nameIsFactoryDefault":     false,
-		"sdk":                      "",
-		"manufacturer":             "",
-	}
-	for key, exemplar := range wantTypes {
-		value, ok := doc[key]
-		if !ok {
-			t.Errorf("%s missing", key)
-			continue
-		}
-		want := reflect.TypeOf(exemplar)
-		if got := reflect.TypeOf(value); got != want {
-			t.Errorf("%s: got %v (%v), want %v", key, got, value, want)
-		}
-	}
-}
-
-// TestDeviceInfoFixedValues pins the constants the references fix.
-func TestDeviceInfoFixedValues(t *testing.T) {
+// TestDeviceInfoValuesAndPlistEncoding pins the reference values, their exact
+// Go types (which fix the plist value kinds), audioLatencies, supportedFormats
+// (including OR-able configurable bits), and binary plist round-tripping
+// (integers as int64, not UIDs, reals, data, booleans and txtAirPlay bytes).
+func TestDeviceInfoValuesAndPlistEncoding(t *testing.T) {
 	cfg := testConfig(t)
 	doc, err := DeviceInfo(cfg, testTXT(), true)
 	if err != nil {
@@ -229,83 +185,43 @@ func TestDeviceInfoFixedValues(t *testing.T) {
 		"volumeControlType":        int64(DefaultVolumeControlType),
 		"initialVolume":            -20.0,
 		"featuresEx":               "1d9/St5fFTw",
+		"playbackCapabilities": map[string]any{
+			"supportsInterstitials":         false,
+			"supportsFPSSecureStop":         false,
+			"supportsUIForAudioOnlyContent": false,
+		},
+		"audioLatencies": []any{
+			map[string]any{"inputLatencyMicros": int64(0), "outputLatencyMicros": int64(400000)},
+		},
+		"supportedFormats": map[string]any{
+			"audioStream":  int64(262144),
+			"bufferStream": int64(0x200000),
+		},
 	} {
 		if got := doc[key]; !reflect.DeepEqual(got, want) {
-			t.Errorf("%s = %#v, want %#v", key, got, want)
+			t.Errorf("%s = %#v (%T), want %#v (%T)", key, got, got, want, want)
 		}
 	}
-	if got := doc["pk"]; !bytes.Equal(got.([]byte), cfg.PairingLTPK) {
-		t.Errorf("pk = %x, want the ed25519 public key %x", got, cfg.PairingLTPK)
+	if got, ok := doc["pk"].([]byte); !ok || !bytes.Equal(got, cfg.PairingLTPK) {
+		t.Errorf("pk = %x (%T), want the ed25519 public key %x", doc["pk"], doc["pk"], cfg.PairingLTPK)
 	}
-	if got := doc["playbackCapabilities"]; !reflect.DeepEqual(got, map[string]any{
-		"supportsInterstitials":         false,
-		"supportsFPSSecureStop":         false,
-		"supportsUIForAudioOnlyContent": false,
-	}) {
-		t.Errorf("playbackCapabilities = %#v", got)
+	if got, ok := doc["txtAirPlay"].([]byte); !ok || !bytes.Equal(got, EncodeTXT(testTXT())) {
+		t.Errorf("txtAirPlay (%T) does not carry the encoded TXT records", doc["txtAirPlay"])
 	}
-}
 
-// TestAudioLatencies pins the one entry the OpenAirplay reference sends: input
-// zero, output from the configuration (ap2-receiver.py:80-94, whose other
-// entries only repeat it per audioType).
-func TestAudioLatencies(t *testing.T) {
-	cfg := testConfig(t)
-	cfg.OutputLatencyMicros = 400000
-	doc, err := DeviceInfo(cfg, testTXT(), true)
-	if err != nil {
-		t.Fatalf("DeviceInfo: %v", err)
-	}
-	want := []any{map[string]any{"inputLatencyMicros": int64(0), "outputLatencyMicros": int64(400000)}}
-	if got := doc["audioLatencies"]; !reflect.DeepEqual(got, want) {
-		t.Errorf("audioLatencies = %#v, want %#v", got, want)
-	}
-}
-
-// TestSupportedFormatsBits pins the supportedFormats values and their encodings:
-// audioStream is the reference's 262144, and bufferStream is the caller's
-// explicit capability mask. This package has no second buffered default.
-func TestSupportedFormatsBits(t *testing.T) {
-	cfg := testConfig(t)
-	doc, err := DeviceInfo(cfg, testTXT(), false)
-	if err != nil {
-		t.Fatalf("DeviceInfo: %v", err)
-	}
-	formats, ok := doc["supportedFormats"].(map[string]any)
-	if !ok {
-		t.Fatalf("supportedFormats is %T", doc["supportedFormats"])
-	}
-	if got := formats["audioStream"]; got != int64(262144) {
-		t.Errorf("audioStream = %v, want int64(262144)", got)
-	}
-	if got := formats["bufferStream"]; got != int64(0x200000) {
-		t.Errorf("bufferStream = %v, want int64(0x200000)", got)
-	}
-	// The configurable bits are OR-able without disturbing the encodings.
+	// The configurable supportedFormats bits are OR-able without disturbing encodings.
 	cfg.AudioStreamFormats = 21235712
 	cfg.BufferStreamFormats = 0x200000 | 0x400000 | 0x800000
-	doc, err = DeviceInfo(cfg, testTXT(), false)
+	orDoc, err := DeviceInfo(cfg, testTXT(), false)
 	if err != nil {
-		t.Fatalf("DeviceInfo: %v", err)
+		t.Fatalf("DeviceInfo (OR-ed formats): %v", err)
 	}
-	formats = doc["supportedFormats"].(map[string]any)
-	if got := formats["audioStream"]; got != int64(21235712) {
-		t.Errorf("audioStream = %v, want int64(21235712)", got)
+	wantFormats := map[string]any{"audioStream": int64(21235712), "bufferStream": int64(0xE00000)}
+	if got := orDoc["supportedFormats"]; !reflect.DeepEqual(got, wantFormats) {
+		t.Errorf("OR-ed supportedFormats = %#v, want %#v", got, wantFormats)
 	}
-	if got := formats["bufferStream"]; got != int64(0xE00000) {
-		t.Errorf("bufferStream = %v, want int64(0xE00000)", got)
-	}
-}
 
-// TestDeviceInfoPlistEncoding asserts the documents survive a binary plist
-// round trip with the reference's value kinds: integers (not UIDs, which is
-// what a uint64 would encode to), reals, data and booleans.
-func TestDeviceInfoPlistEncoding(t *testing.T) {
-	cfg := testConfig(t)
-	doc, err := DeviceInfo(cfg, testTXT(), true)
-	if err != nil {
-		t.Fatalf("DeviceInfo: %v", err)
-	}
+	// Binary plist round-trip must preserve the key set and every plist value kind.
 	body, err := plist.EncodeBinary(doc)
 	if err != nil {
 		t.Fatalf("EncodeBinary: %v", err)
@@ -472,118 +388,107 @@ func TestDeviceInfoRejectsInvalidConfig(t *testing.T) {
 	}
 }
 
-// TestEncodeTXTMatchesAppleTVCapture checks the encoder against the first
-// records of the blob the captured Apple TV sends
-// (docs/documentation/protocols.md:1783):
-//
-//	txtAirPlay b"\x05acl=0\x18btaddr=FF:EE:DD:CC:BB:AA\x1adeviceid=AA:BB:CC:DD:EE:FF…
-func TestEncodeTXTMatchesAppleTVCapture(t *testing.T) {
-	txt := TXT{
-		"acl":      "0",
-		"btaddr":   "FF:EE:DD:CC:BB:AA",
-		"deviceid": "AA:BB:CC:DD:EE:FF",
-		"fex":      "1d9/St5fFTw",
-		"features": "0x4A7FDFD5,0x3C155FDE",
-		"flags":    "0x244",
-		"gid":      "4D826039-0F40-4605-AD11-A6516183BAA6",
+// TestEncodeTXT checks the Apple TV capture vector, full reference order,
+// deterministic sorting of non-reference keys, and skipping of unrepresentable
+// records (empty key or >255 bytes) while accepting an exact 255-byte record.
+func TestEncodeTXT(t *testing.T) {
+	cases := []struct {
+		name string
+		txt  TXT
+		want []byte
+	}{
+		{
+			name: "apple tv capture",
+			txt: TXT{
+				"acl":      "0",
+				"btaddr":   "FF:EE:DD:CC:BB:AA",
+				"deviceid": "AA:BB:CC:DD:EE:FF",
+				"fex":      "1d9/St5fFTw",
+				"features": "0x4A7FDFD5,0x3C155FDE",
+				"flags":    "0x244",
+				"gid":      "4D826039-0F40-4605-AD11-A6516183BAA6",
+			},
+			want: []byte("\x05acl=0" +
+				"\x18btaddr=FF:EE:DD:CC:BB:AA" +
+				"\x1adeviceid=AA:BB:CC:DD:EE:FF" +
+				"\x0ffex=1d9/St5fFTw" +
+				"\x1efeatures=0x4A7FDFD5,0x3C155FDE" +
+				"\x0bflags=0x244" +
+				"\x28gid=4D826039-0F40-4605-AD11-A6516183BAA6"),
+		},
+		{
+			name: "full reference order",
+			txt: TXT{
+				"acl":       "0",
+				"btaddr":    "00:00:00:00:00:00",
+				"deviceid":  "aabbccddeeff",
+				"fex":       "1d9/St5fFTw",
+				"features":  "0x4a7fdfd5,0x3c155fde",
+				"flags":     "0x20000",
+				"gid":       "66eaadc6-18a1-4802-aada-aabd84b22c58",
+				"igl":       "0",
+				"gcgl":      "0",
+				"pgid":      "66eaadc6-18a1-4802-aada-aabd84b22c58",
+				"pgcgl":     "0",
+				"model":     "AudioAccessory5,1",
+				"protovers": "1.1",
+				"pi":        "aabbccdd-eeff-0011-2233-445566778899",
+				"psi":       "66eaadc6-18a1-4802-aada-aabd84b22c58",
+				"pk":        testLTPKHex,
+				"srcvers":   "366.0",
+				"vv":        "2",
+			},
+			want: []byte("\x05acl=0" +
+				"\x18btaddr=00:00:00:00:00:00" +
+				"\x15deviceid=aabbccddeeff" +
+				"\x0ffex=1d9/St5fFTw" +
+				"\x1efeatures=0x4a7fdfd5,0x3c155fde" +
+				"\x0dflags=0x20000" +
+				"\x28gid=66eaadc6-18a1-4802-aada-aabd84b22c58" +
+				"\x05igl=0" +
+				"\x06gcgl=0" +
+				"\x29pgid=66eaadc6-18a1-4802-aada-aabd84b22c58" +
+				"\x07pgcgl=0" +
+				"\x17model=AudioAccessory5,1" +
+				"\x0dprotovers=1.1" +
+				"\x27pi=aabbccdd-eeff-0011-2233-445566778899" +
+				"\x28psi=66eaadc6-18a1-4802-aada-aabd84b22c58" +
+				"\x43pk=" + testLTPKHex +
+				"\x0dsrcvers=366.0" +
+				"\x04vv=2"),
+		},
+		{
+			name: "sorts unordered keys",
+			txt:  TXT{"name": "Kitchen", "serialNumber": "AABBCCDDEEFF", "sf": "0x20000"},
+			want: []byte("\x0cname=Kitchen\x19serialNumber=AABBCCDDEEFF\x0asf=0x20000"),
+		},
+		{
+			name: "sparse reference order",
+			txt:  TXT{"vv": "2", "acl": "0", "gcgl": "0", "srcvers": "366.0"},
+			want: []byte("\x05acl=0\x06gcgl=0\x0dsrcvers=366.0\x04vv=2"),
+		},
+		{
+			name: "skips oversized and empty keys",
+			txt: TXT{
+				"acl":      "0",
+				"features": "0x" + string(bytes.Repeat([]byte("a"), 300)),
+				"":         "ignored",
+			},
+			want: []byte("\x05acl=0"),
+		},
 	}
-	want := []byte("\x05acl=0" +
-		"\x18btaddr=FF:EE:DD:CC:BB:AA" +
-		"\x1adeviceid=AA:BB:CC:DD:EE:FF" +
-		"\x0ffex=1d9/St5fFTw" +
-		"\x1efeatures=0x4A7FDFD5,0x3C155FDE" +
-		"\x0bflags=0x244" +
-		"\x28gid=4D826039-0F40-4605-AD11-A6516183BAA6")
-	if got := EncodeTXT(txt); !bytes.Equal(got, want) {
-		t.Errorf("EncodeTXT:\n got %q\nwant %q", got, want)
-	}
-}
-
-// TestEncodeTXTReferenceOrder checks the full record set in the order
-// generateTxtDataValueInfo writes it (rtsp.c:1069-1173).
-func TestEncodeTXTReferenceOrder(t *testing.T) {
-	txt := TXT{
-		"acl":       "0",
-		"btaddr":    "00:00:00:00:00:00",
-		"deviceid":  "aabbccddeeff",
-		"fex":       "1d9/St5fFTw",
-		"features":  "0x4a7fdfd5,0x3c155fde",
-		"flags":     "0x20000",
-		"gid":       "66eaadc6-18a1-4802-aada-aabd84b22c58",
-		"igl":       "0",
-		"gcgl":      "0",
-		"pgid":      "66eaadc6-18a1-4802-aada-aabd84b22c58",
-		"pgcgl":     "0",
-		"model":     "AudioAccessory5,1",
-		"protovers": "1.1",
-		"pi":        "aabbccdd-eeff-0011-2233-445566778899",
-		"psi":       "66eaadc6-18a1-4802-aada-aabd84b22c58",
-		"pk":        testLTPKHex,
-		"srcvers":   "366.0",
-		"vv":        "2",
-	}
-	want := []byte("\x05acl=0" +
-		"\x18btaddr=00:00:00:00:00:00" +
-		"\x15deviceid=aabbccddeeff" +
-		"\x0ffex=1d9/St5fFTw" +
-		"\x1efeatures=0x4a7fdfd5,0x3c155fde" +
-		"\x0dflags=0x20000" +
-		"\x28gid=66eaadc6-18a1-4802-aada-aabd84b22c58" +
-		"\x05igl=0" +
-		"\x06gcgl=0" +
-		"\x29pgid=66eaadc6-18a1-4802-aada-aabd84b22c58" +
-		"\x07pgcgl=0" +
-		"\x17model=AudioAccessory5,1" +
-		"\x0dprotovers=1.1" +
-		"\x27pi=aabbccdd-eeff-0011-2233-445566778899" +
-		"\x28psi=66eaadc6-18a1-4802-aada-aabd84b22c58" +
-		"\x43pk=" + testLTPKHex +
-		"\x0dsrcvers=366.0" +
-		"\x04vv=2")
-	if got := EncodeTXT(txt); !bytes.Equal(got, want) {
-		t.Errorf("EncodeTXT:\n got %q\nwant %q", got, want)
-	}
-}
-
-// TestEncodeTXTSortsUnorderedKeys: records outside the reference's list are
-// appended in ascending key order, so the receiver's _airplay._tcp set — which
-// adds name, serialNumber, sf, manufacturer, acl, gcgl and gid — still encodes
-// deterministically.
-func TestEncodeTXTSortsUnorderedKeys(t *testing.T) {
-	txt := TXT{"name": "Kitchen", "serialNumber": "AABBCCDDEEFF", "sf": "0x20000"}
-	want := []byte("\x0cname=Kitchen\x19serialNumber=AABBCCDDEEFF\x0asf=0x20000")
-	if got := EncodeTXT(txt); !bytes.Equal(got, want) {
-		t.Errorf("EncodeTXT:\n got %q\nwant %q", got, want)
-	}
-	// Order within the reference list is the reference's, not alphabetical:
-	// acl precedes features even though 'f' < 'a' is false and btaddr precedes
-	// deviceid.
-	txt = TXT{"vv": "2", "acl": "0", "gcgl": "0", "srcvers": "366.0"}
-	want = []byte("\x05acl=0\x06gcgl=0\x0dsrcvers=366.0\x04vv=2")
-	if got := EncodeTXT(txt); !bytes.Equal(got, want) {
-		t.Errorf("EncodeTXT:\n got %q\nwant %q", got, want)
-	}
-}
-
-// TestEncodeTXTSkipsRecordsThatCannotBeSent: a TXT record is one length byte
-// plus at most 255 bytes, so an oversized or empty-keyed record has no wire
-// form and is skipped instead of truncated.
-func TestEncodeTXTSkipsRecordsThatCannotBeSent(t *testing.T) {
-	txt := TXT{
-		"acl":      "0",
-		"features": "0x" + string(bytes.Repeat([]byte("a"), 300)),
-		"":         "ignored",
-	}
-	want := []byte("\x05acl=0")
-	if got := EncodeTXT(txt); !bytes.Equal(got, want) {
-		t.Errorf("EncodeTXT:\n got %q\nwant %q", got, want)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := EncodeTXT(tc.txt); !bytes.Equal(got, tc.want) {
+				t.Errorf("EncodeTXT:\n got %q\nwant %q", got, tc.want)
+			}
+		})
 	}
 	if got := EncodeTXT(nil); got != nil {
 		t.Errorf("EncodeTXT(nil) = %q, want nil", got)
 	}
 	// A record of exactly 255 bytes still fits.
-	txt = TXT{"vv": string(bytes.Repeat([]byte("2"), 252))}
-	got := EncodeTXT(txt)
+	got := EncodeTXT(TXT{"vv": string(bytes.Repeat([]byte("2"), 252))})
 	if len(got) != 256 || got[0] != 255 {
 		t.Errorf("EncodeTXT(255-byte record) length = %d, first byte %d", len(got), got[0])
 	}

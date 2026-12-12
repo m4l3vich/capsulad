@@ -490,30 +490,6 @@ func TestFinishEnrollmentDoesNotOverwriteANewerPublication(t *testing.T) {
 	r, _ := testRuntime(caller)
 	cfg := settings.Config{BaseURL: "https://same.example", EnrollCode: "CODE-A", Board: "sim"}
 	e := testEnrollment(r, cfg, "sim", 2)
-	r.mu.Lock()
-	r.publishedRev = 10
-	r.mu.Unlock()
-	newer := cfg
-	newer.Token = "newer-token"
-	newer.Configured = true
-	r.mu.Lock()
-	r.current.Store(&newer)
-	r.mu.Unlock()
-
-	r.finishEnrollment(e, enrollCredentials())
-	if got := r.config(); got.Token != "newer-token" {
-		t.Fatalf("older enrollment overwrote newer config: %+v", got)
-	}
-	if setBoards, wakes := r.link.(*fakeLink).state(); setBoards != 0 || wakes != 0 {
-		t.Fatalf("older enrollment woke the link: %d/%d", setBoards, wakes)
-	}
-}
-
-func TestSupersededEnrollmentDoesNotChangeTheSharedRedactor(t *testing.T) {
-	caller := &fakeConfigCaller{revision: 12}
-	r, _ := testRuntime(caller)
-	cfg := settings.Config{BaseURL: "https://same.example", EnrollCode: "CODE-A", Board: "sim"}
-	e := testEnrollment(r, cfg, "sim", 2)
 	newer := cfg
 	newer.Token = "newer-token"
 	newer.Configured = true
@@ -524,6 +500,12 @@ func TestSupersededEnrollmentDoesNotChangeTheSharedRedactor(t *testing.T) {
 	r.mu.Unlock()
 
 	r.finishEnrollment(e, enrollCredentials())
+	if got := r.config(); got.Token != "newer-token" {
+		t.Fatalf("older enrollment overwrote newer config: %+v", got)
+	}
+	if setBoards, wakes := r.link.(*fakeLink).state(); setBoards != 0 || wakes != 0 {
+		t.Fatalf("older enrollment woke the link: %d/%d", setBoards, wakes)
+	}
 	if got := r.redactor.Text("newer-token"); got != "[redacted]" {
 		t.Fatalf("newer token is no longer masked: %q", got)
 	}

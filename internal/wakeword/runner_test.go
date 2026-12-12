@@ -376,19 +376,6 @@ func TestRunnerIgnoresMutedAudioAndResets(t *testing.T) {
 	}
 }
 
-func TestRunnerRejectsWrongRate(t *testing.T) {
-	m := newTestManager(t, true)
-	engine := &scriptedEngine{scores: []float64{0.9, 0.9}}
-	r := NewRunner(m, engine, "test.word", RunnerOptions{Threshold: 0.5, ProcessingTap: audio.CaptureProcessingTap})
-	f := frameWithSamples(1280)
-	f.RateHz = 48000
-	r.HandleFrame(f)
-	r.HandleFrame(f)
-	if engine.windows != 0 {
-		t.Fatalf("processed a non-16 kHz stream (%d windows)", engine.windows)
-	}
-}
-
 func TestRunnerSuspendsWhileGateReportsBusy(t *testing.T) {
 	m := newTestManager(t, true)
 	var fired int

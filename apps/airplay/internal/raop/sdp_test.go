@@ -5,7 +5,6 @@ import (
 	"encoding/base64"
 	"fmt"
 	"os"
-	"strings"
 	"testing"
 )
 
@@ -69,32 +68,6 @@ func TestParseSDPFullALAC(t *testing.T) {
 	}
 }
 
-func TestParseSDPWithoutEncryption(t *testing.T) {
-	body := strings.Join([]string{
-		"v=0",
-		"o=iTunes 1 0 IN IP4 10.0.0.2",
-		"s=iTunes",
-		"m=audio 0 RTP/AVP 96",
-		"a=rtpmap:96 AppleLossless",
-		"a=fmtp:96 352 0 16 40 10 14 2 255 0 0 44100",
-		"",
-	}, "\n")
-
-	st, err := ParseSDP([]byte(body))
-	if err != nil {
-		t.Fatalf("ParseSDP: %v", err)
-	}
-	if st.HasRSA {
-		t.Error("HasRSA = true, want false")
-	}
-	if st.RSAAESKey != nil || st.AESIV != nil {
-		t.Errorf("key material = %v/%v, want nil/nil", st.RSAAESKey, st.AESIV)
-	}
-	if st.Codec != "alac" {
-		t.Errorf("Codec = %q, want alac", st.Codec)
-	}
-}
-
 func TestParseSDPCodecs(t *testing.T) {
 	tests := []struct {
 		name string
@@ -102,6 +75,13 @@ func TestParseSDPCodecs(t *testing.T) {
 		want string
 		alac bool
 	}{
+		{
+			name: "alac without encryption",
+			body: "v=0\no=iTunes 1 0 IN IP4 10.0.0.2\ns=iTunes\nm=audio 0 RTP/AVP 96\n" +
+				"a=rtpmap:96 AppleLossless\na=fmtp:96 352 0 16 40 10 14 2 255 0 0 44100\n",
+			want: "alac",
+			alac: true,
+		},
 		{
 			name: "pcm L16 with fmtp",
 			body: "m=audio 0 RTP/AVP 96\na=rtpmap:96 L16/44100/2\n" +
@@ -142,6 +122,9 @@ func TestParseSDPCodecs(t *testing.T) {
 			st, err := ParseSDP([]byte(tc.body))
 			if err != nil {
 				t.Fatalf("ParseSDP: %v", err)
+			}
+			if st.HasRSA || st.RSAAESKey != nil || st.AESIV != nil {
+				t.Errorf("unexpected key material: HasRSA=%v key=%v iv=%v", st.HasRSA, st.RSAAESKey, st.AESIV)
 			}
 			if st.Codec != tc.want {
 				t.Errorf("Codec = %q, want %q", st.Codec, tc.want)

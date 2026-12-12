@@ -858,27 +858,142 @@ func TestSpeechTrackerGapPreservesConfirmedUtterance(t *testing.T) {
 	}
 }
 
-// Colored room noise with variable amplitude must not produce a reply, however
-// long the turn listens. A rejected hypothesis is allowed; an utterance is not.
-func TestSpeechTrackerColoredRoomNoiseProducesNoReply(t *testing.T) {
-	noise := roomNoisePCM(8, 0.06)
-	res := runTracker(noise[fixtureRate*2:], noise[:fixtureRate*2], 640)
-	if res.confirmed || res.ended >= 0 {
-		t.Fatalf("colored room noise produced a reply: %+v", res)
-	}
-}
+// Outcome matrix for acoustic fixtures that share the standard 640-byte
+// runTracker harness: noise/room rejection, cold-start behavior, quiet/short
+// speech, room bumps, and the documented steady-tone limitation.
+func TestSpeechTrackerOutcomes(t *testing.T) {
+	room6 := roomNoisePCM(6, 0.06)
+	roomPreroll := room6[:fixtureRate*2]
+	quiet4 := whiteNoisePCM(4, 0.0015)
+	quiet2 := quiet4[:fixtureRate*2]
 
-// A steady hiss or tone that starts mid-turn is never an utterance: its level
-// never falls away from a voiced reference, so it cannot produce an end (and
-// therefore never a reply). The caller's no-speech window or listen cap bounds
-// the hypothesis instead; ending such a level on stationarity alone is what
-// would also end a sustained real vowel.
-func TestSpeechTrackerSteadyNoiseNeverReplies(t *testing.T) {
-	quiet := whiteNoisePCM(2, 0.0015)
-	loud := whiteNoisePCM(4, 0.1)
-	res := runTracker(loud, quiet, 640)
-	if res.ended >= 0 {
-		t.Fatalf("steady broadband noise became an utterance: %+v", res)
+	mixIntoRoom := func(clip []byte) []byte {
+		start := fixtureRate * 2
+		return append(mixPCM(clip, room6[start:start+len(clip)]), room6[start+len(clip):]...)
+	}
+
+	tone := make([]byte, fixtureRate*2) // 1 s at 430 Hz
+	for i := 0; i < fixtureRate; i++ {
+		v := int16(0.15 * 32767 * math.Sin(2*math.Pi*430*float64(i)/fixtureRate))
+		binary.LittleEndian.PutUint16(tone[i*2:], uint16(v))
+	}
+
+	room5 := roomNoisePCM(5, 0.06)
+	block := fixtureRate / 5 * 2 // 200 ms
+	silence := make([]byte, fixtureRate*60/1000*2)
+	var splicedRoom []byte
+	for i := 0; i < len(room5); i += block {
+		splicedRoom = append(splicedRoom, room5[i:min(i+block, len(room5))]...)
+		splicedRoom = append(splicedRoom, silence...)
+	}
+
+	bump150 := whiteNoisePCM(1, 0.3)[:int(0.15*fixtureRate)*2]
+	bump250 := whiteNoisePCM(1, 0.3)[:int(0.25*fixtureRate)*2]
+	shortSpeech := speechPCM(0.3, 0.05)
+	blip := speechPCM(0.12, 0.12)
+
+	cases := []struct {
+		name         string
+		pcm          []byte
+		preroll      []byte
+		wantReply    bool
+		wantRejected bool
+	}{
+		{
+			name:    "colored_room_noise_no_reply",
+			pcm:     roomNoisePCM(8, 0.06)[fixtureRate*2:],
+			preroll: roomPreroll,
+		},
+		{
+			name:    "steady_broadband_noise_no_reply",
+			pcm:     whiteNoisePCM(4, 0.1),
+			preroll: quiet2,
+		},
+		{
+			name:      "cold_start_voiced_from_first_sample",
+			pcm:       append(append([]byte{}, sustainedVowelPCM(1.2, 0.2)...), quiet4[:fixtureRate*3]...),
+			wantReply: true,
+		},
+		{
+			// Documented limitation: a steady 430 Hz tone that starts mid-turn
+			// and stops is answered like a held vowel once its level falls.
+			name:      "steady_tone_mid_turn_limitation",
+			pcm:       mixIntoRoom(tone),
+			preroll:   roomPreroll,
+			wantReply: true,
+		},
+		{
+			name:      "quiet_composed_word_over_fan_room",
+			pcm:       mixIntoRoom(composedWordPCM()),
+			preroll:   roomPreroll,
+			wantReply: true,
+		},
+		{
+			name:      "quiet_word_over_colored_room",
+			pcm:       mixIntoRoom(speechPCM(1.0, 0.12)),
+			preroll:   roomPreroll,
+			wantReply: true,
+		},
+		{
+			name:    "mid_turn_room_no_reply",
+			pcm:     room6,
+			preroll: quiet2,
+		},
+		{
+			name: "silence_spliced_room_no_reply",
+			pcm:  splicedRoom,
+		},
+		{
+			name:         "room_bump_150ms_rejected",
+			pcm:          mixIntoRoom(bump150),
+			preroll:      roomPreroll,
+			wantRejected: true,
+		},
+		{
+			name:         "room_bump_250ms_rejected",
+			pcm:          mixIntoRoom(bump250),
+			preroll:      roomPreroll,
+			wantRejected: true,
+		},
+		{
+			// Also verifies calibration does not absorb speech from the first live chunk.
+			name:      "quiet_short_speech_from_first_chunk",
+			pcm:       append(mixPCM(shortSpeech, quiet4[:len(shortSpeech)]), quiet4...),
+			preroll:   quiet4,
+			wantReply: true,
+		},
+		{
+			name:    "sub_min_speech_blip_no_reply",
+			pcm:     append(mixPCM(blip, quiet4[:len(blip)]), quiet4...),
+			preroll: quiet4,
+		},
+		{
+			name: "cold_start_room_no_reply",
+			pcm:  room6,
+		},
+		{
+			name:      "cold_start_delayed_speech",
+			pcm:       append(append(append([]byte{}, quiet4[:fixtureRate]...), speechPCM(0.8, 0.15)...), quiet4[:fixtureRate*3]...),
+			wantReply: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := runTracker(tc.pcm, tc.preroll, 640)
+			if tc.wantReply {
+				if res.started < 0 || res.ended < 0 || !res.confirmed {
+					t.Fatalf("expected confirmed reply, got %+v", res)
+				}
+				return
+			}
+			if res.ended >= 0 || res.confirmed {
+				t.Fatalf("unexpected reply: %+v", res)
+			}
+			if tc.wantRejected && res.rejected < 0 {
+				t.Fatalf("expected noise rejection, got %+v", res)
+			}
+		})
 	}
 }
 
@@ -932,19 +1047,6 @@ func sustainedVowelPCM(seconds, level float64) []byte {
 		}
 	}
 	return pcmFromSamples(samples, level)
-}
-
-// With no pre-roll at all, the first sound of the turn must not be swallowed by
-// the cold floor. A sustained vowel from the first sample is detected and
-// answered; the cold floor stays at the digital-silence value for exactly this
-// reason.
-func TestSpeechTrackerColdStartVoicedFromFirstSample(t *testing.T) {
-	vowel := sustainedVowelPCM(1.2, 0.2)
-	quiet := whiteNoisePCM(3, 0.0015)
-	res := runTracker(append(append([]byte{}, vowel...), quiet...), nil, 640)
-	if res.started < 0 || res.ended < 0 || !res.confirmed {
-		t.Fatalf("a cold-start voice was swallowed by its own floor: %+v", res)
-	}
 }
 
 // A capture gap must not re-learn a floor from a voice already in progress: the
@@ -1028,29 +1130,6 @@ func TestSpeechTrackerKeepsSustainedVoicedSpeech(t *testing.T) {
 	}
 }
 
-// Documented limitation, pinned deliberately: a perfectly steady tone or hiss
-// carries no amplitude modulation and no formant movement, which this tap cannot
-// separate from a sustained voiced vowel. A tone that starts mid-turn (or a cold
-// turn with no pre-roll) and later stops is therefore answered once its level
-// falls, exactly like a held vowel. A fan/air-conditioner room (buffeted, see
-// TestSpeechTrackerMidTurnRoomNeverReplies) is never answered. This is a
-// limitation, not a claim of separation.
-func TestSpeechTrackerSteadyToneMidTurnIsALimitation(t *testing.T) {
-	noise := roomNoisePCM(6, 0.06)
-	preroll := noise[:fixtureRate*2]
-	tone := make([]byte, fixtureRate*2) // 1 s at 430 Hz
-	for i := 0; i < fixtureRate; i++ {
-		v := int16(0.15 * 32767 * math.Sin(2*math.Pi*430*float64(i)/fixtureRate))
-		binary.LittleEndian.PutUint16(tone[i*2:], uint16(v))
-	}
-	body := mixPCM(tone, noise[fixtureRate*2:fixtureRate*2+len(tone)])
-	pcm := append(body, noise[fixtureRate*2+len(tone):]...)
-	res := runTracker(pcm, preroll, 640)
-	if !res.confirmed || res.ended < 0 {
-		t.Fatalf("steady-tone limitation changed: expected it to be answered, got %+v", res)
-	}
-}
-
 // composedWordPCM renders a short, low-SNR voiced word: a 60 ms articulated
 // onset, a steady voiced vowel, one 60 ms articulated burst, then a steady
 // vowel. Its total modulated time is ~120 ms (below the 140 ms articulation
@@ -1066,140 +1145,6 @@ func composedWordPCM() []byte {
 	return out
 }
 
-// A quiet compposed word over a synthetic fan room must be answered. The
-// synthetic room has the authorized capture's band/full ratio and 160 ms band
-// deviation (p50/p90); it is a fan model, not the external-music capture.
-func TestSpeechTrackerQuietComposedWordOverFanRoom(t *testing.T) {
-	noise := roomNoisePCM(6, 0.06)
-	preroll := noise[:fixtureRate*2]
-	word := composedWordPCM()
-	body := mixPCM(word, noise[fixtureRate*2:fixtureRate*2+len(word)])
-	pcm := append(body, noise[fixtureRate*2+len(word):]...)
-	res := runTracker(pcm, preroll, 640)
-	if res.started < 0 || res.ended < 0 || !res.confirmed {
-		t.Fatalf("a quiet composed word over the fan room was not answered: %+v", res)
-	}
-}
-
-// A quiet word over the synthetic fan room must still be answered at a level
-// well above the room; this is the level reference, not the discriminating
-// oracle (see TestSpeechTrackerQuietComposedWordOverFanRoom).
-func TestSpeechTrackerQuietWordOverColoredRoom(t *testing.T) {
-	noise := roomNoisePCM(6, 0.06)
-	preroll := noise[:fixtureRate*2]
-	speech := speechPCM(1.0, 0.12)
-	body := mixPCM(speech, noise[fixtureRate*2:fixtureRate*2+len(speech)])
-	pcm := append(body, noise[fixtureRate*2+len(speech):]...)
-	res := runTracker(pcm, preroll, 640)
-	if res.started < 0 || res.ended < 0 || !res.confirmed {
-		t.Fatalf("a quiet word over the room was not answered: %+v", res)
-	}
-}
-
-// A fan/AC room that starts after the turn is already listening must not
-// produce a reply. It has no sustained fall away from its own level, so it is
-// bounded by the caller's no-speech window or listen cap, never answered.
-func TestSpeechTrackerMidTurnRoomNeverReplies(t *testing.T) {
-	quiet := whiteNoisePCM(2, 0.0015)
-	room := roomNoisePCM(6, 0.06)
-	res := runTracker(room, quiet, 640)
-	if res.ended >= 0 {
-		t.Fatalf("room noise starting mid-turn produced a reply: %+v", res)
-	}
-}
-
-// A room stream with brief silent splices models the dropped/silent audio a
-// slow consumer receives. It must never be confirmed as an utterance: splicing
-// lowers the learned floor, so a loud room sits far above it.
-func TestSpeechTrackerSilenceSplicedRoomDoesNotReply(t *testing.T) {
-	room := roomNoisePCM(5, 0.06)
-	block := fixtureRate / 5 * 2 // 200 ms
-	silence := make([]byte, fixtureRate*60/1000*2)
-	var spliced []byte
-	for i := 0; i < len(room); i += block {
-		spliced = append(spliced, room[i:min(i+block, len(room))]...)
-		spliced = append(spliced, silence...)
-	}
-	res := runTracker(spliced, nil, 640)
-	if res.ended >= 0 {
-		t.Fatalf("silence-spliced room became an utterance: %+v", res)
-	}
-}
-
-// A short unmodulated loud event in the room (a bump, a door, a knock) must not
-// become an utterance, while a sustained voiced vowel must (covered above).
-func TestSpeechTrackerRoomBumpIsNotAnUtterance(t *testing.T) {
-	noise := roomNoisePCM(6, 0.06)
-	preroll := noise[:fixtureRate*2]
-	for _, duration := range []float64{0.15, 0.25} {
-		bump := whiteNoisePCM(1, 0.3)[:int(duration*fixtureRate)*2]
-		start := fixtureRate * 2
-		body := mixPCM(bump, noise[start:start+len(bump)])
-		pcm := append(body, noise[start+len(bump):]...)
-		res := runTracker(pcm, preroll, 640)
-		if res.ended >= 0 {
-			t.Fatalf("a %.0f ms room bump became an utterance: %+v", duration*1000, res)
-		}
-		// The bump opens a hypothesis and the classifier rejects it: assert the
-		// rejection path itself, not only the absence of a reply.
-		if res.rejected < 0 {
-			t.Fatalf("a %.0f ms room bump was not rejected as noise: %+v", duration*1000, res)
-		}
-	}
-}
-
-// Quiet speech and a short word must still be answered; a sub-minSpeech blip
-// must not.
-func TestSpeechTrackerRetainsQuietAndShortSpeech(t *testing.T) {
-	quiet := whiteNoisePCM(4, 0.0015)
-	speech := speechPCM(0.3, 0.05)
-	pcm := append(mixPCM(speech, quiet[:len(speech)]), quiet...)
-	res := runTracker(pcm, quiet, 640)
-	if res.started < 0 || res.ended < 0 || !res.confirmed {
-		t.Fatalf("quiet 300 ms speech was not answered: %+v", res)
-	}
-
-	blip := speechPCM(0.12, 0.12)
-	pcm = append(mixPCM(blip, quiet[:len(blip)]), quiet...)
-	res = runTracker(pcm, quiet, 640)
-	if res.ended >= 0 || res.confirmed {
-		t.Fatalf("a 120 ms blip became an utterance: %+v", res)
-	}
-}
-
-// Pre-activation audio establishes the room, but the first live chunk is
-// already speech: calibration must not absorb it.
-func TestSpeechTrackerKeepsSpeechFromTheFirstLiveChunk(t *testing.T) {
-	quiet := whiteNoisePCM(3, 0.0015)
-	speech := speechPCM(0.6, 0.12)
-	res := runTracker(append(append([]byte{}, speech...), quiet...), quiet, 640)
-	if res.started < 0 || res.ended < 0 || !res.confirmed {
-		t.Fatalf("initial speech was calibrated away: %+v", res)
-	}
-}
-
-// Without any pre-roll the cold floor stays at the digital-silence value and a
-// level-only onset is allowed once, so a voice already in progress is not
-// swallowed. A cold loud room may open a hypothesis and stay in it (bounded by
-// the caller's cap); it must never produce a reply, including through its
-// transients.
-func TestSpeechTrackerColdStartRoomDoesNotReply(t *testing.T) {
-	noise := roomNoisePCM(6, 0.06)
-	res := runTracker(noise, nil, 640)
-	if res.ended >= 0 {
-		t.Fatalf("cold-start room noise produced a reply: %+v", res)
-	}
-
-	quiet := whiteNoisePCM(3, 0.0015)
-	speech := speechPCM(0.8, 0.15)
-	pcm := append(append([]byte{}, quiet[:fixtureRate]...), speech...)
-	pcm = append(pcm, quiet...)
-	res = runTracker(pcm, nil, 640)
-	if res.started < 0 || res.ended < 0 {
-		t.Fatalf("cold-start speech was not detected: %+v", res)
-	}
-}
-
 // The decision is integrated in sample time over fixed analysis frames, so the
 // transport's chunk size cannot move the onset or the end by more than one
 // chunk.
@@ -1211,7 +1156,7 @@ func TestSpeechTrackerChunkSizeDoesNotChangeDecisions(t *testing.T) {
 	pcm := append(body, noise[fixtureRate*2+len(speech):]...)
 
 	ref := runTracker(pcm, preroll, 640)
-	for _, chunk := range []int{160, 320, 640, 1280, 2560} {
+	for _, chunk := range []int{160, 320, 1280, 2560} {
 		got := runTracker(pcm, preroll, chunk)
 		if (got.started >= 0) != (ref.started >= 0) || (got.ended >= 0) != (ref.ended >= 0) {
 			t.Fatalf("chunk %d changed the decision sequence: %+v vs %+v", chunk, got, ref)

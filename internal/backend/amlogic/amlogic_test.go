@@ -22,7 +22,7 @@ func write(t *testing.T, root, rel, content string) {
 	}
 }
 
-func TestConfigForSelectsUserlandAudio(t *testing.T) {
+func TestConfigForProfiles(t *testing.T) {
 	stock := ConfigFor(profile.AmlogicA113XStock)
 	if stock.Platform != backend.PlatformAmlogicStock || stock.AudioBackend != "pulse" {
 		t.Fatalf("stock = %s/%s", stock.Platform, stock.AudioBackend)
@@ -43,14 +43,9 @@ func TestConfigForSelectsUserlandAudio(t *testing.T) {
 	if stock.BoardRevision != "Capsula-mini-6" || alpine.BoardRevision != "Capsula-mini-6" {
 		t.Fatalf("board revisions = %q/%q, want Capsula-mini-6", stock.BoardRevision, alpine.BoardRevision)
 	}
-}
-
-func TestConfigKeepsProfilesDistinct(t *testing.T) {
-	stock := ConfigFor(profile.AmlogicA113XStock)
 	if stock.SegmentLEDPattern != "" || stock.MixerMute != "" {
 		t.Fatalf("stock must not claim an Alpine mixer/panel: %+v", stock)
 	}
-	alpine := ConfigFor(profile.AmlogicA113XAlpine)
 	if alpine.SegmentLEDPattern != "clock:d%d:%s" || alpine.SegmentLetters != "abcdefg" {
 		t.Fatalf("alpine panel naming = %q/%q", alpine.SegmentLEDPattern, alpine.SegmentLetters)
 	}

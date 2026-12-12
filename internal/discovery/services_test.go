@@ -63,29 +63,19 @@ func TestNormalizeService(t *testing.T) {
 	if _, err := NormalizeService(Service{Type: "_x._tcp", Instance: "i", Port: 1, TXT: txt}); !errors.Is(err, ErrInvalidRequest) {
 		t.Fatalf("too many TXT records = %v", err)
 	}
-}
 
-// TestNormalizeServiceTXTItemLimit pins the per-string DNS TXT limit Avahi
-// enforces. A 2048-bit RSA public key in "pk" is ~360 bytes; letting it through
-// made Avahi reject the whole publication with InvalidRecordError, which the
-// daemon then misreported as a responder that was not running.
-func TestNormalizeServiceTXTItemLimit(t *testing.T) {
-	service := func(valueLen int) Service {
+	// Per-string DNS TXT limit Avahi enforces (255 bytes including "pk=").
+	itemSvc := func(valueLen int) Service {
 		return Service{
 			Type: "_raop._tcp", Instance: "speaker", Port: 7000,
 			TXT: map[string]string{"pk": strings.Repeat("A", valueLen)},
 		}
 	}
-	// "pk=" is three bytes, so 252 value bytes make the 255-byte boundary.
-	if _, err := NormalizeService(service(maxTXTItemBytes - 3)); err != nil {
+	if _, err := NormalizeService(itemSvc(maxTXTItemBytes - 3)); err != nil {
 		t.Fatalf("255-byte TXT item rejected: %v", err)
 	}
-	_, err := NormalizeService(service(maxTXTItemBytes - 2))
-	if !errors.Is(err, ErrInvalidRequest) {
-		t.Fatalf("256-byte TXT item = %v, want ErrInvalidRequest", err)
-	}
-	if !strings.Contains(err.Error(), "limit 255") {
-		t.Fatalf("error %q names no per-record limit", err)
+	if _, err := NormalizeService(itemSvc(maxTXTItemBytes - 2)); !errors.Is(err, ErrInvalidRequest) || !strings.Contains(err.Error(), "limit 255") {
+		t.Fatalf("256-byte TXT item = %v, want ErrInvalidRequest naming limit 255", err)
 	}
 }
 

@@ -207,8 +207,12 @@ func TestDecodeAllocatesNothing(t *testing.T) {
 
 func TestNewDecoderRejectsBadConfig(t *testing.T) {
 	valid := Config{FrameLength: 352, BitDepth: 16, Channels: 2, SampleRate: 44100}
-	if _, err := NewDecoder(valid); err != nil {
+	dec, err := NewDecoder(valid)
+	if err != nil {
 		t.Fatalf("valid config rejected: %v", err)
+	}
+	if got := dec.FrameSamples(); got != 352 {
+		t.Fatalf("FrameSamples() = %d, want 352", got)
 	}
 
 	bad := []struct {
@@ -226,16 +230,6 @@ func TestNewDecoderRejectsBadConfig(t *testing.T) {
 		if _, err := NewDecoder(tc.cfg); err == nil {
 			t.Errorf("%s: expected an error", tc.name)
 		}
-	}
-}
-
-func TestRealtimeFrameLength(t *testing.T) {
-	dec, err := NewDecoder(Config{FrameLength: 352, BitDepth: 16, Channels: 2, SampleRate: 44100})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := dec.FrameSamples(); got != 352 {
-		t.Fatalf("FrameSamples() = %d, want 352", got)
 	}
 }
 
@@ -334,47 +328,37 @@ func (w *testBitWriter) verbatimElement(tag, instance uint32, samples uint32, se
 	}
 }
 
-func TestDecodeVerbatimStereo(t *testing.T) {
-	// A hand built CPE with two uncompressed samples per channel.
-	w := &testBitWriter{}
-	w.verbatimElement(elementCPE, 0, 2, true)
-	for _, s := range []int32{100, 200, -100, -200} {
-		w.putSigned(s, 16)
+func TestDecodeVerbatimCPE(t *testing.T) {
+	cases := []struct {
+		name     string
+		channels uint8
+		samples  uint32
+		in       []int32
+		want     []int16
+	}{
+		{"stereo", 2, 2, []int32{100, 200, -100, -200}, []int16{100, 200, -100, -200}},
+		// A stereo element decoded by a mono decoder emits the left channel.
+		{"mono downmix", 1, 1, []int32{7, -9}, []int16{7}},
 	}
-	w.put(elementEND, 3)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := &testBitWriter{}
+			w.verbatimElement(elementCPE, 0, tc.samples, true)
+			for _, s := range tc.in {
+				w.putSigned(s, 16)
+			}
+			w.put(elementEND, 3)
 
-	dec, err := NewDecoder(Config{FrameLength: 4096, BitDepth: 16, Channels: 2, SampleRate: 44100})
-	if err != nil {
-		t.Fatal(err)
-	}
-	out, err := dec.Decode(w.buf, nil)
-	if err != nil {
-		t.Fatalf("Decode: %v", err)
-	}
-	want := []int16{100, 200, -100, -200}
-	if got := samples16(out); len(got) != 4 || got[0] != want[0] || got[1] != want[1] || got[2] != want[2] || got[3] != want[3] {
-		t.Fatalf("got %v, want %v", got, want)
-	}
-}
-
-func TestDecodeVerbatimMonoDownmix(t *testing.T) {
-	// A stereo element decoded by a mono decoder emits the left channel.
-	w := &testBitWriter{}
-	w.verbatimElement(elementCPE, 0, 1, true)
-	w.putSigned(7, 16)
-	w.putSigned(-9, 16)
-	w.put(elementEND, 3)
-
-	dec, err := NewDecoder(Config{FrameLength: 4096, BitDepth: 16, Channels: 1, SampleRate: 44100})
-	if err != nil {
-		t.Fatal(err)
-	}
-	out, err := dec.Decode(w.buf, nil)
-	if err != nil {
-		t.Fatalf("Decode: %v", err)
-	}
-	if got := samples16(out); len(got) != 1 || got[0] != 7 {
-		t.Fatalf("got %v, want [7]", got)
+			dec, err := NewDecoder(Config{FrameLength: 4096, BitDepth: 16, Channels: tc.channels, SampleRate: 44100})
+			if err != nil {
+				t.Fatal(err)
+			}
+			out, err := dec.Decode(w.buf, nil)
+			if err != nil {
+				t.Fatalf("Decode: %v", err)
+			}
+			compareSamples(t, samples16(out), tc.want)
+		})
 	}
 }
 

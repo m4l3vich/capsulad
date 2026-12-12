@@ -502,6 +502,17 @@ func TestA2DPResumeOnReplacedTransport(t *testing.T) {
 			t.Fatal("a suspended source still reports receipts")
 		}
 		checkA2DPOwnership(t, d, sink, nil)
+		if cycle == 0 {
+			// Unrelated media updates while paused do not resurrect a stream or re-acquire.
+			sink.SetMedia(bluetooth.MediaState{Present: true, DeviceAddress: resumeTestAddress, DeviceName: "Test Phone", Title: "next"})
+			time.Sleep(100 * time.Millisecond)
+			if installedA2DPStream(d) != nil || d.bluetoothReceivingAudio(resumeTestAddress) {
+				t.Fatal("a paused source has a stream or receipts")
+			}
+			if n := sink.acquiredFrom(prev); n != 1 {
+				t.Fatalf("%s acquired %d time(s) while paused, want 1", prev, n)
+			}
+		}
 
 		// The source closed and reconfigured the stream, then started it on the
 		// new object.
@@ -606,37 +617,6 @@ func TestA2DPResumeOnTheSameTransport(t *testing.T) {
 			checkA2DPOwnership(t, d, sink, stream)
 		})
 	}
-}
-
-// TestA2DPPausedWithoutNewTransportStaysPaused: a suspend with no following
-// start leaves the source paused: no stream, no receipts, no acquire attempt
-// that would resume the source, and the transport released once.
-func TestA2DPPausedWithoutNewTransportStaysPaused(t *testing.T) {
-	sink := newFakeA2DPSource(t)
-	d, _ := startA2DPSinkDaemon(t, sink)
-	frames := sbcTestFrames(t)
-	connectResumeSource(sink)
-
-	const fd0 = "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF/fd0"
-	sink.configure(fd0)
-	sink.start(fd0)
-	waitStreamOn(t, d, fd0, "stream")
-	play := feedSource(t, sink, fd0, frames)
-	waitAudible(t, d, "stream")
-	play.halt()
-	sink.suspend(fd0, true)
-	waitFor(t, 3*time.Second, "stream ended", func() bool { return installedA2DPStream(d) == nil })
-
-	// Unrelated media updates while paused do not resurrect a stream.
-	sink.SetMedia(bluetooth.MediaState{Present: true, DeviceAddress: resumeTestAddress, DeviceName: "Test Phone", Title: "next"})
-	time.Sleep(100 * time.Millisecond)
-	if installedA2DPStream(d) != nil || d.bluetoothReceivingAudio(resumeTestAddress) {
-		t.Fatal("a paused source has a stream or receipts")
-	}
-	if n := sink.acquiredFrom(fd0); n != 1 {
-		t.Fatalf("fd0 acquired %d time(s) while paused, want 1", n)
-	}
-	checkA2DPOwnership(t, d, sink, nil)
 }
 
 // TestA2DPStaleTransportEventKeepsTheHealthyStream: a pending event for the

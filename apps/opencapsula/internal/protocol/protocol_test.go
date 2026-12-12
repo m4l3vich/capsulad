@@ -15,13 +15,19 @@ func TestHelloRoundTrip(t *testing.T) {
 		Location:        "Ashdod",
 		TimeZone:        "Asia/Jerusalem",
 		AgentVersion:    "0.1.0",
+		Features:        []string{FeaturePlugins},
+		PluginTools: []PluginTool{{
+			Plugin: "capsulad", Name: "apps_list", Description: "List interfaces",
+			Params: []PluginParam{{Name: "app_id", Type: "string", Required: true}},
+		}},
 	}
 	payload, err := Encode(&Message{Type: TypeHello, Hello: hello})
 	if err != nil {
 		t.Fatalf("encode: %v", err)
 	}
 	if !strings.Contains(string(payload), `"protocol_version":1`) ||
-		!strings.Contains(string(payload), `"sample_rate_hertz":16000`) {
+		!strings.Contains(string(payload), `"sample_rate_hertz":16000`) ||
+		!strings.Contains(string(payload), `"plugin_tools":[{"plugin":"capsulad","name":"apps_list"`) {
 		t.Fatalf("wire shape = %s", payload)
 	}
 	decoded, err := Decode(payload)
@@ -29,37 +35,9 @@ func TestHelloRoundTrip(t *testing.T) {
 		t.Fatalf("decode: %v", err)
 	}
 	if decoded.Type != TypeHello || decoded.Hello == nil || decoded.Hello.DeviceID != "dev-1" ||
-		decoded.Hello.InputFormat != DeviceInputFormat {
+		decoded.Hello.InputFormat != DeviceInputFormat || len(decoded.Hello.PluginTools) != 1 ||
+		decoded.Hello.PluginTools[0].Params[0].Name != "app_id" {
 		t.Fatalf("decoded = %+v", decoded)
-	}
-}
-
-func TestPluginAnnouncementWireRoundTrip(t *testing.T) {
-	hello := &Hello{
-		ProtocolVersion: Version,
-		DeviceID:        "dev-1",
-		InputFormat:     DeviceInputFormat,
-		Features:        []string{FeaturePlugins},
-		PluginTools: []PluginTool{{
-			Plugin: "capsulad", Name: "apps_list", Description: "List interfaces",
-			Params: []PluginParam{{Name: "app_id", Type: "string", Required: true}},
-		}},
-	}
-	wire, err := Encode(&Message{Type: TypeHello, Hello: hello})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(wire), `"plugin_tools":[{"plugin":"capsulad","name":"apps_list"`) {
-		t.Fatalf("plugin announcement wire shape = %s", wire)
-	}
-	message, err := Decode(wire)
-	if err != nil || message.Hello == nil || len(message.Hello.PluginTools) != 1 ||
-		message.Hello.PluginTools[0].Params[0].Name != "app_id" {
-		t.Fatalf("plugin hello round trip = %+v, %v", message, err)
-	}
-	command, err := Decode([]byte(`{"type":"command","turn_id":"t","command":{"id":"c","action":"apps_list","args":{"app_id":"app"}}}`))
-	if err != nil || command.Command == nil || command.Command.Action != "apps_list" {
-		t.Fatalf("forwarded tool command = %+v, %v", command, err)
 	}
 }
 

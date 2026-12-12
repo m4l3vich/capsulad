@@ -2,7 +2,6 @@ package install
 
 import (
 	"context"
-	"encoding/base64"
 	"errors"
 	"path/filepath"
 	"strings"
@@ -243,25 +242,6 @@ func TestRecoverPlanAfterInterruptedMigration(t *testing.T) {
 	}
 }
 
-func TestSetPasswordInstalledUsesCanonicalDataDir(t *testing.T) {
-	fx := newFlowFixture(t, true)
-	fx.inst.DataDir = "/data/capsulad"
-	password := "replacement-Password-1234"
-	if err := fx.inst.SetPasswordInstalled(context.Background(), password); err != nil {
-		t.Fatal(err)
-	}
-	call := findCall(fx.dev.calls, func(c recordedCall) bool {
-		return cliHas(c, "auth", "set-password", "-password-stdin")
-	})
-	if call == nil || call.Stdin != password+"\n" {
-		t.Fatalf("set-password call = %+v", call)
-	}
-	joined := strings.Join(call.Args, " ")
-	if call.Args[0] != "/data/capsulad/capsulad-cli" || !strings.Contains(joined, "-data-dir /data/capsulad") {
-		t.Fatalf("set-password must use the installed canonical data path: %v", call.Args)
-	}
-}
-
 func TestEnsureUpgradeCertificateOnlyCreatesMissing(t *testing.T) {
 	ctx := context.Background()
 	fx := newFlowFixture(t, true)
@@ -393,24 +373,6 @@ func TestRetainedPasswordStdinKeepsReleasedByteCeiling(t *testing.T) {
 	}
 }
 
-func TestAdoptInstalledCLIAfterStagingIsGone(t *testing.T) {
-	fx := newFlowFixture(t, true)
-	fx.inst.DataDir = "/data/capsulad"
-	fx.inst.CLI = "/tmp/capsulad-installer/capsulad-cli"
-	fx.inst.AdoptInstalledCLI()
-	if fx.inst.CLI != "/data/capsulad/capsulad-cli" {
-		t.Fatalf("adopted CLI = %q", fx.inst.CLI)
-	}
-	// A post-deploy tool must now use the installed path.
-	if _, err := fx.inst.WiFiStatus(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	call := findCall(fx.dev.calls, func(c recordedCall) bool { return cliHas(c, "wifi", "status") })
-	if call == nil || call.Args[0] != "/data/capsulad/capsulad-cli" {
-		t.Fatalf("wifi status used %v; want the installed CLI", call)
-	}
-}
-
 func TestSemverPrecedence(t *testing.T) {
 	ordered := []string{
 		"1.0.0-alpha",
@@ -501,26 +463,6 @@ func TestPreflightDoesNotPersistAcrossDeploys(t *testing.T) {
 	}
 	if runs != 1 {
 		t.Fatalf("preflight ran %d times; it must be scoped to one Deploy", runs)
-	}
-}
-
-func TestRetainedPasswordLineBreaksUseBase64Stdin(t *testing.T) {
-	fx := newFlowFixture(t, true)
-	ctx := context.Background()
-	password := "first line\nsecond line"
-	if err := fx.inst.VerifyRetainedPassword(ctx, fx.inst.Plan.CLIPath, password); err != nil {
-		t.Fatalf("verify a line-broken password: %v", err)
-	}
-	if err := fx.inst.MigrateRetainedPassword(ctx, password); err != nil {
-		t.Fatalf("migrate a line-broken password: %v", err)
-	}
-	for _, sub := range []string{"verify-password", "migrate-password"} {
-		call := findCall(fx.dev.calls, func(c recordedCall) bool {
-			return cliHas(c, "auth", sub, "-password-stdin-base64")
-		})
-		if call == nil || call.Stdin != base64.StdEncoding.EncodeToString([]byte(password))+"\n" {
-			t.Fatalf("%s did not carry the exact bytes as explicit base64: %+v", sub, call)
-		}
 	}
 }
 

@@ -23,6 +23,10 @@ func nativeBase() *Manifest {
 }
 
 func TestNativeSDKManifestValidation(t *testing.T) {
+	if err := nativeBase().Validate(); err != nil {
+		t.Fatalf("manifest without native_sdk: %v", err)
+	}
+
 	m := nativeBase()
 	m.NativeSDK = &NativeSDK{ABIMajor: 1, MinMinor: 2}
 	if err := m.Validate(); err != nil {
@@ -51,9 +55,18 @@ func TestNativeSDKManifestValidation(t *testing.T) {
 	}
 }
 
-func TestNativeSDKLoad(t *testing.T) {
-	dir := t.TempDir()
-	manifest := `id = "org.example.sdkdemo"
+func TestNativeSDKLoadAndLegacyRequiredCapabilitiesIgnored(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		extraLine string
+		minMinor  int
+	}{
+		{"clean", "", 3},
+		{"legacy required_capabilities ignored", "required_capabilities = [\"media_player\"]\n", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			source := fmt.Sprintf(`id = "org.example.sdkdemo"
 name = "SDK Demo"
 version = "0.1.0"
 
@@ -65,84 +78,51 @@ abi = "linux-musl"
 
 [native_sdk]
 abi_major = 1
-min_minor = 3
-`
-	file := filepath.Join(dir, "manifest.toml")
-	if err := os.WriteFile(file, []byte(manifest), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	m, err := Load(dir, file)
-	if err != nil {
-		t.Fatalf("load: %v", err)
-	}
-	if m.NativeSDK == nil {
-		t.Fatal("native_sdk was not parsed")
-	}
-	if m.NativeSDK.ABIMajor != 1 || m.NativeSDK.MinMinor != 3 {
-		t.Fatalf("native_sdk = %+v", m.NativeSDK)
-	}
-}
-
-func TestLegacyRequiredCapabilitiesKeyIsIgnored(t *testing.T) {
-	dir := t.TempDir()
-	source := `id = "org.example.sdkdemo"
-name = "SDK Demo"
-version = "0.1.0"
-
-[entrypoint]
-runtime = "native"
-path = "demo"
-architecture = "aarch64"
-abi = "linux-musl"
-
-[native_sdk]
-abi_major = 1
-min_minor = 0
-required_capabilities = ["media_player"]
-`
-	file := filepath.Join(dir, "manifest.toml")
-	if err := os.WriteFile(file, []byte(source), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	m, err := Load(dir, file)
-	if err != nil {
-		t.Fatalf("legacy key rejected: %v", err)
-	}
-	if m.NativeSDK == nil || m.NativeSDK.ABIMajor != 1 {
-		t.Fatalf("native_sdk = %+v, want the ABI requirement retained", m.NativeSDK)
-	}
-	// The removed capability surface is neither resurrected nor validated.
-	if strings.Contains(fmt.Sprintf("%+v", m), "media_player") {
-		t.Fatalf("manifest carries the legacy capability requirement: %+v", m)
+min_minor = %d
+%s`, tc.minMinor, tc.extraLine)
+			file := filepath.Join(dir, "manifest.toml")
+			if err := os.WriteFile(file, []byte(source), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			m, err := Load(dir, file)
+			if err != nil {
+				t.Fatalf("load: %v", err)
+			}
+			if m.NativeSDK == nil || m.NativeSDK.ABIMajor != 1 || m.NativeSDK.MinMinor != tc.minMinor {
+				t.Fatalf("native_sdk = %+v", m.NativeSDK)
+			}
+			// The removed capability surface is neither resurrected nor validated.
+			if strings.Contains(fmt.Sprintf("%+v", m), "media_player") {
+				t.Fatalf("manifest carries the legacy capability requirement: %+v", m)
+			}
+		})
 	}
 }
 
-func TestUnknownManifestKeyStillRejected(t *testing.T) {
-	dir := t.TempDir()
-	source := `id = "org.example.sdkdemo"
+// The daemon and its packages deploy as one stack. Unknown keys—including the
+// removed single_instance key from older stacks—are rejected rather than
+// silently ignored.
+func TestUnknownManifestKeysRejected(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		source  string
+		wantErr string
+	}{
+		{
+			name: "nested unknown key",
+			source: `id = "org.example.sdkdemo"
 name = "SDK Demo"
 version = "0.1.0"
 
 [native_sdk]
 abi_major = 1
 unexpected = true
-`
-	file := filepath.Join(dir, "manifest.toml")
-	if err := os.WriteFile(file, []byte(source), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := Load(dir, file); err == nil || !strings.Contains(err.Error(), "unknown manifest keys") {
-		t.Fatalf("unknown nested key error = %v", err)
-	}
-}
-
-// The daemon and its packages deploy as one stack. A package installed by an
-// older stack still carries single_instance; it is not silently accepted,
-// because every app is now a singleton and the key has no meaning to honor.
-// The registry skips the package and logs it until the stack is replaced.
-func TestRemovedSingleInstanceKeyIsRejected(t *testing.T) {
-	dir := t.TempDir()
-	source := `id = "org.example.singleton"
+`,
+			wantErr: "unknown manifest keys",
+		},
+		{
+			name: "removed single_instance key",
+			source: `id = "org.example.singleton"
 name = "Singleton"
 version = "0.1.0"
 single_instance = true
@@ -152,19 +132,20 @@ runtime = "native"
 path = "demo"
 architecture = "aarch64"
 abi = "linux-musl"
-`
-	file := filepath.Join(dir, "manifest.toml")
-	if err := os.WriteFile(file, []byte(source), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := Load(dir, file); err == nil || !strings.Contains(err.Error(), "unknown manifest keys: single_instance") {
-		t.Fatalf("removed single_instance key error = %v", err)
-	}
-}
-
-func TestAppsWithoutNativeSDKStillValidate(t *testing.T) {
-	if err := nativeBase().Validate(); err != nil {
-		t.Fatalf("manifest without native_sdk: %v", err)
+`,
+			wantErr: "unknown manifest keys: single_instance",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			file := filepath.Join(dir, "manifest.toml")
+			if err := os.WriteFile(file, []byte(tc.source), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := Load(dir, file); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("error = %v, want substring %q", err, tc.wantErr)
+			}
+		})
 	}
 }
 

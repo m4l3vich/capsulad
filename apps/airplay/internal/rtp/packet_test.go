@@ -265,6 +265,14 @@ func TestDecodeIntoAppends(t *testing.T) {
 	if !bytes.Equal(legacyOut, want) {
 		t.Fatalf("legacy out = %x, want %x", legacyOut, want)
 	}
+	// Sub-block payloads also pass through untouched via DecryptLegacyAES.
+	shortOut, err := legacy.DecryptLegacyAES(aesKey, iv)
+	if err != nil {
+		t.Fatalf("DecryptLegacyAES short: %v", err)
+	}
+	if !bytes.Equal(shortOut, want[len(prefix):]) {
+		t.Fatalf("DecryptLegacyAES short = %x, want %x", shortOut, want[len(prefix):])
+	}
 }
 
 // TestDecryptAllocsPerRun pins the allocation behaviour of a steady-state
@@ -428,8 +436,17 @@ func TestParseUnencrypted(t *testing.T) {
 	}
 	for name, b := range bad {
 		if _, err := ParseUnencrypted(b); err == nil {
-			t.Errorf("%s: accepted", name)
+			t.Errorf("ParseUnencrypted(%s): accepted", name)
 		}
+		if _, err := Parse(b); err == nil {
+			t.Errorf("Parse(%s): accepted", name)
+		}
+	}
+	if _, err := Parse(nil); err == nil {
+		t.Error("Parse(nil): accepted")
+	}
+	if _, err := Parse(long[:MinPacketSize-1]); err == nil {
+		t.Errorf("Parse(%d bytes): accepted", MinPacketSize-1)
 	}
 
 	// The two parsers read the same bytes differently on purpose: Parse keeps
@@ -451,34 +468,6 @@ func TestParseUnencrypted(t *testing.T) {
 	}
 	if _, err := short.DecryptRealtime(testKey()); err == nil {
 		t.Error("DecryptRealtime accepted a packet without a nonce")
-	}
-}
-
-func TestParseRejectsMalformedPackets(t *testing.T) {
-	key, nonce := testKey(), testNonce()
-	frame := []byte("frame")
-	ts, ssrc := uint32(1), uint32(2)
-	aad := make([]byte, 8)
-	binary.BigEndian.PutUint32(aad[0:4], ts)
-	binary.BigEndian.PutUint32(aad[4:8], ssrc)
-	body := encryptRealtime(t, key, nonce, aad, frame)
-	raw := buildPacket(false, PayloadALAC, 1, ts, ssrc, body, nonce)
-
-	cases := map[string][]byte{
-		"nil":              nil,
-		"short":            raw[:35],
-		"version 1":        append([]byte{0x40}, raw[1:]...),
-		"version 3":        append([]byte{0xc0}, raw[1:]...),
-		"csrc count":       append([]byte{0x82}, raw[1:]...),
-		"header extension": append([]byte{0x90}, raw[1:]...),
-	}
-	for name, b := range cases {
-		if _, err := Parse(b); err == nil {
-			t.Errorf("%s: expected an error", name)
-		}
-	}
-	if _, err := Parse(raw); err != nil {
-		t.Fatalf("valid packet rejected: %v", err)
 	}
 }
 
@@ -580,22 +569,6 @@ func TestDecryptLegacyAESPerPacketIV(t *testing.T) {
 	}
 	if !bytes.Equal(first, second) {
 		t.Fatalf("the same packet decrypted to %x and then %x", first, second)
-	}
-}
-
-// TestDecryptLegacyAESShortPayload covers less than one cipher block: the bytes
-// are passed through untouched.
-func TestDecryptLegacyAESShortPayload(t *testing.T) {
-	// Such a datagram cannot come from Parse, which always requires room for
-	// the tag and nonce, so the packet is built by hand.
-	pkt := &Packet{Payload: []byte{1, 2, 3, 4}, Nonce: testNonce()}
-	got, err := pkt.DecryptLegacyAES(make([]byte, 16), make([]byte, 16))
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := append(append([]byte{}, pkt.Payload...), pkt.Nonce...)
-	if !bytes.Equal(got, want) {
-		t.Fatalf("got %x, want %x", got, want)
 	}
 }
 

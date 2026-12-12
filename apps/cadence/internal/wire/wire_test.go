@@ -191,12 +191,20 @@ func TestUpstreamGoldenFrames(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got, err := wire.Encode(read(name))
+			orig := read(name)
+			got, err := wire.Encode(orig)
 			if err != nil {
 				t.Fatal(err)
 			}
 			if string(got) != string(want) {
 				t.Fatalf("re-encode differs from upstream fixture:\n got %x\nwant %x", got, want)
+			}
+			decoded, err := wire.Decode(got)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !proto.Equal(decoded, orig) {
+				t.Fatalf("re-decoded fixture differs: got %v, want %v", decoded, orig)
 			}
 		})
 	}
@@ -219,37 +227,20 @@ func TestDecodeRejectsGarbage(t *testing.T) {
 	}
 }
 
-func TestDecodeUnknownBody(t *testing.T) {
-	newer := protowire.AppendVarint(protowire.AppendTag(nil, 99, protowire.VarintType), 1)
-	if _, err := wire.Decode(newer); !errors.Is(err, wire.ErrUnknown) {
-		t.Fatalf("got %v", err)
-	}
-}
-
-// TestUnknownUpstreamArmIsSkipped proves an arm this client does not declare —
-// upstream's Cards (27) — decodes as ErrUnknown rather than a hard failure, so
+// Unknown protobuf body arms (e.g. a future varint field or upstream's
+// undeclared Cards arm 27) decode as ErrUnknown rather than a hard failure, so
 // a newer server does not close the link.
-func TestUnknownUpstreamArmIsSkipped(t *testing.T) {
-	b := protowire.AppendTag(nil, 27, protowire.BytesType)
-	b = protowire.AppendBytes(b, []byte{0x08, 0x01})
-	if _, err := wire.Decode(b); !errors.Is(err, wire.ErrUnknown) {
-		t.Fatalf("got %v", err)
+func TestDecodeUnknownBody(t *testing.T) {
+	cases := map[string][]byte{
+		"future_varint": protowire.AppendVarint(protowire.AppendTag(nil, 99, protowire.VarintType), 1),
+		"upstream_cards": protowire.AppendBytes(
+			protowire.AppendTag(nil, 27, protowire.BytesType), []byte{0x08, 0x01}),
 	}
-}
-
-func TestRoundTrip(t *testing.T) {
-	env := &cadencev2.Envelope{Body: &cadencev2.Envelope_Hello{
-		Hello: &cadencev2.Hello{Protocol: 2, Board: "capsula-mini"},
-	}}
-	b, err := wire.Encode(env)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, err := wire.Decode(b)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !proto.Equal(got, env) {
-		t.Fatalf("got %v", got)
+	for name, raw := range cases {
+		t.Run(name, func(t *testing.T) {
+			if _, err := wire.Decode(raw); !errors.Is(err, wire.ErrUnknown) {
+				t.Fatalf("got %v, want ErrUnknown", err)
+			}
+		})
 	}
 }

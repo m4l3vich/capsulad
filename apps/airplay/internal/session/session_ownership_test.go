@@ -681,97 +681,6 @@ func TestSameOwnerSetupWithoutGIDPreservesGroup(t *testing.T) {
 	waitAdvertGID(t, advertiser, "new-gid")
 }
 
-// TestWrongTypeStreamsIsRefusedWithoutPromotion distinguishes a malformed
-// stream SETUP (the key is present but not a list) from the event-channel SETUP
-// that omits it: the malformed request must be refused before ownership.
-func TestWrongTypeStreamsIsRefusedWithoutPromotion(t *testing.T) {
-	mgr, transport, advertiser, _, _, _, _ := newTestManager(t)
-	if err := mgr.Start(); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	defer mgr.Close()
-
-	ownerStream, ownerClient := dialSender(t, mgr, transport)
-	defer ownerStream.Close()
-	announce(t, ownerClient)
-	waitUntil(t, "the owner session", func() bool { return mgr.Active() != nil })
-	owner := mgr.Active()
-	waitUntil(t, "the active advertisement", func() bool { return advertiser.count("_airplay._tcp") == 2 })
-	published := advertiser.count("_airplay._tcp")
-
-	candidateStream, candidateClient := dialSender(t, mgr, transport)
-	defer candidateStream.Close()
-	body, err := plist.EncodeBinary(map[string]any{"gid": "candidate-gid", "streams": "not-a-list"})
-	if err != nil {
-		t.Fatalf("encode SETUP: %v", err)
-	}
-	response, err := candidateClient.do("SETUP", "/1", "application/x-apple-binary-plist", body)
-	if err != nil || response.status != 400 {
-		t.Fatalf("wrong-type SETUP = %v %v, want 400", response, err)
-	}
-	if mgr.Active() != owner {
-		t.Fatal("a wrong-type SETUP took the live session")
-	}
-	if got := managerGroupID(mgr); got != "" {
-		t.Fatalf("wrong-type SETUP changed gid to %q", got)
-	}
-	if got := advertiser.count("_airplay._tcp"); got != published {
-		t.Fatalf("wrong-type SETUP republished: %d records, want %d", got, published)
-	}
-	waitUntil(t, "the candidate to remain pending", func() bool { return pendingCount(mgr) == 1 })
-	candidate := candidateForTest(t, mgr)
-	if len(candidate.stagedStreams()) != 0 || len(candidate.activeStreams()) != 0 {
-		t.Fatal("wrong-type SETUP created a stream")
-	}
-}
-
-// TestReserveFailureRefusesAndCloses proves a candidate that cannot secure
-// ownership never receives a success and does not linger: it gets an explicit
-// 503 and the control connection closes.
-func TestReserveFailureRefusesAndCloses(t *testing.T) {
-	mgr, transport, _, _, _, _, _ := newTestManager(t)
-	if err := mgr.Start(); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	defer mgr.Close()
-
-	holderStream, _ := dialSender(t, mgr, transport)
-	defer holderStream.Close()
-	waitUntil(t, "the holder candidate", func() bool { return pendingCount(mgr) == 1 })
-	holder := candidateForTest(t, mgr)
-	if !mgr.reserve(holder) {
-		t.Fatal("holder could not reserve")
-	}
-
-	blockedStream, blockedClient := dialSender(t, mgr, transport)
-	defer blockedStream.Close()
-	response, err := blockedClient.do("ANNOUNCE", "/1", "", legacyAnnounce())
-	if err != nil {
-		t.Fatalf("blocked ANNOUNCE: %v", err)
-	}
-	if response.status != 503 {
-		t.Fatalf("blocked ANNOUNCE = %d, want an explicit 503", response.status)
-	}
-	if mgr.Active() != nil {
-		t.Fatal("a candidate without ownership became the live session")
-	}
-	// The refusal is followed by a closed control connection.
-	readDone := make(chan error, 1)
-	go func() {
-		buf := make([]byte, 1)
-		_, err := blockedClient.reader.Read(buf)
-		readDone <- err
-	}()
-	select {
-	case err := <-readDone:
-		if err == nil {
-			t.Fatal("the refused connection stayed open")
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("the refused connection was not closed")
-	}
-}
-
 // TestCleanupClosesControlConnectionOnReadError proves the cleanup path that
 // never went through close still releases the TCP socket: a malformed request
 // ends the session and the sender observes EOF.
@@ -994,9 +903,10 @@ func TestPairingAndEncryptedProbeDoNotOwnMedia(t *testing.T) {
 		t.Fatalf("type-130 SETUP changed the media generation to %d", got)
 	}
 
-	// A malformed SETUP on the authenticated candidate is refused before
-	// ownership; the prior owner keeps the session and the advertisements.
-	bad, err := plist.EncodeBinary(map[string]any{"streams": "not-a-list"})
+	// A malformed SETUP (wrong-type streams key) on the authenticated candidate
+	// is refused before ownership; the prior owner, gid, candidate streams and
+	// advertisements stay untouched.
+	bad, err := plist.EncodeBinary(map[string]any{"gid": "rejected-gid", "streams": "not-a-list"})
 	if err != nil {
 		t.Fatalf("encode malformed SETUP: %v", err)
 	}
@@ -1007,11 +917,17 @@ func TestPairingAndEncryptedProbeDoNotOwnMedia(t *testing.T) {
 	if got := mgr.Active(); got != owner {
 		t.Fatal("malformed SETUP replaced the live sender")
 	}
+	if got := managerGroupID(mgr); got != "" {
+		t.Fatalf("malformed SETUP changed gid to %q", got)
+	}
 	if got := board.CurrentSession(); got != ownerGen {
 		t.Fatalf("malformed SETUP changed the media generation to %d", got)
 	}
 	if got := advertiser.count("_airplay._tcp"); got != beforeAirplay {
 		t.Fatalf("malformed SETUP republished _airplay: %d, want %d", got, beforeAirplay)
+	}
+	if candidate := candidateForTest(t, mgr); len(candidate.stagedStreams()) != 0 || len(candidate.activeStreams()) != 0 {
+		t.Fatal("malformed SETUP created a stream on the candidate")
 	}
 
 	// A successful SETUP on the same authenticated connection is the first

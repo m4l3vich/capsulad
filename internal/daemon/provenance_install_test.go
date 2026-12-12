@@ -118,8 +118,8 @@ func TestInstallNativeMissingEvidenceChallengesThenBindsDigest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.GetStatus() == frameworkv1.ProvenanceStatus_PROVENANCE_VERIFIED {
-		t.Fatalf("unverified package reported verified: %v", res)
+	if res.GetStatus() != frameworkv1.ProvenanceStatus_PROVENANCE_UNVERIFIED || res.GetDetail() == "" {
+		t.Fatalf("install without verifier = %v (%s)", res.GetStatus(), res.GetDetail())
 	}
 }
 

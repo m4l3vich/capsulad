@@ -193,12 +193,7 @@ func TestFitClassifierDefaultOptions(t *testing.T) {
 // TestMineHardNegatives checks that the hard set is exactly the requested
 // number of highest-scoring unique windows from the scored sample.
 func TestMineHardNegatives(t *testing.T) {
-	model := newTestClassifier(t, 71)
-	zeroWeights(model)
-	model.W1[0] = 1  // leaves the first embedding component after ReLU
-	model.W2[0] = 1  // hidden unit 0 sees step 0's projection unit 0
-	model.W3[0] = 10 // sharply increasing score
-	model.B3 = -5
+	model := scoreByFirstFeature(t)
 
 	negatives := make([]TrainingExample, 50)
 	for i := range negatives {

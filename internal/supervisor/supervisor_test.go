@@ -414,64 +414,110 @@ func TestRecoveryAndManualStartShareAtomicReservation(t *testing.T) {
 }
 
 // StopForRestart is the selected-provider recovery path: it starts the app
-// again even when the manifest does not ask for restart_on_failure. A plain
-// Stop still leaves the app stopped.
-func TestStopForRestartRelaunchesProvider(t *testing.T) {
-	spawner := &testSpawner{args: []string{"/bin/sleep", "30"}}
-	sup := newSupervisor(t, spawner)
-	sup.SetRestartPolicy(func(string) bool { return true })
-	m := testManifest(false)
-	first := startFirstRun(t, sup, m, "inv-1")
-	if !sup.StopForRestart(first.RunID) {
-		t.Fatal("recovery stop refused")
-	}
-	times := waitStarts(t, spawner, 2, 3*time.Second)
-	if gap := times[1].Sub(times[0]); gap > 500*time.Millisecond {
-		t.Fatalf("recovery stop took %s to relaunch; the first restart must be immediate", gap)
-	}
-	runs := sup.List(m.ID)
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) && (len(runs) != 1 || runs[0].RunID == first.RunID) {
-		time.Sleep(5 * time.Millisecond)
-		runs = sup.List(m.ID)
-	}
-	if len(runs) != 1 || runs[0].RunID == first.RunID {
-		t.Fatalf("runs after recovery stop = %+v, want one new run", runs)
-	}
+// again when selected even if the manifest does not ask for restart_on_failure,
+// and re-checks the selection so a deselected provider is not resurrected even
+// if the manifest declares restart_on_failure. A plain Stop still leaves it stopped.
+func TestStopForRestart(t *testing.T) {
+	t.Run("selected relaunches and plain stop stays stopped", func(t *testing.T) {
+		spawner := &testSpawner{args: []string{"/bin/sleep", "30"}}
+		sup := newSupervisor(t, spawner)
+		sup.SetRestartPolicy(func(string) bool { return true })
+		m := testManifest(false)
+		first := startFirstRun(t, sup, m, "inv-1")
+		if !sup.StopForRestart(first.RunID) {
+			t.Fatal("recovery stop refused")
+		}
+		times := waitStarts(t, spawner, 2, 3*time.Second)
+		if gap := times[1].Sub(times[0]); gap > 500*time.Millisecond {
+			t.Fatalf("recovery stop took %s to relaunch; the first restart must be immediate", gap)
+		}
+		runs := sup.List(m.ID)
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) && (len(runs) != 1 || runs[0].RunID == first.RunID) {
+			time.Sleep(5 * time.Millisecond)
+			runs = sup.List(m.ID)
+		}
+		if len(runs) != 1 || runs[0].RunID == first.RunID {
+			t.Fatalf("runs after recovery stop = %+v, want one new run", runs)
+		}
 
-	if !sup.Stop(runs[0].RunID) {
-		t.Fatal("plain stop refused")
-	}
-	deadline = time.Now().Add(time.Second)
-	for time.Now().Before(deadline) && len(sup.List(m.ID)) > 0 {
-		time.Sleep(5 * time.Millisecond)
-	}
-	time.Sleep(300 * time.Millisecond)
-	if runs := sup.List(m.ID); len(runs) != 0 {
-		t.Fatalf("deliberate stop was resurrected: %+v", runs)
-	}
+		if !sup.Stop(runs[0].RunID) {
+			t.Fatal("plain stop refused")
+		}
+		deadline = time.Now().Add(time.Second)
+		for time.Now().Before(deadline) && len(sup.List(m.ID)) > 0 {
+			time.Sleep(5 * time.Millisecond)
+		}
+		time.Sleep(300 * time.Millisecond)
+		if runs := sup.List(m.ID); len(runs) != 0 {
+			t.Fatalf("deliberate stop was resurrected: %+v", runs)
+		}
+	})
+
+	t.Run("deselected suppresses relaunch regardless of manifest", func(t *testing.T) {
+		spawner := &testSpawner{args: []string{"/bin/sleep", "30"}}
+		sup := newSupervisor(t, spawner)
+		sup.SetRestartPolicy(func(string) bool { return false })
+		m := testManifest(true)
+		first := startFirstRun(t, sup, m, "inv-1")
+		if !sup.StopForRestart(first.RunID) {
+			t.Fatal("recovery stop refused")
+		}
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) && len(sup.List(m.ID)) > 0 {
+			time.Sleep(5 * time.Millisecond)
+		}
+		time.Sleep(400 * time.Millisecond)
+		if got := len(spawner.startTimes()); got != 1 {
+			t.Fatalf("deselected provider was resurrected by a forced recovery stop: %d starts", got)
+		}
+	})
 }
 
-// The daemon's selected-provider policy restarts an app whose manifest declines
-// restart_on_failure. A deselection during the backoff delay is re-checked
-// before the scheduled start, so the policy cannot resurrect a provider the
-// operator has just deselected.
-func TestRestartPolicyRecoversSelectedProviderRegardlessOfManifest(t *testing.T) {
-	spawner := &testSpawner{args: []string{"/bin/sh", "-c", "exit 1"}}
-	sup := newSupervisor(t, spawner)
-	var selected atomic.Bool
-	selected.Store(true)
-	sup.SetRestartPolicy(func(string) bool { return selected.Load() })
+// The daemon's selected-provider policy restarts an app regardless of whether
+// the manifest asks for restart_on_failure. A deselection during the backoff
+// delay is re-checked before the scheduled start, so neither path resurrects
+// a provider the operator has just deselected.
+func TestSelectedRestartRechecksSelectionDuringBackoff(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		restartOnFailure bool
+		crash            bool
+	}{
+		{"manifest false with process exit", false, true},
+		{"manifest true with StopCrashed", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := []string{"/bin/sleep", "30"}
+			if tc.crash {
+				args = []string{"/bin/sh", "-c", "exit 1"}
+			}
+			spawner := &testSpawner{args: args}
+			sup := newSupervisor(t, spawner)
+			var selected atomic.Bool
+			selected.Store(true)
+			sup.SetRestartPolicy(func(string) bool { return selected.Load() })
+			m := testManifest(tc.restartOnFailure)
 
-	startFirstRun(t, sup, testManifest(false), "inv-1")
-	waitStarts(t, spawner, 2, 2*time.Second)
+			first := startFirstRun(t, sup, m, "inv-1")
+			if tc.crash {
+				waitStarts(t, spawner, 2, 2*time.Second)
+			} else {
+				sup.StopCrashed(first.RunID)
+				second := waitSingleRun(t, sup, m.ID, first.RunID)
+				sup.StopCrashed(second.RunID)
+				deadline := time.Now().Add(time.Second)
+				for time.Now().Before(deadline) && len(sup.List(m.ID)) > 0 {
+					time.Sleep(5 * time.Millisecond)
+				}
+			}
+			selected.Store(false)
 
-	// The second run crashes on its own; its replacement is now behind the 1 s
-	// backoff. Deselect before that delay expires.
-	selected.Store(false)
-	time.Sleep(1500 * time.Millisecond)
-	if got := len(spawner.startTimes()); got != 2 {
-		t.Fatalf("starts after deselection = %d, want 2", got)
+			time.Sleep(1500 * time.Millisecond)
+			if got := len(spawner.startTimes()); got != 2 {
+				t.Fatalf("starts after deselection = %d, want 2", got)
+			}
+		})
 	}
 }
 
@@ -528,63 +574,6 @@ func TestReadyThenCrashKeepsBackoffAndStableRunResets(t *testing.T) {
 	times = waitStarts(t, spawner, 4, 3*time.Second)
 	if gap := times[3].Sub(times[2]); gap > 500*time.Millisecond {
 		t.Fatalf("stable run restarted after %s; a stable READY period must reset the backoff", gap)
-	}
-}
-
-// A selected app whose manifest declares restart_on_failure must still re-check
-// the selection after the backoff delay: the shipped assistant could otherwise
-// be resurrected after deselection. A never-selected manifest app keeps its
-// ordinary restart contract (covered by TestCrashRestartsImmediatelyThenBacksOff).
-func TestSelectedManifestRestartRechecksSelection(t *testing.T) {
-	spawner := &testSpawner{args: []string{"/bin/sleep", "30"}}
-	sup := newSupervisor(t, spawner)
-	var selected atomic.Bool
-	selected.Store(true)
-	sup.SetRestartPolicy(func(string) bool { return selected.Load() })
-	m := testManifest(true)
-
-	first := startFirstRun(t, sup, m, "inv-1")
-	// Both stops are processed while the provider is still selected, so the
-	// restarts are selected-origin even though the manifest also asks for one.
-	sup.StopCrashed(first.RunID)
-	second := waitSingleRun(t, sup, m.ID, first.RunID)
-	sup.StopCrashed(second.RunID)
-
-	// The second crash scheduled the next start behind the 1 s backoff; the
-	// run record is gone before that goroutine fires.
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) && len(sup.List(m.ID)) > 0 {
-		time.Sleep(5 * time.Millisecond)
-	}
-	selected.Store(false)
-
-	time.Sleep(1500 * time.Millisecond)
-	if got := len(spawner.startTimes()); got != 2 {
-		t.Fatalf("starts after deselection = %d, want 2", got)
-	}
-}
-
-// A forced recovery stop re-checks the provider selection at the scheduled
-// relaunch. A deselection or uninstall racing the stop must not resurrect it,
-// even when the restart delay is zero and even when the manifest declares
-// restart_on_failure.
-func TestStopForRestartRechecksSelection(t *testing.T) {
-	spawner := &testSpawner{args: []string{"/bin/sleep", "30"}}
-	sup := newSupervisor(t, spawner)
-	var selected atomic.Bool // already deselected when the recovery stop runs
-	sup.SetRestartPolicy(func(string) bool { return selected.Load() })
-	m := testManifest(true)
-	first := startFirstRun(t, sup, m, "inv-1")
-	if !sup.StopForRestart(first.RunID) {
-		t.Fatal("recovery stop refused")
-	}
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) && len(sup.List(m.ID)) > 0 {
-		time.Sleep(5 * time.Millisecond)
-	}
-	time.Sleep(400 * time.Millisecond)
-	if got := len(spawner.startTimes()); got != 1 {
-		t.Fatalf("deselected provider was resurrected by a forced recovery stop: %d starts", got)
 	}
 }
 

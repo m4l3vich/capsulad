@@ -15,11 +15,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/charmbracelet/bubbles/list"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
-	"github.com/muesli/termenv"
 
 	"capsulad/installer/internal/device"
 	"capsulad/installer/internal/install"
@@ -163,18 +161,57 @@ func TestCustomPasswordEditing(t *testing.T) {
 	}
 }
 
-func TestCtrlCConfirmsWhileBusy(t *testing.T) {
-	m := newModel(Options{})
-	m.width, m.height = 100, 40
-	m.busy = true
-	m.screen = screenWorking
-	m.cancel = func() {}
-	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlC}); m.screen != screenAbort {
-		t.Fatalf("screen = %v, want abort confirmation", m.screen)
+func TestAbortConfirmation(t *testing.T) {
+	newBusy := func(op opKind) *model {
+		m := newModel(Options{})
+		m.width, m.height = 100, 40
+		m.screen = screenWorking
+		m.busy = true
+		m.op = op
+		m.cancel = func() {}
+		return m
 	}
-	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("n")}); m.screen != screenWorking {
-		t.Fatalf("declining abort returned to %v", m.screen)
-	}
+
+	t.Run("decline with n", func(t *testing.T) {
+		m := newBusy(opNone)
+		if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlC}); m.screen != screenAbort {
+			t.Fatalf("screen = %v, want abort confirmation", m.screen)
+		}
+		if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("n")}); m.screen != screenWorking {
+			t.Fatalf("declining abort returned to %v", m.screen)
+		}
+	})
+
+	t.Run("enter defaults to continue", func(t *testing.T) {
+		m := newBusy(opWiFiStatus)
+		if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlC}); m.screen != screenAbort {
+			t.Fatalf("screen = %v, want abort", m.screen)
+		}
+		if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenWorking || m.aborted {
+			t.Fatalf("enter on default option: screen=%v aborted=%v", m.screen, m.aborted)
+		}
+	})
+
+	t.Run("second ctrl+c stops non-deploy", func(t *testing.T) {
+		m := newBusy(opNone)
+		if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlC}); m.screen != screenAbort || m.prevScreen != screenWorking {
+			t.Fatalf("first ctrl+c: screen=%v prev=%v", m.screen, m.prevScreen)
+		}
+		_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+		if cmd == nil || !m.aborted || m.abortedDeploy {
+			t.Fatalf("second ctrl+c: aborted=%v abortedDeploy=%v cmd=%v", m.aborted, m.abortedDeploy, cmd)
+		}
+	})
+
+	t.Run("esc then y tags deploy abort", func(t *testing.T) {
+		m := newBusy(opDeploy)
+		if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc}); m.screen != screenAbort {
+			t.Fatalf("esc on working: screen = %v, want abort", m.screen)
+		}
+		if _, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("y")}); cmd == nil || !m.aborted || !m.abortedDeploy {
+			t.Fatalf("deploy abort: aborted=%v abortedDeploy=%v cmd=%v", m.aborted, m.abortedDeploy, cmd)
+		}
+	})
 }
 
 func TestAllScreensRender(t *testing.T) {
@@ -672,39 +709,6 @@ func TestUnfocusedListsHideCursorArrow(t *testing.T) {
 	check("buttons focused", false, false)
 }
 
-func TestDeviceListFocusHighlightsRow(t *testing.T) {
-	old := lipgloss.ColorProfile()
-	lipgloss.SetColorProfile(termenv.TrueColor)
-	defer lipgloss.SetColorProfile(old)
-
-	m := newModel(Options{})
-	m.width, m.height = 100, 40
-	before := m.View()
-	m.devFocus = 1
-	after := m.View()
-	if before == after {
-		t.Fatal("moving focus between the device lists did not highlight a row")
-	}
-}
-
-func TestSelectDelegateHighlightsFocusedRow(t *testing.T) {
-	old := lipgloss.ColorProfile()
-	lipgloss.SetColorProfile(termenv.TrueColor)
-	defer lipgloss.SetColorProfile(old)
-
-	items := []list.Item{
-		selectItem{title: "first"},
-		selectItem{title: "second"},
-	}
-	model := list.New(items, selectDelegate{}, 20, 2)
-	var focused, plain strings.Builder
-	selectDelegate{focused: true}.Render(&focused, model, 0, items[0])
-	selectDelegate{focused: false}.Render(&plain, model, 0, items[0])
-	if focused.String() == plain.String() {
-		t.Fatal("focused row was not highlighted")
-	}
-}
-
 func TestListRowsUseCheckboxColumn(t *testing.T) {
 	m := newModel(Options{})
 	m.width, m.height = 100, 40
@@ -722,13 +726,18 @@ func TestListRowsUseCheckboxColumn(t *testing.T) {
 
 	m.screen = screenAddress
 	m.firmware = device.FirmwareStock
-	m.adbDevices = []device.ADBDevice{{Serial: "usb-one", State: device.ADBConnected, USB: true, TransportID: "1", Platform: "Capsule-14"}}
+	m.adbDevices = []device.ADBDevice{
+		{Serial: "usb-one", State: device.ADBConnected, USB: true, TransportID: "1", Platform: "Capsule-14"},
+		{Serial: "192.168.1.50:5555", State: device.ADBConnected, Platform: "Capsule-15"},
+	}
 	m.addrRow = 0
 	view = ansi.Strip(m.View())
-	if !strings.Contains(view, "[x] usb-one") || !strings.Contains(view, "[ ] "+m.cat.adbUseTCP) {
-		t.Fatalf("ADB/TCP checkboxes are missing: %q", view)
+	usb := strings.Index(view, "[x] usb-one")
+	tcp := strings.Index(view, "[ ] "+m.cat.adbUseTCP)
+	if usb < 0 || tcp < 0 || usb > tcp || !strings.Contains(view, "Capsule-14") {
+		t.Fatalf("ADB/TCP rows missing or out of order (usb=%d tcp=%d): %q", usb, tcp, view)
 	}
-	m.addrRow = 1
+	m.addrRow = 2
 	view = ansi.Strip(m.View())
 	if !strings.Contains(view, "[x] "+m.cat.adbUseTCP) {
 		t.Fatalf("TCP checkbox is missing when selected: %q", view)
@@ -743,80 +752,56 @@ func TestListRowsUseCheckboxColumn(t *testing.T) {
 }
 
 func TestWiFiAndADBListsCheckWithSpace(t *testing.T) {
-	m := newModel(Options{})
-	m.width, m.height = 100, 40
-	m.screen = screenWiFi
-	m.networks = []install.Network{
-		{SSID: "one", Security: "WPA2", SignalDBM: -40},
-		{SSID: "two", Security: "WPA2", SignalDBM: -50},
-	}
-	m.wifiIx = 0
-	m.View()
-	m.Update(tea.KeyMsg{Type: tea.KeyDown})
-	if m.wifiIx != 0 {
-		t.Fatalf("wifi cursor move checked %d", m.wifiIx)
-	}
-	m.Update(tea.KeyMsg{Type: tea.KeySpace})
-	if m.wifiIx != 1 {
-		t.Fatalf("wifi space checked %d", m.wifiIx)
-	}
+	for _, key := range []tea.KeyType{tea.KeySpace, tea.KeyEnter} {
+		t.Run(tea.KeyMsg{Type: key}.String(), func(t *testing.T) {
+			m := newModel(Options{})
+			m.width, m.height = 100, 40
+			m.screen = screenWiFi
+			m.networks = []install.Network{
+				{SSID: "one", Security: "WPA2", SignalDBM: -40},
+				{SSID: "two", Security: "WPA2", SignalDBM: -50},
+			}
+			m.wifiIx = 0
+			m.View()
+			m.Update(tea.KeyMsg{Type: tea.KeyDown})
+			if m.wifiIx != 0 {
+				t.Fatalf("wifi cursor move checked %d", m.wifiIx)
+			}
+			m.Update(tea.KeyMsg{Type: key})
+			if m.wifiIx != 1 || m.screen != screenWiFi {
+				t.Fatalf("wifi %v checked=%d screen=%v", key, m.wifiIx, m.screen)
+			}
 
-	m.screen = screenAddress
-	m.firmware = device.FirmwareStock
-	m.adbDevices = []device.ADBDevice{
-		{Serial: "usb-one", State: device.ADBConnected, USB: true, TransportID: "1", Platform: "Capsule-14"},
-		{Serial: "usb-two", State: device.ADBConnected, USB: true, TransportID: "2", Platform: "Capsule-15"},
-	}
-	m.addrRow = 0
-	m.View()
-	m.Update(tea.KeyMsg{Type: tea.KeyDown})
-	if m.addrRow != 0 {
-		t.Fatalf("ADB cursor move checked row %d", m.addrRow)
-	}
-	m.Update(tea.KeyMsg{Type: tea.KeySpace})
-	if m.addrRow != 1 {
-		t.Fatalf("ADB space checked row %d", m.addrRow)
-	}
+			m.screen = screenAddress
+			m.firmware = device.FirmwareStock
+			m.adbDevices = []device.ADBDevice{
+				{Serial: "usb-one", State: device.ADBConnected, USB: true, TransportID: "1", Platform: "Capsule-14"},
+				{Serial: "usb-two", State: device.ADBConnected, USB: true, TransportID: "2", Platform: "Capsule-15"},
+			}
+			m.addrRow = 0
+			m.View()
+			m.Update(tea.KeyMsg{Type: tea.KeyDown})
+			if m.addrRow != 0 {
+				t.Fatalf("ADB cursor move checked row %d", m.addrRow)
+			}
+			m.Update(tea.KeyMsg{Type: key})
+			if m.addrRow != 1 || m.screen != screenAddress || m.op != opNone {
+				t.Fatalf("ADB %v checked row=%d screen=%v op=%v", key, m.addrRow, m.screen, m.op)
+			}
 
-	m.screen = screenApps
-	m.appIx = 0
-	m.appSelected = map[string]bool{}
-	m.View()
-	m.Update(tea.KeyMsg{Type: tea.KeyDown})
-	if m.appIx != 1 || m.appSelected[install.Catalogue[0].ID] {
-		t.Fatalf("app cursor move checked index=%d", m.appIx)
-	}
-	m.Update(tea.KeyMsg{Type: tea.KeySpace})
-	if !m.appSelected[install.Catalogue[1].ID] {
-		t.Fatal("app space did not check the focused app")
-	}
-}
-
-func TestListEnterChecksWithoutSubmitting(t *testing.T) {
-	m := newModel(Options{})
-	m.width, m.height = 100, 40
-	m.screen = screenAddress
-	m.firmware = device.FirmwareStock
-	m.adbDevices = []device.ADBDevice{
-		{Serial: "usb-one", State: device.ADBConnected, USB: true, TransportID: "1", Platform: "Capsule-14"},
-		{Serial: "usb-two", State: device.ADBConnected, USB: true, TransportID: "2", Platform: "Capsule-15"},
-	}
-	m.addrRow = 0
-	m.View()
-	m.Update(tea.KeyMsg{Type: tea.KeyDown})
-	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	if m.addrRow != 1 || m.screen != screenAddress || m.op != opNone {
-		t.Fatalf("address Enter selected row=%d screen=%v op=%v", m.addrRow, m.screen, m.op)
-	}
-
-	m.screen = screenApps
-	m.appIx = 0
-	m.appSelected = map[string]bool{}
-	m.View()
-	m.Update(tea.KeyMsg{Type: tea.KeyDown})
-	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	if !m.appSelected[install.Catalogue[1].ID] || m.screen != screenApps {
-		t.Fatalf("app Enter checked=%v screen=%v", m.appSelected, m.screen)
+			m.screen = screenApps
+			m.appIx = 0
+			m.appSelected = map[string]bool{}
+			m.View()
+			m.Update(tea.KeyMsg{Type: tea.KeyDown})
+			if m.appIx != 1 || m.appSelected[install.Catalogue[0].ID] {
+				t.Fatalf("app cursor move checked index=%d", m.appIx)
+			}
+			m.Update(tea.KeyMsg{Type: key})
+			if !m.appSelected[install.Catalogue[1].ID] || m.screen != screenApps {
+				t.Fatalf("app %v checked=%v screen=%v", key, m.appSelected, m.screen)
+			}
+		})
 	}
 }
 
@@ -922,10 +907,18 @@ func TestOptionsTakeSelectAndCheckboxStyles(t *testing.T) {
 	m := newModel(Options{})
 	m.width, m.height = 100, 40
 	m.screen = screenConfirm
+	m.det = device.Detection{Platform: device.PlatformRockchipStock, Arch: "aarch64"}
+	m.authState = install.AuthState{Configured: true, Known: true}
+	m.passMode = passGenerate
+	m.generated = "generated-password-1234"
+	m.passwordReady = true
 	m.formIx = m.formRowIndex(rowPassGenerate)
 	view := ansi.Strip(m.View())
 	if !strings.Contains(view, "▸ [x] "+m.cat.passGenerate) || !strings.Contains(view, "[ ] "+m.cat.passCustom) {
 		t.Fatalf("password options are not the shared select style: %q", view)
+	}
+	if got := strings.Count(view, m.cat.buttonContinue); got != 1 {
+		t.Fatalf("options screen shows %d Continue labels, want only the action bar", got)
 	}
 
 	m.formIx = m.formRowIndex(rowJingle)
@@ -938,19 +931,23 @@ func TestOptionsTakeSelectAndCheckboxStyles(t *testing.T) {
 	if !strings.Contains(view, "[x] "+m.cat.optJingle) {
 		t.Fatalf("startup jingle did not toggle its checkbox: %q", view)
 	}
-}
-
-func TestModalScreensHaveNoBottomButtons(t *testing.T) {
-	for _, screen := range []screen{screenError, screenHostKey, screenAbort} {
-		m := newModel(Options{})
-		m.screen = screen
-		if got := len(m.buttons()); got != 0 {
-			t.Fatalf("screen %v has %d bottom buttons, want 0", screen, got)
-		}
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown}); !m.buttonFocus {
+		t.Fatal("down from the last form row did not focus the action bar")
+	}
+	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenReview {
+		t.Fatalf("action-bar Continue landed on %v", m.screen)
 	}
 }
 
 func TestModalActionRowsMatchStopStyle(t *testing.T) {
+	for _, s := range []screen{screenError, screenHostKey, screenAbort} {
+		m := newModel(Options{})
+		m.screen = s
+		if got := len(m.buttons()); got != 0 {
+			t.Fatalf("screen %v has %d bottom buttons, want 0", s, got)
+		}
+	}
+
 	m := newModel(Options{})
 	m.width, m.height = 100, 40
 	m.showError(opDoneMsg{kind: opDeploy, err: errors.New("boom")})
@@ -1100,24 +1097,6 @@ func TestSanitizesUntrustedTerminalText(t *testing.T) {
 	}
 }
 
-func TestSecondCtrlCStopsImmediately(t *testing.T) {
-	m := newModel(Options{})
-	m.width, m.height = 100, 40
-	m.busy = true
-	m.screen = screenWorking
-	m.cancel = func() {}
-	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlC}); m.screen != screenAbort || m.prevScreen != screenWorking {
-		t.Fatalf("first ctrl+c: screen=%v prev=%v", m.screen, m.prevScreen)
-	}
-	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
-	if cmd == nil || !m.aborted {
-		t.Fatalf("second ctrl+c should stop immediately: aborted=%v cmd=%v", m.aborted, cmd)
-	}
-	if m.abortedDeploy {
-		t.Fatal("a non-deploy step must not be reported as a detached deployment")
-	}
-}
-
 func TestManualSSIDThenPassphraseTyping(t *testing.T) {
 	m := newModel(Options{})
 	m.width, m.height = 100, 40
@@ -1262,43 +1241,6 @@ func TestErrorScreenMenuSelectsAction(t *testing.T) {
 	m.Update(tea.KeyMsg{Type: tea.KeyDown})
 	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenAddress || m.fieldIx != 0 {
 		t.Fatalf("enter on change-address: screen=%v field=%d", m.screen, m.fieldIx)
-	}
-}
-
-func TestAbortMenuDefaultsToContinue(t *testing.T) {
-	m := newModel(Options{})
-	m.width, m.height = 100, 40
-	m.screen = screenWorking
-	m.busy = true
-	m.op = opWiFiStatus
-	m.cancel = func() {}
-	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyCtrlC}); m.screen != screenAbort {
-		t.Fatalf("screen = %v, want abort", m.screen)
-	}
-	// The safe option is selected, so a stray enter does not stop the install.
-	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenWorking {
-		t.Fatalf("enter on default option: screen = %v, want working", m.screen)
-	}
-	if m.aborted {
-		t.Fatal("aborted without selecting the stop option")
-	}
-}
-
-func TestDeployAbortIsTagged(t *testing.T) {
-	m := newModel(Options{})
-	m.width, m.height = 100, 40
-	m.screen = screenWorking
-	m.busy = true
-	m.op = opDeploy
-	m.cancel = func() {}
-	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc}); m.screen != screenAbort {
-		t.Fatalf("esc on working: screen = %v, want abort", m.screen)
-	}
-	if _, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("y")}); cmd == nil {
-		t.Fatal("y did not return a quit command")
-	}
-	if !m.aborted || !m.abortedDeploy {
-		t.Fatalf("aborted=%v abortedDeploy=%v", m.aborted, m.abortedDeploy)
 	}
 }
 
@@ -1509,28 +1451,6 @@ func TestFormHasNoLetterShortcuts(t *testing.T) {
 	}
 }
 
-func TestOptionsFormHasOneContinueAction(t *testing.T) {
-	m := newModel(Options{})
-	m.width, m.height = 80, 30
-	m.screen = screenConfirm
-	m.det = device.Detection{Platform: device.PlatformRockchipStock, Arch: "aarch64"}
-	m.authState = install.AuthState{Configured: true, Known: true}
-	m.passMode = passGenerate
-	m.generated = "generated-password-1234"
-	m.passwordReady = true
-	m.formIx = m.formRowIndex(rowJingle)
-
-	if got := strings.Count(m.View(), m.cat.buttonContinue); got != 1 {
-		t.Fatalf("options screen shows %d Continue labels, want only the action bar", got)
-	}
-	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown}); !m.buttonFocus {
-		t.Fatal("down from the last form row did not focus the action bar")
-	}
-	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenReview {
-		t.Fatalf("action-bar Continue landed on %v", m.screen)
-	}
-}
-
 func TestManualSSIDRejectsUnsafeValue(t *testing.T) {
 	m := newModel(Options{})
 	m.width, m.height = 100, 40
@@ -1703,13 +1623,17 @@ esac
 }
 
 func TestLegacyUpgradePromptsForRetainedPassword(t *testing.T) {
-	m := newModel(Options{})
-	m.width, m.height = 100, 40
-	m.migration = install.CredentialMigration{Needed: true, Configured: true, InstalledKnown: true, InstalledVersion: "1.0.0"}
-	m.authState = install.AuthState{Configured: true, Known: true}
-	m.passMode = passKeep
-	m.screen = screenReview
+	newMigrationReview := func() *model {
+		m := newModel(Options{})
+		m.width, m.height = 100, 40
+		m.migration = install.CredentialMigration{Needed: true, Configured: true, InstalledKnown: true, InstalledVersion: "1.0.0"}
+		m.authState = install.AuthState{Configured: true, Known: true}
+		m.passMode = passKeep
+		m.screen = screenReview
+		return m
+	}
 
+	m := newMigrationReview()
 	if _, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenKeptPassword || cmd != nil {
 		t.Fatalf("expected the retained-password screen, got %v (cmd %v)", m.screen, cmd)
 	}
@@ -1729,28 +1653,19 @@ func TestLegacyUpgradePromptsForRetainedPassword(t *testing.T) {
 	if m.screen != screenWorking || !m.busy || m.op != opDeploy {
 		t.Fatalf("deployment did not start: screen=%v busy=%v op=%v", m.screen, m.busy, m.op)
 	}
-}
 
-func TestRetryWithRetainedPasswordStartsDeployment(t *testing.T) {
-	m := newModel(Options{})
-	m.migration = install.CredentialMigration{Needed: true, Configured: true, InstalledKnown: true, InstalledVersion: "1.0.0"}
-	m.authState = install.AuthState{Configured: true, Known: true}
-	m.passMode = passKeep
-	m.retainedPass = "existing-Secret-123"
-	m.screen = screenReview
+	// Retry with an already-captured retained password starts immediately.
+	m = newMigrationReview()
+	m.retainedPass = secret
 	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenWorking {
 		t.Fatalf("a retry with the retained password did not start a deployment, screen=%v", m.screen)
 	}
-}
 
-func TestExplicitPasswordReplacementDoesNotPromptForRetained(t *testing.T) {
-	m := newModel(Options{})
-	m.migration = install.CredentialMigration{Needed: true, Configured: true, InstalledKnown: true, InstalledVersion: "1.0.0"}
-	m.authState = install.AuthState{Configured: true, Known: true}
+	// Explicit password replacement does not prompt for the retained password.
+	m = newMigrationReview()
 	m.passMode = passCustom
 	m.customPass.SetValue("new-Password-1234")
 	m.passwordReady = true
-	m.screen = screenReview
 	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenWorking {
 		t.Fatalf("an explicit replacement must not ask for the retained password, screen=%v", m.screen)
 	}
@@ -1774,18 +1689,6 @@ func TestPasswordReplacementDeferredOnConfiguredDevice(t *testing.T) {
 				t.Fatalf("deferPasswordReplacement = %v; want %v", got, tc.want)
 			}
 		})
-	}
-}
-
-func TestRejectedRetainedPasswordPromptsAgain(t *testing.T) {
-	m := newModel(Options{})
-	m.migration = install.CredentialMigration{Needed: true, Configured: true, InstalledKnown: true, InstalledVersion: "1.0.0"}
-	m.authState = install.AuthState{Configured: true, Known: true}
-	m.passMode = passKeep
-	m.retainedPass = ""
-	m.screen = screenReview
-	if _, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter}); m.screen != screenKeptPassword {
-		t.Fatalf("a rejected password must be entered again, screen=%v", m.screen)
 	}
 }
 
@@ -1913,27 +1816,6 @@ func TestWorkingStepperHidesLogByDefaultAndToggles(t *testing.T) {
 	}
 }
 
-func TestAddressListsADBDevicesAboveTCP(t *testing.T) {
-	m := newModel(Options{})
-	m.width, m.height = 100, 40
-	m.firmware = device.FirmwareStock
-	m.screen = screenAddress
-	m.adbDevices = []device.ADBDevice{
-		{Serial: "usb-one", State: device.ADBConnected, USB: true, TransportID: "1", Platform: "Capsule-14"},
-		{Serial: "192.168.1.50:5555", State: device.ADBConnected, Platform: "Capsule-15"},
-	}
-	m.addrRow = 0
-	view := m.View()
-	usb := strings.Index(view, "usb-one")
-	tcp := strings.Index(view, m.cat.adbUseTCP)
-	if usb < 0 || tcp < 0 || usb > tcp {
-		t.Fatalf("ADB list is not above TCP: usb=%d tcp=%d\n%s", usb, tcp, view)
-	}
-	if !strings.Contains(view, "Capsule-14") {
-		t.Fatal("verified platform is not shown in the device list")
-	}
-}
-
 func TestUnverifiedTransportCannotStartInstallation(t *testing.T) {
 	m := newModel(Options{})
 	m.width, m.height = 100, 40
@@ -1951,32 +1833,6 @@ func TestUnverifiedTransportCannotStartInstallation(t *testing.T) {
 	}
 }
 
-func TestMouseActivatesVisibleButton(t *testing.T) {
-	m := newModel(Options{})
-	m.width, m.height = 100, 40
-	m.screen = screenFirmware
-	m.firmwareIx = 0
-	_, spans := m.buttonLayout(m.frameWidth())
-	var continueSpan buttonSpan
-	for _, span := range spans {
-		if span.id == "continue" {
-			continueSpan = span
-		}
-	}
-	if continueSpan.end == 0 {
-		t.Fatal("continue button was not laid out")
-	}
-	_, _ = m.Update(tea.MouseMsg{
-		Action: tea.MouseActionPress,
-		Button: tea.MouseButtonLeft,
-		X:      continueSpan.start + 1,
-		Y:      m.height - 3,
-	})
-	if m.screen != screenAddress {
-		t.Fatalf("mouse click on Continue landed on %v", m.screen)
-	}
-}
-
 func TestConfirmContinueButtonDoesNotToggleTheSelectedRow(t *testing.T) {
 	m := newModel(Options{})
 	m.width, m.height = 100, 40
@@ -1986,17 +1842,7 @@ func TestConfirmContinueButtonDoesNotToggleTheSelectedRow(t *testing.T) {
 	m.passwordReady = true
 	m.formIx = 0
 	jingle := m.keepJingle
-	_, spans := m.buttonLayout(m.frameWidth())
-	var continueSpan buttonSpan
-	for _, span := range spans {
-		if span.id == "continue" {
-			continueSpan = span
-		}
-	}
-	if continueSpan.end == 0 {
-		t.Fatal("continue button was not laid out")
-	}
-	_, _ = m.Update(tea.MouseMsg{Action: tea.MouseActionPress, Button: tea.MouseButtonLeft, X: continueSpan.start + 1, Y: m.height - 3})
+	clickButton(t, m, "continue")
 	if m.screen != screenReview {
 		t.Fatalf("continue button landed on %v", m.screen)
 	}

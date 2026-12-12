@@ -9,35 +9,6 @@ import (
 	"testing"
 )
 
-func TestStartupCueRearmRestoresThePreviousMarker(t *testing.T) {
-	dataDir := t.TempDir()
-	marker := filepath.Join(dataDir, "startup-sound.played")
-	if err := os.WriteFile(marker, []byte("previous cue\n"), 0o640); err != nil {
-		t.Fatal(err)
-	}
-	d := &deployment{dataDir: dataDir, rearmStartupCue: true}
-	if err := d.rearmStartupCueMarker(); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(marker); !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("activation gate did not clear the marker: %v", err)
-	}
-	// The new daemon may have played the cue before a failed restart.
-	if err := os.WriteFile(marker, []byte("new cue\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := d.restoreStartupCue(); err != nil {
-		t.Fatal(err)
-	}
-	body, err := os.ReadFile(marker)
-	if err != nil || string(body) != "previous cue\n" {
-		t.Fatalf("restored marker = %q, %v", body, err)
-	}
-	if info, err := os.Stat(marker); err != nil || info.Mode().Perm() != 0o640 {
-		t.Fatalf("restored marker mode = %v, %v", info.Mode().Perm(), err)
-	}
-}
-
 func TestStartupCueRearmRestoresAbsence(t *testing.T) {
 	dataDir := t.TempDir()
 	marker := filepath.Join(dataDir, "startup-sound.played")
@@ -102,9 +73,11 @@ func TestDeployRollbackRestoresTheStartupMarker(t *testing.T) {
 	bundle := t.TempDir()
 	writeTestFile(t, bundle, daemonBinaryName, deployFakeScript, 0o755)
 	// The new hook fails only its restart, after activation and the marker
-	// rearm. The previous hook restarts cleanly for the rollback.
+	// rearm. Verify the marker was cleared before restart, write a new cue
+	// marker as a partially started daemon might, and fail so rollback restores
+	// the original marker content and mode.
 	writeTestFile(t, bundle, "boot/S99capsulad.sh",
-		"#!/bin/sh\n[ \"$1\" = restart ] && exit 1\nexit 0\n", 0o755)
+		"#!/bin/sh\nif [ \"$1\" = restart ]; then\n  [ ! -e \"$CAPSULAD_DATA_DIR/startup-sound.played\" ] || exit 2\n  printf 'new cue\\n' > \"$CAPSULAD_DATA_DIR/startup-sound.played\"\n  exit 1\nfi\nexit 0\n", 0o755)
 	writeTestFile(t, bundle, "boot/S99sysmon.sh", "#!/bin/sh\nexit 0\n", 0o755)
 	initScript := filepath.Join(t.TempDir(), bootHookName)
 	writeTestFile(t, filepath.Dir(initScript), bootHookName, "#!/bin/sh\nexit 0\n", 0o755)

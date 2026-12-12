@@ -116,7 +116,7 @@ func TestMCPStagedPackageUpload(t *testing.T) {
 	session := mcpInitialize(t, env, key)
 
 	isErr, result := callTool(t, env, key, session, "begin_upload", map[string]any{
-		"kind": "app", "filename": "staged-1.0.0.tar.gz",
+		"kind": "app", "filename": "staged-1.0.0.tar.gz", "confirmed_unattested_sha256": testUnattestedSHA,
 	})
 	if isErr {
 		t.Fatalf("begin_upload failed: %v", result)
@@ -146,9 +146,13 @@ func TestMCPStagedPackageUpload(t *testing.T) {
 	}
 	env.back.mu.Lock()
 	received := append([]byte(nil), env.back.installedArchive...)
+	confirmed := env.back.installConfirmedSHA
 	env.back.mu.Unlock()
 	if !bytes.Equal(received, archive) {
 		t.Fatalf("daemon received %d bytes, want %d", len(received), len(archive))
+	}
+	if confirmed != testUnattestedSHA {
+		t.Fatalf("daemon confirmation = %q, want %q", confirmed, testUnattestedSHA)
 	}
 }
 

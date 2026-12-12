@@ -51,7 +51,8 @@ func TestParseStations(t *testing.T) {
 		"bad line\n" +
 		"ftp://example.test/d.mp3\n" +
 		"Radio Paradise | https://example.test/c.mp3\n" +
-		"NameOnly | not-a-url\n"
+		"NameOnly | not-a-url\n" +
+		"A | B | https://example.test/pipe.mp3\n"
 	stations := ParseStations(text, nil)
 	if len(stations) != 3 {
 		t.Fatalf("stations = %d, want 3: %+v", len(stations), stations)
@@ -64,16 +65,6 @@ func TestParseStations(t *testing.T) {
 	}
 	if stations[2].Name != "Radio Paradise" || stations[2].URL != "https://example.test/c.mp3" {
 		t.Fatalf("named station = %+v", stations[2])
-	}
-}
-
-// A name containing a pipe is not part of the "Name | URL" contract: the
-// separator is the first pipe and everything after it must be the http(s) URL,
-// exactly as the original setting parser behaved. Such a line is skipped.
-func TestParseStationsRejectsPipeInName(t *testing.T) {
-	stations := ParseStations("A | B | https://example.test/c.mp3", nil)
-	if len(stations) != 0 {
-		t.Fatalf("stations = %+v, want none", stations)
 	}
 }
 
@@ -224,24 +215,6 @@ func TestStaleOwnWriteEchoDoesNotRevertNewerSelection(t *testing.T) {
 	a.mu.Unlock()
 	if number != 3 {
 		t.Fatalf("station reverted to %d, want the newer selection 3", number)
-	}
-}
-
-func TestExternalStationChangeStillApplies(t *testing.T) {
-	a := testApp(t)
-	a.mu.Lock()
-	a.stations = []Station{
-		{Name: "A", URL: "https://a.test/a.mp3"},
-		{Name: "B", URL: "https://b.test/b.mp3"},
-	}
-	a.stationNumber = 1
-	a.mu.Unlock()
-	a.HandleSettings(settingsChanged(12, map[string]string{"station": "2"}))
-	a.mu.Lock()
-	number := a.stationNumber
-	a.mu.Unlock()
-	if number != 2 {
-		t.Fatalf("external selection = %d, want 2", number)
 	}
 }
 
@@ -445,24 +418,6 @@ func TestDisplayWindowShowsStationThenReleasesBaseline(t *testing.T) {
 	}
 }
 
-func TestAlwaysDisplayKeepsStationNumberUntilStop(t *testing.T) {
-	start := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
-	a := testApp(t)
-	a.now = func() time.Time { return start }
-	a.alwaysDisplay = true
-	a.mu.Lock()
-	s := a.startSessionLocked(Station{Name: "A", URL: "https://a.test/a.mp3"}, "test")
-	a.mu.Unlock()
-	defer s.stop()
-
-	state := a.displayState()
-	for _, at := range []time.Time{start, start.Add(defaultDisplayWindow), start.Add(24 * time.Hour)} {
-		if !displayOutputFor(state, at).hold {
-			t.Fatalf("always display released at %v", at)
-		}
-	}
-}
-
 func TestToggleAlwaysDisplayDuringRunUsesTuningDeadline(t *testing.T) {
 	start := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 	a := testApp(t)
@@ -568,26 +523,6 @@ func TestLateErrorDoesNotReacquireReleasedDisplay(t *testing.T) {
 	case <-a.exitCh:
 	case <-time.After(time.Second):
 		t.Fatal("a late error did not end the run")
-	}
-}
-
-func TestStopReleasesDisplayOwnership(t *testing.T) {
-	start := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
-	a := testApp(t)
-	a.now = func() time.Time { return start }
-	a.alwaysDisplay = true
-	a.mu.Lock()
-	s := a.startSessionLocked(Station{Name: "A", URL: "https://a.test/a.mp3"}, "test")
-	a.mu.Unlock()
-	defer s.stop()
-
-	a.stop("stop")
-	state := a.displayState()
-	if state.phase != PhaseStopped || !state.displayUntil.IsZero() {
-		t.Fatalf("stop state = %+v", state)
-	}
-	if displayOutputFor(state, start).hold {
-		t.Fatal("stopped radio kept display ownership")
 	}
 }
 
@@ -802,20 +737,17 @@ func (h *fakeDisplayHost) capture(context.Context, string) (captureSink, error) 
 	return c, nil
 }
 
-func TestDisplayLoopReleasesWithoutSendingBlankFrame(t *testing.T) {
-	a := testApp(t)
+func startFakeDisplaySession(t *testing.T, a *App) (*fakeDisplayHost, *fakePresentation, *fakeCapture) {
+	t.Helper()
 	host := newFakeDisplayHost()
 	a.display = host
-	// The initial acquisition must never race a short deadline under suite
-	// load. Expiry is triggered explicitly once the presentation and its
-	// dependent capture are known to be selected.
 	a.displayWindow = time.Hour
 	go a.displayLoop()
 
 	a.mu.Lock()
 	s := a.startSessionLocked(Station{Name: "A", URL: "https://a.test/a.mp3"}, "test")
 	a.mu.Unlock()
-	defer s.stop()
+	t.Cleanup(s.stop)
 	a.requestDraw()
 
 	var presentation *fakePresentation
@@ -835,53 +767,88 @@ func TestDisplayLoopReleasesWithoutSendingBlankFrame(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("display loop did not publish the station frame")
 	}
-	select {
-	case <-capture.Done():
-		t.Fatal("capture was released while the display window was open")
-	default:
-	}
+	return host, presentation, capture
+}
 
-	// Controlled expiry: the tuning deadline is now in the past, and the draw
-	// wakes the loop so it re-evaluates without waiting on a wall-clock timer.
-	a.mu.Lock()
-	a.displayUntil = time.Now().Add(-time.Second)
-	a.mu.Unlock()
-	a.requestDraw()
-
-	select {
-	case <-presentation.closedC:
-	case <-time.After(2 * time.Second):
-		t.Fatal("display loop did not release the presentation after the window")
-	}
-	select {
-	case <-capture.closedC:
-	case <-time.After(2 * time.Second):
-		t.Fatal("display loop did not release the dependent capture")
-	}
-
-	// Releasing the overlay must drop the dependent capture first, then the
-	// presentation; a presentation left without its capture would keep the
-	// display routed to the radio instead of restoring the baseline.
-	if events := host.log.snapshot(); len(events) != 2 || events[0] != "capture" || events[1] != "presentation" {
-		t.Fatalf("release order = %v, want [capture presentation]", events)
-	}
-
-	frames, closed := presentation.snapshot()
-	if !closed {
-		t.Fatal("presentation was not closed")
-	}
-	for _, frame := range frames {
-		if len(frame.cells) == 0 || frame.colon {
-			t.Fatalf("display frame = %+v, want a station frame and never a blank/colon frame", frame)
+// Releasing an overlay (whether by tuning-window expiry or run exit) must drop
+// the dependent capture before the presentation and never publish a blank frame.
+func TestDisplayLoopReleaseOrder(t *testing.T) {
+	t.Run("window-expiry", func(t *testing.T) {
+		a := testApp(t)
+		host, presentation, capture := startFakeDisplaySession(t, a)
+		select {
+		case <-capture.Done():
+			t.Fatal("capture was released while the display window was open")
+		default:
 		}
-	}
 
-	a.cancel()
-	select {
-	case <-a.displayDone:
-	case <-time.After(2 * time.Second):
-		t.Fatal("display loop did not stop")
-	}
+		// Controlled expiry: the tuning deadline is now in the past, and the
+		// draw wakes the loop so it re-evaluates without a wall-clock timer.
+		a.mu.Lock()
+		a.displayUntil = time.Now().Add(-time.Second)
+		a.mu.Unlock()
+		a.requestDraw()
+
+		select {
+		case <-presentation.closedC:
+		case <-time.After(2 * time.Second):
+			t.Fatal("display loop did not release the presentation after the window")
+		}
+		select {
+		case <-capture.closedC:
+		case <-time.After(2 * time.Second):
+			t.Fatal("display loop did not release the dependent capture")
+		}
+
+		if events := host.log.snapshot(); len(events) != 2 || events[0] != "capture" || events[1] != "presentation" {
+			t.Fatalf("release order = %v, want [capture presentation]", events)
+		}
+		frames, closed := presentation.snapshot()
+		if !closed {
+			t.Fatal("presentation was not closed")
+		}
+		for _, frame := range frames {
+			if len(frame.cells) == 0 || frame.colon {
+				t.Fatalf("display frame = %+v, want a station frame and never a blank/colon frame", frame)
+			}
+		}
+
+		a.cancel()
+		select {
+		case <-a.displayDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("display loop did not stop")
+		}
+	})
+
+	t.Run("run-exit", func(t *testing.T) {
+		a := testApp(t)
+		host, presentation, capture := startFakeDisplaySession(t, a)
+
+		a.stop("stop")
+		select {
+		case <-a.exitCh:
+		case <-time.After(time.Second):
+			t.Fatal("stop did not signal the exit")
+		}
+		a.Close()
+		select {
+		case <-a.displayDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("display loop did not stop")
+		}
+		if events := host.log.snapshot(); len(events) != 2 || events[0] != "capture" || events[1] != "presentation" {
+			t.Fatalf("release order = %v, want [capture presentation]", events)
+		}
+		if _, closed := presentation.snapshot(); !closed {
+			t.Fatal("presentation was not closed on run exit")
+		}
+		select {
+		case <-capture.closedC:
+		default:
+			t.Fatal("capture was not closed on run exit")
+		}
+	})
 }
 
 func TestDisplayLoopTogglesOffDuringActiveRun(t *testing.T) {
@@ -1021,39 +988,54 @@ func TestPauseShowsBarsThenExits(t *testing.T) {
 	}
 }
 
-// Resume cancels the armed pause expiry through the same session transition
-// a Play uses; the old timer must not end the newer stream.
-func TestResumeCancelsPauseExpiry(t *testing.T) {
-	a := testApp(t)
-	a.pauseWindow = 150 * time.Millisecond
+// Resume cancels an armed pause or playback-stop hold through the same session
+// transition a Play uses; the old timer must not end the newer stream.
+func TestResumeCancelsHold(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		action string
+	}{
+		{"pause", "pause"},
+		{"stop", "stop"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := testApp(t)
+			a.pauseWindow = 150 * time.Millisecond
 
-	a.mu.Lock()
-	s := a.startSessionLocked(Station{Name: "A", URL: "https://a.test/a.mp3"}, "test")
-	a.mu.Unlock()
-	a.pause()
-	s.stop()
+			a.mu.Lock()
+			s := a.startSessionLocked(Station{Name: "A", URL: "https://a.test/a.mp3"}, "test")
+			a.mu.Unlock()
+			if ok, detail := a.Control(tc.action); !ok {
+				t.Fatalf("%s was refused: %s", tc.action, detail)
+			}
+			s.stop()
 
-	time.Sleep(20 * time.Millisecond)
-	a.mu.Lock()
-	resumed := a.startSessionLocked(Station{Name: "A", URL: "https://a.test/a.mp3"}, "resume")
-	exitAt := a.exitAt
-	a.mu.Unlock()
-	defer resumed.stop()
+			time.Sleep(20 * time.Millisecond)
+			a.mu.Lock()
+			resumed := a.startSessionLocked(Station{Name: "A", URL: "https://a.test/a.mp3"}, "resume")
+			exitAt, halted := a.exitAt, a.halted
+			a.mu.Unlock()
+			defer resumed.stop()
 
-	if !exitAt.IsZero() {
-		t.Fatalf("resume left an expiry armed at %v", exitAt)
-	}
-	time.Sleep(200 * time.Millisecond)
-	select {
-	case <-a.exitCh:
-		t.Fatal("the paused expiry ended the resumed run")
-	default:
-	}
-	a.mu.Lock()
-	phase, current := a.phase, a.session
-	a.mu.Unlock()
-	if phase != PhaseBuffering || current != resumed {
-		t.Fatalf("resumed state = phase %v session %p, want buffering/%p", phase, current, resumed)
+			if !exitAt.IsZero() || halted {
+				t.Fatalf("resume left hold armed: exitAt=%v halted=%t", exitAt, halted)
+			}
+			time.Sleep(200 * time.Millisecond)
+			select {
+			case <-a.exitCh:
+				t.Fatalf("the %s hold ended the resumed run", tc.name)
+			default:
+			}
+			a.mu.Lock()
+			phase, current := a.phase, a.session
+			a.mu.Unlock()
+			if phase != PhaseBuffering || current != resumed {
+				t.Fatalf("resumed state = phase %v session %p, want buffering/%p", phase, current, resumed)
+			}
+			if status := a.mediaStatus(); status["playbackState"] != "PLAYBACK_BUFFERING" {
+				t.Fatalf("resumed playbackState = %v", status["playbackState"])
+			}
+		})
 	}
 }
 
@@ -1080,40 +1062,6 @@ func TestExitTimerUsesRemainingHoldAfterWake(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > 800*time.Millisecond {
 		t.Fatalf("late wake restarted the full hold: exit after %v, want about %v", elapsed, a.pauseWindow)
-	}
-}
-
-// Resume during a playback Stop hold clears the halt marker, cancels the
-// armed expiry, and reports a fresh buffering session.
-func TestResumeCancelsStopHold(t *testing.T) {
-	a := testApp(t)
-	a.pauseWindow = 200 * time.Millisecond
-
-	a.mu.Lock()
-	s := a.startSessionLocked(Station{Name: "A", URL: "https://a.test/a.mp3"}, "test")
-	a.mu.Unlock()
-	if ok, _ := a.Control("stop"); !ok {
-		t.Fatal("stop was refused")
-	}
-	s.stop()
-	time.Sleep(20 * time.Millisecond)
-
-	a.mu.Lock()
-	resumed := a.startSessionLocked(Station{Name: "A", URL: "https://a.test/a.mp3"}, "resume")
-	exitAt, halted := a.exitAt, a.halted
-	a.mu.Unlock()
-	defer resumed.stop()
-	if !exitAt.IsZero() || halted {
-		t.Fatalf("resume left stop hold: exitAt=%v halted=%t", exitAt, halted)
-	}
-	time.Sleep(250 * time.Millisecond)
-	select {
-	case <-a.exitCh:
-		t.Fatal("the stop hold ended the resumed run")
-	default:
-	}
-	if status := a.mediaStatus(); status["playbackState"] != "PLAYBACK_BUFFERING" {
-		t.Fatalf("resumed playbackState = %v", status["playbackState"])
 	}
 }
 
@@ -1466,64 +1414,6 @@ func TestTerminalErrorExitsWhenItsWindowEnds(t *testing.T) {
 	})
 }
 
-// The terminal exit path releases the dependent capture before the
-// presentation, so the selected baseline returns and no blank frame is sent.
-func TestExitReleasesPresentationAndCapture(t *testing.T) {
-	a := testApp(t)
-	host := newFakeDisplayHost()
-	a.display = host
-	a.displayWindow = time.Hour
-	go a.displayLoop()
-
-	a.mu.Lock()
-	s := a.startSessionLocked(Station{Name: "A", URL: "https://a.test/a.mp3"}, "test")
-	a.mu.Unlock()
-	defer s.stop()
-	a.requestDraw()
-
-	var presentation *fakePresentation
-	select {
-	case presentation = <-host.opened:
-	case <-time.After(2 * time.Second):
-		t.Fatal("display loop did not open a presentation")
-	}
-	var capture *fakeCapture
-	select {
-	case capture = <-host.captured:
-	case <-time.After(2 * time.Second):
-		t.Fatal("display loop did not acquire the dependent capture")
-	}
-	select {
-	case <-presentation.frame:
-	case <-time.After(2 * time.Second):
-		t.Fatal("display loop did not publish a frame")
-	}
-
-	a.stop("stop")
-	select {
-	case <-a.exitCh:
-	case <-time.After(time.Second):
-		t.Fatal("stop did not signal the exit")
-	}
-	a.Close()
-	select {
-	case <-a.displayDone:
-	case <-time.After(2 * time.Second):
-		t.Fatal("display loop did not stop")
-	}
-	if events := host.log.snapshot(); len(events) != 2 || events[0] != "capture" || events[1] != "presentation" {
-		t.Fatalf("release order = %v, want [capture presentation]", events)
-	}
-	if _, closed := presentation.snapshot(); !closed {
-		t.Fatal("presentation was not closed on run exit")
-	}
-	select {
-	case <-capture.closedC:
-	default:
-		t.Fatal("capture was not closed on run exit")
-	}
-}
-
 // An accepted next/previous selection must survive an immediate Dismiss.
 // Close cancels the app context (which aborts the asynchronous write that was
 // already in flight), releases the outputs, and then flushes the newest
@@ -1743,90 +1633,91 @@ func TestUnsettledWriteSnapshotCannotClearSelection(t *testing.T) {
 	}
 }
 
-// The shutdown flush is bounded: an unresponsive configuration service must
-// not hold the process after its audio and display are already released.
+// The shutdown flush is bounded across every blocking path: hanging writes,
+// hanging revision reconciliation, and an in-flight write that ignores
+// cancellation.
 func TestFlushSelectionIsBounded(t *testing.T) {
-	a := testApp(t)
-	a.mu.Lock()
-	a.stationNumber = 2
-	a.persistedStation = 1
-	a.settingsRevision = 1
-	a.selectionDirty = true
-	a.mu.Unlock()
-	a.updateStationFn = func(ctx context.Context, _ int, _ uint64) (uint64, error) {
-		<-ctx.Done()
-		return 0, ctx.Err()
+	newDirtyApp := func(t *testing.T, station, persisted int, rev uint64) *App {
+		t.Helper()
+		a := testApp(t)
+		a.mu.Lock()
+		a.stationNumber = station
+		a.persistedStation = persisted
+		a.settingsRevision = rev
+		a.selectionDirty = true
+		a.mu.Unlock()
+		return a
 	}
 
-	start := time.Now()
-	a.flushSelection(40 * time.Millisecond)
-	if elapsed := time.Since(start); elapsed > time.Second {
-		t.Fatalf("bounded flush took %v", elapsed)
-	}
-}
+	t.Run("hanging-write", func(t *testing.T) {
+		a := newDirtyApp(t, 2, 1, 1)
+		a.updateStationFn = func(ctx context.Context, _ int, _ uint64) (uint64, error) {
+			<-ctx.Done()
+			return 0, ctx.Err()
+		}
+		start := time.Now()
+		a.flushSelection(40 * time.Millisecond)
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("bounded flush took %v", elapsed)
+		}
+	})
 
-// Reconciliation after a stale revision must stay inside the flush deadline
-// even when the configuration service never answers the refresh read.
-func TestFlushSelectionReconcileIsBounded(t *testing.T) {
-	a := testApp(t)
-	a.mu.Lock()
-	a.stationNumber = 1
-	a.persistedStation = 0
-	a.settingsRevision = 4
-	a.selectionDirty = true
-	a.mu.Unlock()
+	t.Run("hanging-reconcile", func(t *testing.T) {
+		a := newDirtyApp(t, 1, 0, 4)
+		a.updateStationFn = func(context.Context, int, uint64) (uint64, error) {
+			return 0, fmt.Errorf("app settings revision 4 is stale (current 5)")
+		}
+		reconciled := make(chan struct{}, 1)
+		a.readRevisionFn = func(ctx context.Context) (uint64, bool) {
+			reconciled <- struct{}{}
+			<-ctx.Done()
+			return 0, false
+		}
+		start := time.Now()
+		a.flushSelection(50 * time.Millisecond)
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("bounded reconcile took %v", elapsed)
+		}
+		select {
+		case <-reconciled:
+		default:
+			t.Fatal("the stale write did not trigger a revision reconcile")
+		}
+	})
 
-	a.updateStationFn = func(context.Context, int, uint64) (uint64, error) {
-		return 0, fmt.Errorf("app settings revision 4 is stale (current 5)")
-	}
-	reconciled := make(chan struct{}, 1)
-	a.readRevisionFn = func(ctx context.Context) (uint64, bool) {
-		reconciled <- struct{}{}
-		<-ctx.Done()
-		return 0, false
-	}
+	t.Run("stuck-async-write", func(t *testing.T) {
+		a := newDirtyApp(t, 2, 1, 1)
+		started := make(chan struct{})
+		release := make(chan struct{})
+		a.updateStationFn = func(context.Context, int, uint64) (uint64, error) {
+			close(started)
+			<-release
+			return 0, nil
+		}
+		go a.persistSelection()
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("the asynchronous settings write did not start")
+		}
+		start := time.Now()
+		a.flushSelection(40 * time.Millisecond)
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("flush waited %v for a stuck write", elapsed)
+		}
+		close(release)
+	})
 
-	start := time.Now()
-	a.flushSelection(50 * time.Millisecond)
-	if elapsed := time.Since(start); elapsed > time.Second {
-		t.Fatalf("bounded reconcile took %v", elapsed)
-	}
-	select {
-	case <-reconciled:
-	default:
-		t.Fatal("the stale write did not trigger a revision reconcile")
-	}
-}
-
-// A write that ignores cancellation must not hold the flush past its own
-// deadline: the gate is bail-able, unlike a mutex.
-func TestFlushSelectionDoesNotWaitForStuckWrite(t *testing.T) {
-	a := testApp(t)
-	a.mu.Lock()
-	a.stationNumber = 2
-	a.persistedStation = 1
-	a.settingsRevision = 1
-	a.selectionDirty = true
-	a.mu.Unlock()
-	started := make(chan struct{})
-	release := make(chan struct{})
-	a.updateStationFn = func(context.Context, int, uint64) (uint64, error) {
-		close(started)
-		<-release
-		return 0, nil
-	}
-	go a.persistSelection()
-	select {
-	case <-started:
-	case <-time.After(2 * time.Second):
-		t.Fatal("the asynchronous settings write did not start")
-	}
-	start := time.Now()
-	a.flushSelection(40 * time.Millisecond)
-	if elapsed := time.Since(start); elapsed > time.Second {
-		t.Fatalf("flush waited %v for a stuck write", elapsed)
-	}
-	close(release)
+	t.Run("already-cancelled", func(t *testing.T) {
+		a := newDirtyApp(t, 2, 1, 1)
+		a.updateStationFn = func(context.Context, int, uint64) (uint64, error) {
+			t.Fatal("cancelled context must not issue a settings write")
+			return 0, nil
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		a.persistSelectionLocked(ctx)
+	})
 }
 
 // A bare launch of an already-idle run is a user asking for the radio to be

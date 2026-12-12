@@ -34,12 +34,10 @@ func TestHoldReleaseFollowsActivation(t *testing.T) {
 	default:
 		t.Fatal("matching release lost")
 	}
-}
 
-func TestSummonDoesNotWaitForRelease(t *testing.T) {
-	a := New(context.Background(), capsulad.Env{}, nil, log.New(io.Discard, "", 0))
-	a.onActivation(&capsulad.Activation{ID: "one", Origin: capsulad.ActivationOriginTouch})
-	if item := <-a.activations; item.release != nil {
+	// Non-hold summon does not allocate or wait on a release channel.
+	a.onActivation(&capsulad.Activation{ID: "two", Origin: capsulad.ActivationOriginTouch})
+	if summon := <-a.activations; summon.release != nil {
 		t.Fatal("summon incorrectly holds input")
 	}
 }

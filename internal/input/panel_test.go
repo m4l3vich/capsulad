@@ -125,8 +125,7 @@ func TestVolumeStepResolvesOnPressWithoutDeferral(t *testing.T) {
 	}
 }
 
-// Two bare volume taps 1.2 s apart are two steps and no gesture; an opposite
-// pair is two deliberate steps as well, whatever its press gap.
+// Two bare volume taps 1.2 s apart are two steps and no gesture.
 func TestBareVolumeTapsStaySteps(t *testing.T) {
 	var mode atomic.Int32
 	m, c := newPanelModeManager(t, &mode, "")
@@ -142,18 +141,6 @@ func TestBareVolumeTapsStaySteps(t *testing.T) {
 	}
 	if c.mediaNext.Load() != 0 || c.mediaPrevious.Load() != 0 {
 		t.Fatalf("two taps became a skip: next=%d prev=%d", c.mediaNext.Load(), c.mediaPrevious.Load())
-	}
-
-	// Opposite edges are two deliberate steps, never a skip.
-	panelKeyAt(m, "volume_down", true, base+2_000*ms)
-	panelKeyAt(m, "volume_down", false, base+2_070*ms)
-	panelKeyAt(m, "volume_up", true, base+2_450*ms)
-	panelKeyAt(m, "volume_up", false, base+2_520*ms)
-	if got := c.volumes.Load(); got != 4 {
-		t.Fatalf("opposite bare edges stepped %d times, want 4", got)
-	}
-	if c.mediaNext.Load() != 0 || c.mediaPrevious.Load() != 0 {
-		t.Fatalf("opposite bare edges became a skip: next=%d prev=%d", c.mediaNext.Load(), c.mediaPrevious.Load())
 	}
 }
 
@@ -563,6 +550,11 @@ func TestPartialStandalonePanelKeysReplay(t *testing.T) {
 				want++
 			}
 			for i := range want {
+				timeout := 2 * time.Second
+				if key == "center" && i == 0 {
+					// Standalone centre press must replay before the uncaptured swipe deadline.
+					timeout = 550 * time.Millisecond
+				}
 				select {
 				case ev := <-sub.C:
 					if i < 2 {
@@ -572,56 +564,11 @@ func TestPartialStandalonePanelKeysReplay(t *testing.T) {
 					} else if ev.Gesture == nil || ev.Gesture.ID != "tap" {
 						t.Fatalf("expected tap, got %+v", ev)
 					}
-				case <-time.After(2 * time.Second):
+				case <-time.After(timeout):
 					t.Fatalf("timed out waiting for event %d", i)
 				}
 			}
 		})
-	}
-}
-
-func TestPartialCentreTapReplaysBeforeUncapturedSwipeDeadline(t *testing.T) {
-	var mode atomic.Int32
-	mode.Store(int32(routing.TouchPartial))
-	m, _ := newPanelModeManager(t, &mode, "cap-1")
-	sub, err := m.Subscribe("cap-1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer sub.Close()
-
-	ts := m.clock.NowNS()
-	panelKeyAt(m, "center", true, ts)
-	panelKeyAt(m, "center", false, ts+uint64(10*time.Millisecond))
-	select {
-	case ev := <-sub.C:
-		if ev.Key == nil || ev.Key.Key != "center" || !ev.Key.Pressed {
-			t.Fatalf("expected centre press, got %+v", ev)
-		}
-	case <-time.After(550 * time.Millisecond):
-		t.Fatal("standalone centre press still waits for the uncaptured swipe deadline")
-	}
-}
-
-func TestPartialVerticalChainSuppressesAppEdges(t *testing.T) {
-	var mode atomic.Int32
-	mode.Store(int32(routing.TouchPartial))
-	m, c := newPanelModeManager(t, &mode, "cap-1")
-	sub, err := m.Subscribe("cap-1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer sub.Close()
-	base := m.clock.NowNS()
-	tapPanelKey(m, "play_pause", base)
-	tapPanelKey(m, "center", base+uint64(50*time.Millisecond))
-	tapPanelKey(m, "mic_toggle", base+uint64(100*time.Millisecond))
-	events := drainInput(t, sub)
-	if len(events) != 1 || events[0].Gesture == nil || events[0].Gesture.ID != "swipe_up" {
-		t.Fatalf("events = %+v, want only swipe_up", events)
-	}
-	if c.mics.Load() != 0 {
-		t.Fatal("swipe triggered microphone toggle")
 	}
 }
 

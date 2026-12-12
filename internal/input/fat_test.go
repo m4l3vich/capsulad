@@ -282,51 +282,42 @@ func TestFatPartialHoldStartsAtThreshold(t *testing.T) {
 	}
 }
 
-func TestFatCentreHoldActivatesDuringHoldAndReleases(t *testing.T) {
-	var mode atomic.Int32
-	mode.Store(int32(routing.TouchNone))
-	var activations, releases, toggles atomic.Int32
-	m, _ := newFatManagerWithoutSubscription(t, &mode, Handlers{
-		Activation:  func(origin string) { activations.Add(1) },
-		Release:     func() { releases.Add(1) },
-		HoldToTalk:  func() bool { return true },
-		MediaToggle: func() { toggles.Add(1) },
-	})
-	m.Handle(backend.InputEvent{Report: &backend.RawReport{Contacts: []backend.Contact{{ID: 1, X: 0.5, Y: 0.5, Touching: true}}}})
-	waitFat(t, holdThreshold+400*time.Millisecond, "activation during the hold", func() bool {
-		return activations.Load() == 1
-	})
-	if releases.Load() != 0 {
-		t.Fatalf("release fired before the lift: %d", releases.Load())
-	}
-	m.Handle(backend.InputEvent{Report: &backend.RawReport{Contacts: []backend.Contact{{ID: 1, X: 0.5, Y: 0.5}}}})
-	waitFat(t, time.Second, "hold-to-talk release", func() bool { return releases.Load() == 1 })
-	time.Sleep(50 * time.Millisecond)
-	if activations.Load() != 1 || releases.Load() != 1 || toggles.Load() != 0 {
-		t.Fatalf("hold outcome activation=%d release=%d media=%d",
-			activations.Load(), releases.Load(), toggles.Load())
-	}
-}
-
-func TestFatCentreHoldInHoldToSummonLeavesTurnOpen(t *testing.T) {
-	var mode atomic.Int32
-	mode.Store(int32(routing.TouchNone))
-	var activations, releases, toggles atomic.Int32
-	m, _ := newFatManagerWithoutSubscription(t, &mode, Handlers{
-		Activation:  func(string) { activations.Add(1) },
-		Release:     func() { releases.Add(1) },
-		HoldToTalk:  func() bool { return false },
-		MediaToggle: func() { toggles.Add(1) },
-	})
-	m.Handle(backend.InputEvent{Report: &backend.RawReport{Contacts: []backend.Contact{{ID: 1, X: 0.5, Y: 0.5, Touching: true}}}})
-	waitFat(t, holdThreshold+400*time.Millisecond, "activation during the hold", func() bool {
-		return activations.Load() == 1
-	})
-	m.Handle(backend.InputEvent{Report: &backend.RawReport{Contacts: []backend.Contact{{ID: 1, X: 0.5, Y: 0.5}}}})
-	time.Sleep(50 * time.Millisecond)
-	if activations.Load() != 1 || releases.Load() != 0 || toggles.Load() != 0 {
-		t.Fatalf("hold-to-summon activation=%d release=%d media=%d",
-			activations.Load(), releases.Load(), toggles.Load())
+func TestFatCentreHold(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		holdToTalk   bool
+		wantReleases int32
+	}{
+		{"hold to talk", true, 1},
+		{"hold to summon", false, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mode atomic.Int32
+			mode.Store(int32(routing.TouchNone))
+			var activations, releases, toggles atomic.Int32
+			m, _ := newFatManagerWithoutSubscription(t, &mode, Handlers{
+				Activation:  func(origin string) { activations.Add(1) },
+				Release:     func() { releases.Add(1) },
+				HoldToTalk:  func() bool { return tc.holdToTalk },
+				MediaToggle: func() { toggles.Add(1) },
+			})
+			m.Handle(backend.InputEvent{Report: &backend.RawReport{Contacts: []backend.Contact{{ID: 1, X: 0.5, Y: 0.5, Touching: true}}}})
+			waitFat(t, holdThreshold+400*time.Millisecond, "activation during the hold", func() bool {
+				return activations.Load() == 1
+			})
+			if releases.Load() != 0 {
+				t.Fatalf("release fired before the lift: %d", releases.Load())
+			}
+			m.Handle(backend.InputEvent{Report: &backend.RawReport{Contacts: []backend.Contact{{ID: 1, X: 0.5, Y: 0.5}}}})
+			if tc.wantReleases > 0 {
+				waitFat(t, time.Second, "hold-to-talk release", func() bool { return releases.Load() == tc.wantReleases })
+			}
+			time.Sleep(50 * time.Millisecond)
+			if activations.Load() != 1 || releases.Load() != tc.wantReleases || toggles.Load() != 0 {
+				t.Fatalf("hold outcome activation=%d release=%d media=%d",
+					activations.Load(), releases.Load(), toggles.Load())
+			}
+		})
 	}
 }
 

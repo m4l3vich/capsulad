@@ -93,137 +93,109 @@ func check(t *testing.T, what string, got, want any) {
 	}
 }
 
-func TestParseSync(t *testing.T) {
-	b := mustHex(t, syncHex)
-	if len(b) != 44 {
-		t.Fatalf("fixture is %d octets, want 44", len(b))
-	}
-	m, err := ptp.Parse(b)
-	if err != nil {
-		t.Fatalf("Parse: %v", err)
-	}
-	check(t, "Type", m.Header.Type, ptp.MsgSync)
-	check(t, "Version", m.Header.Version, uint8(2))
-	check(t, "Domain", m.Header.Domain, uint8(0))
-	check(t, "Flags", m.Header.Flags, uint16(0x0208))
-	check(t, "CorrectionNanos", m.Header.CorrectionNanos, int64(0))
-	check(t, "SourceClockID", m.Header.SourceClockID, [8]byte{0x00, 0x11, 0x22, 0xFF, 0xFE, 0x33, 0x44, 0x55})
-	check(t, "SourcePort", m.Header.SourcePort, uint16(1))
-	check(t, "SequenceID", m.Header.SequenceID, uint16(0x1234))
-	check(t, "Control", m.Header.Control, uint8(0))
-	check(t, "LogInterval", m.Header.LogInterval, int8(-3))
-	check(t, "OriginTimestamp", m.OriginTimestamp, ptp.Timestamp{})
-	check(t, "HasOrigin", m.HasOrigin, true)
-	check(t, "HasReceive", m.HasReceive, false)
-	check(t, "HasGrandmaster", m.HasGrandmaster, false)
-	if !bytes.Equal(m.Raw, b) {
-		t.Errorf("Raw = %X, want the packet", m.Raw)
-	}
-}
-
-func TestParseFollowUp(t *testing.T) {
-	b := mustHex(t, followUpHex)
-	if len(b) != 76 {
-		t.Fatalf("fixture is %d octets, want 76", len(b))
-	}
-	m, err := ptp.Parse(b)
-	if err != nil {
-		t.Fatalf("Parse: %v", err)
-	}
-	check(t, "Type", m.Header.Type, ptp.MsgFollowUp)
-	check(t, "Version", m.Header.Version, uint8(2))
-	check(t, "Flags", m.Header.Flags, uint16(0x0208))
-	// 0x0000000003E80000 scaled nanoseconds = 1000 ns.
-	check(t, "CorrectionNanos", m.Header.CorrectionNanos, int64(1000))
-	check(t, "SourcePort", m.Header.SourcePort, uint16(1))
-	check(t, "SequenceID", m.Header.SequenceID, uint16(0x1234))
-	check(t, "Control", m.Header.Control, uint8(2))
-	check(t, "LogInterval", m.Header.LogInterval, int8(-3))
-	check(t, "OriginTimestamp", m.OriginTimestamp, ptp.Timestamp{Seconds: 1_000_000_000, Nanos: 123_456_789})
-	check(t, "HasOrigin", m.HasOrigin, true)
-}
-
-func TestParseAnnounce(t *testing.T) {
-	b := mustHex(t, announceHex)
-	if len(b) != 64 {
-		t.Fatalf("fixture is %d octets, want 64", len(b))
-	}
-	m, err := ptp.Parse(b)
-	if err != nil {
-		t.Fatalf("Parse: %v", err)
-	}
-	check(t, "Type", m.Header.Type, ptp.MsgAnnounce)
-	check(t, "Version", m.Header.Version, uint8(2))
-	check(t, "Domain", m.Header.Domain, uint8(0))
-	check(t, "Flags", m.Header.Flags, uint16(0x0008))
-	check(t, "SourceClockID", m.Header.SourceClockID, [8]byte{0x00, 0x11, 0x22, 0xFF, 0xFE, 0x33, 0x44, 0x55})
-	check(t, "SourcePort", m.Header.SourcePort, uint16(1))
-	check(t, "SequenceID", m.Header.SequenceID, uint16(1))
-	check(t, "Control", m.Header.Control, uint8(5))
-	check(t, "LogInterval", m.Header.LogInterval, int8(0))
-	check(t, "OriginTimestamp", m.OriginTimestamp, ptp.Timestamp{Seconds: 1_000_000_000, Nanos: 123_456_789})
-	// currentUtcOffset sits right after the origin timestamp; the grandmaster
-	// identity sits at body offset 19, past priority1/clockQuality/priority2.
-	check(t, "UTCOffset", m.UTCOffset, int16(37))
-	check(t, "GrandmasterID", m.GrandmasterID, [8]byte{0x00, 0x11, 0x22, 0xFF, 0xFE, 0x33, 0x44, 0x55})
-	check(t, "HasGrandmaster", m.HasGrandmaster, true)
-}
-
-func TestParseDelayReq(t *testing.T) {
-	b := mustHex(t, delayReqHex)
-	if len(b) != 44 {
-		t.Fatalf("fixture is %d octets, want 44", len(b))
-	}
-	m, err := ptp.Parse(b)
-	if err != nil {
-		t.Fatalf("Parse: %v", err)
-	}
-	check(t, "Type", m.Header.Type, ptp.MsgDelayReq)
-	check(t, "Version", m.Header.Version, uint8(2))
-	check(t, "Flags", m.Header.Flags, uint16(0))
-	check(t, "SequenceID", m.Header.SequenceID, uint16(7))
-	check(t, "Control", m.Header.Control, uint8(1))
-	check(t, "LogInterval", m.Header.LogInterval, int8(0x7F))
-	check(t, "OriginTimestamp", m.OriginTimestamp, ptp.Timestamp{})
-	check(t, "HasOrigin", m.HasOrigin, true)
-}
-
-func TestParseDelayResp(t *testing.T) {
-	b := mustHex(t, delayRespHex)
-	if len(b) != 54 {
-		t.Fatalf("fixture is %d octets, want 54", len(b))
-	}
-	m, err := ptp.Parse(b)
-	if err != nil {
-		t.Fatalf("Parse: %v", err)
-	}
-	check(t, "Type", m.Header.Type, ptp.MsgDelayResp)
-	check(t, "SequenceID", m.Header.SequenceID, uint16(7))
-	check(t, "Control", m.Header.Control, uint8(3))
-	check(t, "ReceiveTimestamp", m.ReceiveTimestamp, ptp.Timestamp{Seconds: 1_000_000_001, Nanos: 123_456_789})
-	check(t, "HasReceive", m.HasReceive, true)
-	check(t, "RequestingClockID", m.RequestingClockID, [8]byte{0x00, 0x22, 0x33, 0xFF, 0xFE, 0x44, 0x55, 0x66})
-	check(t, "RequestingPort", m.RequestingPort, uint16(1))
-}
-
-// TestMarshalRoundTrip encodes every fixture again and requires the result to be
-// byte for byte the packet that was parsed. The Follow_Up and Announce fixtures
-// carry octets this package does not model (the Follow_Up Information TLV, the
-// announce priorities and quality) so this also pins down that they survive.
-func TestMarshalRoundTrip(t *testing.T) {
-	for _, tc := range []struct{ name, hex string }{
-		{"Sync", syncHex},
-		{"FollowUp", followUpHex},
-		{"Announce", announceHex},
-		{"DelayReq", delayReqHex},
-		{"DelayResp", delayRespHex},
+// TestParseAndRoundTripFixtures parses every hand-built wire fixture, verifies
+// every decoded field, and requires MarshalBinary to emit the exact input bytes
+// (preserving unmodeled octets such as Follow_Up TLVs and Announce priorities).
+func TestParseAndRoundTripFixtures(t *testing.T) {
+	clockID := [8]byte{0x00, 0x11, 0x22, 0xFF, 0xFE, 0x33, 0x44, 0x55}
+	for _, tc := range []struct {
+		name    string
+		hex     string
+		wantLen int
+		verify  func(*testing.T, *ptp.Message, []byte)
+	}{
+		{
+			name: "Sync", hex: syncHex, wantLen: 44,
+			verify: func(t *testing.T, m *ptp.Message, raw []byte) {
+				check(t, "Type", m.Header.Type, ptp.MsgSync)
+				check(t, "Version", m.Header.Version, uint8(2))
+				check(t, "Domain", m.Header.Domain, uint8(0))
+				check(t, "Flags", m.Header.Flags, uint16(0x0208))
+				check(t, "CorrectionNanos", m.Header.CorrectionNanos, int64(0))
+				check(t, "SourceClockID", m.Header.SourceClockID, clockID)
+				check(t, "SourcePort", m.Header.SourcePort, uint16(1))
+				check(t, "SequenceID", m.Header.SequenceID, uint16(0x1234))
+				check(t, "Control", m.Header.Control, uint8(0))
+				check(t, "LogInterval", m.Header.LogInterval, int8(-3))
+				check(t, "OriginTimestamp", m.OriginTimestamp, ptp.Timestamp{})
+				check(t, "HasOrigin", m.HasOrigin, true)
+				check(t, "HasReceive", m.HasReceive, false)
+				check(t, "HasGrandmaster", m.HasGrandmaster, false)
+				if !bytes.Equal(m.Raw, raw) {
+					t.Errorf("Raw = %X, want the packet", m.Raw)
+				}
+			},
+		},
+		{
+			name: "FollowUp", hex: followUpHex, wantLen: 76,
+			verify: func(t *testing.T, m *ptp.Message, _ []byte) {
+				check(t, "Type", m.Header.Type, ptp.MsgFollowUp)
+				check(t, "Version", m.Header.Version, uint8(2))
+				check(t, "Flags", m.Header.Flags, uint16(0x0208))
+				// 0x0000000003E80000 scaled nanoseconds = 1000 ns.
+				check(t, "CorrectionNanos", m.Header.CorrectionNanos, int64(1000))
+				check(t, "SourcePort", m.Header.SourcePort, uint16(1))
+				check(t, "SequenceID", m.Header.SequenceID, uint16(0x1234))
+				check(t, "Control", m.Header.Control, uint8(2))
+				check(t, "LogInterval", m.Header.LogInterval, int8(-3))
+				check(t, "OriginTimestamp", m.OriginTimestamp, ptp.Timestamp{Seconds: 1_000_000_000, Nanos: 123_456_789})
+				check(t, "HasOrigin", m.HasOrigin, true)
+			},
+		},
+		{
+			name: "Announce", hex: announceHex, wantLen: 64,
+			verify: func(t *testing.T, m *ptp.Message, _ []byte) {
+				check(t, "Type", m.Header.Type, ptp.MsgAnnounce)
+				check(t, "Version", m.Header.Version, uint8(2))
+				check(t, "Domain", m.Header.Domain, uint8(0))
+				check(t, "Flags", m.Header.Flags, uint16(0x0008))
+				check(t, "SourceClockID", m.Header.SourceClockID, clockID)
+				check(t, "SourcePort", m.Header.SourcePort, uint16(1))
+				check(t, "SequenceID", m.Header.SequenceID, uint16(1))
+				check(t, "Control", m.Header.Control, uint8(5))
+				check(t, "LogInterval", m.Header.LogInterval, int8(0))
+				check(t, "OriginTimestamp", m.OriginTimestamp, ptp.Timestamp{Seconds: 1_000_000_000, Nanos: 123_456_789})
+				check(t, "UTCOffset", m.UTCOffset, int16(37))
+				check(t, "GrandmasterID", m.GrandmasterID, clockID)
+				check(t, "HasGrandmaster", m.HasGrandmaster, true)
+			},
+		},
+		{
+			name: "DelayReq", hex: delayReqHex, wantLen: 44,
+			verify: func(t *testing.T, m *ptp.Message, _ []byte) {
+				check(t, "Type", m.Header.Type, ptp.MsgDelayReq)
+				check(t, "Version", m.Header.Version, uint8(2))
+				check(t, "Flags", m.Header.Flags, uint16(0))
+				check(t, "SequenceID", m.Header.SequenceID, uint16(7))
+				check(t, "Control", m.Header.Control, uint8(1))
+				check(t, "LogInterval", m.Header.LogInterval, int8(0x7F))
+				check(t, "OriginTimestamp", m.OriginTimestamp, ptp.Timestamp{})
+				check(t, "HasOrigin", m.HasOrigin, true)
+			},
+		},
+		{
+			name: "DelayResp", hex: delayRespHex, wantLen: 54,
+			verify: func(t *testing.T, m *ptp.Message, _ []byte) {
+				check(t, "Type", m.Header.Type, ptp.MsgDelayResp)
+				check(t, "SequenceID", m.Header.SequenceID, uint16(7))
+				check(t, "Control", m.Header.Control, uint8(3))
+				check(t, "ReceiveTimestamp", m.ReceiveTimestamp, ptp.Timestamp{Seconds: 1_000_000_001, Nanos: 123_456_789})
+				check(t, "HasReceive", m.HasReceive, true)
+				check(t, "RequestingClockID", m.RequestingClockID, [8]byte{0x00, 0x22, 0x33, 0xFF, 0xFE, 0x44, 0x55, 0x66})
+				check(t, "RequestingPort", m.RequestingPort, uint16(1))
+			},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			b := mustHex(t, tc.hex)
+			if len(b) != tc.wantLen {
+				t.Fatalf("fixture is %d octets, want %d", len(b), tc.wantLen)
+			}
 			m, err := ptp.Parse(b)
 			if err != nil {
 				t.Fatalf("Parse: %v", err)
 			}
+			tc.verify(t, m, b)
 			out, err := m.MarshalBinary()
 			if err != nil {
 				t.Fatalf("MarshalBinary: %v", err)

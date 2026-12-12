@@ -547,12 +547,29 @@ func TestStartupRingFadesAndRestoresBaseline(t *testing.T) {
 // startup_sound_enabled is on.
 func TestStartupRingFollowsStartupCueDecision(t *testing.T) {
 	t.Run("installation boot", func(t *testing.T) {
-		d := startEmptyDaemon(t, shortTempDir(t))
+		base := shortTempDir(t)
+		d := startEmptyDaemon(t, base)
 		waitFor(t, 5*time.Second, "installation startup ring", func() bool {
 			_, capture := startupRingOwnership(d)
 			return capture != ""
 		})
+		waitFor(t, 5*time.Second, "installation marker after the cue reached the mixer", func() bool {
+			_, err := os.Stat(filepath.Join(base, startupSoundMarker))
+			return err == nil
+		})
+		if d.user.Get().Values.StartupSoundEnabled {
+			t.Fatal("this test expects the off-by-default startup sound setting")
+		}
 		d.stopStartupRing("test cleanup")
+		waitFor(t, 3*time.Second, "introduction released", func() bool {
+			_, capture := startupRingOwnership(d)
+			return capture == ""
+		})
+		d.maybePlayStartupCue()
+		time.Sleep(200 * time.Millisecond)
+		if _, capture := startupRingOwnership(d); capture != "" {
+			t.Fatal("the recorded installation marker did not consume the introduction")
+		}
 	})
 
 	t.Run("explicit no ring provider keeps a blank baseline", func(t *testing.T) {
@@ -828,35 +845,6 @@ func TestStartupRingRendersBeforeSlowBootApps(t *testing.T) {
 		_, capture := startupRingOwnership(d)
 		return capture == ""
 	})
-}
-
-// TestStartupCueMarkerConsumesTheIntroduction pins the once contract end to
-// end: the installation marker is written only after the cue reached the
-// mixer, and a later decision with the off-by-default setting shows neither the
-// jingle nor the ring. The retry side (no marker after a failed audio open) is
-// the same decision function and is covered by TestStartupCueFollowsMarkerAndSetting.
-func TestStartupCueMarkerConsumesTheIntroduction(t *testing.T) {
-	base := shortTempDir(t)
-	d := startEmptyDaemon(t, base)
-	marker := filepath.Join(base, startupSoundMarker)
-	waitFor(t, 5*time.Second, "installation marker after the cue reached the mixer", func() bool {
-		_, err := os.Stat(marker)
-		return err == nil
-	})
-	if d.user.Get().Values.StartupSoundEnabled {
-		t.Fatal("this test expects the off-by-default startup sound setting")
-	}
-	d.stopStartupRing("test cleanup")
-	waitFor(t, 3*time.Second, "introduction released", func() bool {
-		_, capture := startupRingOwnership(d)
-		return capture == ""
-	})
-
-	d.maybePlayStartupCue()
-	time.Sleep(200 * time.Millisecond)
-	if _, capture := startupRingOwnership(d); capture != "" {
-		t.Fatal("the recorded installation marker did not consume the introduction")
-	}
 }
 
 // TestStartupRingReleasedOnShutdown proves the terminal path for an active

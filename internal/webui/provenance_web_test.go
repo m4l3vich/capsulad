@@ -4,34 +4,9 @@ import (
 	"testing"
 	"time"
 
-	frameworkv1 "capsulad/gen/go/capsulad/framework/v1"
 	webv1 "capsulad/gen/go/capsulad/web/v1"
 	"capsulad/internal/uichanges"
 )
-
-// TestApplicationSnapshotProvenanceIsReadOnly proves the ordinary application
-// snapshot (including the Overview pre-launch read) only reads the stored
-// install record; the request has no refresh control at all.
-func TestApplicationSnapshotProvenanceIsReadOnly(t *testing.T) {
-	env := newTestEnv(t)
-	conn, _, _ := connectSession(t, env)
-	conn.send(&webv1.ClientFrame{RequestId: 60, Body: &webv1.ClientFrame_SnapshotRequest{
-		SnapshotRequest: &webv1.SnapshotRequest{Topic: webv1.Topic_TOPIC_APPLICATION, AppId: "org.example.idle"},
-	}})
-	conn.waitSnapshot(t, 60)
-
-	env.back.mu.Lock()
-	reqs := append([]*frameworkv1.GetBinaryProvenanceRequest(nil), env.back.provenanceRequests...)
-	env.back.mu.Unlock()
-	if len(reqs) == 0 {
-		t.Fatal("application snapshot did not read provenance")
-	}
-	for _, req := range reqs {
-		if req.GetAppId() == "" {
-			t.Fatalf("application snapshot sent an empty provenance request: %+v", req)
-		}
-	}
-}
 
 // TestApplicationWatcherReservesRevisionBeforeRead forces an invalidation
 // rebuild to block inside its read while a newer snapshot completes. The

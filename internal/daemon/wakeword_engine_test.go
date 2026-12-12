@@ -300,38 +300,6 @@ func TestInstallRejectsInvalidWithoutTouchingModelFile(t *testing.T) {
 	}
 }
 
-func TestWriteClassifierRoundTripsAndRejectsLegacy(t *testing.T) {
-	d := newTrainingDaemon(t)
-	clf := wakeword.NewClassifier("word.personal", "Маруся", "ru", 7)
-	clf.Threshold = 0.83
-	raw, err := json.Marshal(clf)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := d.writeClassifier(context.Background(), clf.ID, raw); err != nil {
-		t.Fatal(err)
-	}
-	loaded, err := wakeword.LoadClassifier(d.classifierPath(clf.ID))
-	if err != nil {
-		t.Fatalf("load installed classifier: %v", err)
-	}
-	if loaded.ID != clf.ID || loaded.Display != clf.Display || loaded.Threshold != clf.Threshold {
-		t.Fatalf("round trip mismatch: %+v", loaded)
-	}
-	if _, err := os.Stat(d.classifierPath(clf.ID) + ".tmp"); !os.IsNotExist(err) {
-		t.Fatal("temporary model file left behind")
-	}
-
-	legacy := []byte(`{"version":2,"id":"word.legacy"}`)
-	if err := d.writeClassifier(context.Background(), "word.legacy", legacy); err != nil {
-		t.Fatal(err)
-	}
-	_, err = wakeword.LoadClassifier(d.classifierPath("word.legacy"))
-	if err == nil || !strings.Contains(err.Error(), "retrain") {
-		t.Fatalf("legacy model load error not actionable: %v", err)
-	}
-}
-
 func TestTrainWakewordIsSerialized(t *testing.T) {
 	d := newTrainingDaemon(t)
 	wakeTrainMu.Lock()

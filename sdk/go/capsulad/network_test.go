@@ -64,8 +64,8 @@ func TestUDPAndListenerOptionsEncode(t *testing.T) {
 	if string(udp) != `{"bind":"127.0.0.1"}` {
 		t.Fatalf("udp options = %s", udp)
 	}
-	if _, err := (UDPOptions{Port: 5354}).encode(); err == nil {
-		t.Fatal("a fixed local UDP port must be rejected")
+	if _, err := (UDPOptions{Port: 5354}).encode(); err == nil || !strings.Contains(err.Error(), "OpenListener") {
+		t.Fatalf("fixed local UDP port error = %v, want an OpenListener hint", err)
 	}
 	if _, err := (UDPOptions{Port: -1}).encode(); err == nil {
 		t.Fatal("a negative UDP port must be rejected")
@@ -83,51 +83,6 @@ func TestUDPAndListenerOptionsEncode(t *testing.T) {
 	}
 	if _, err := (ListenerOptions{Backlog: 129}).encode(); err == nil {
 		t.Fatal("a backlog above 128 must be rejected")
-	}
-}
-
-// TestUDPOptionsRejectFixedPort pins the local bind rule: udp_open binds an
-// ephemeral local port only, so a fixed inbound port has to go through
-// OpenListener and gets an actionable error here.
-func TestUDPOptionsRejectFixedPort(t *testing.T) {
-	for _, port := range []int{1, 5354, 65535} {
-		_, err := (UDPOptions{Bind: "127.0.0.1", Port: port}).encode()
-		if err == nil {
-			t.Fatalf("Port %d must be rejected", port)
-		}
-		if !strings.Contains(err.Error(), "OpenListener") {
-			t.Fatalf("Port %d error = %v, want an OpenListener hint", port, err)
-		}
-	}
-	encoded, err := (UDPOptions{Bind: "127.0.0.1"}).encode()
-	if err != nil {
-		t.Fatalf("encode: %v", err)
-	}
-	if string(encoded) != `{"bind":"127.0.0.1"}` {
-		t.Fatalf("options = %s, want no port key", encoded)
-	}
-}
-
-// TestWatchAbortIgnoresDeadline: a context deadline must never release a
-// listener or UDP handle, because the native per-call timeout enforces it and
-// leaves the handle usable.
-func TestWatchAbortIgnoresDeadline(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	defer cancel()
-	var aborts atomic.Int32
-	status, detail, aborted := watchAbort(ctx, func() { aborts.Add(1) },
-		func() (int32, string) {
-			<-ctx.Done()
-			// Give the watcher time to observe ctx.Done before the call
-			// returns; a regressed watcher records its abort here.
-			time.Sleep(20 * time.Millisecond)
-			return statusTimeout, "deadline elapsed"
-		})
-	if aborted || aborts.Load() != 0 {
-		t.Fatalf("a deadline aborted the handle (reported=%v aborts=%d)", aborted, aborts.Load())
-	}
-	if status != statusTimeout || detail != "deadline elapsed" {
-		t.Fatalf("status = %d %q, want the native TIMEOUT", status, detail)
 	}
 }
 
@@ -160,47 +115,37 @@ func TestWatchAbortCancelsExplicitly(t *testing.T) {
 	}
 }
 
-// TestListenerDeadlineKeepsHandleUsable drives the real I/O path with a fake
-// native call: the daemon-allocated handle must survive a context deadline.
-// A regression releases the handle through Close; this test never loads the
-// engine, so it would fail (loudly) instead of passing silently.
-func TestListenerDeadlineKeepsHandleUsable(t *testing.T) {
+// TestDeadlineKeepsHandleUsable drives the real I/O path for Listener and
+// UDPConn with a fake native call: a context deadline must report TIMEOUT and
+// keep the daemon-allocated handle open.
+func TestDeadlineKeepsHandleUsable(t *testing.T) {
 	const handle = uint64(0x5eed)
+	check := func(name string, run func(context.Context, func() (int32, string)) error, gotHandle func() uint64) {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+			defer cancel()
+			err := run(ctx, func() (int32, string) {
+				<-ctx.Done()
+				time.Sleep(20 * time.Millisecond)
+				return statusTimeout, "deadline elapsed"
+			})
+			var statusErr *StatusError
+			if !errors.As(err, &statusErr) || statusErr.Code != statusTimeout {
+				t.Fatalf("deadline error = %v, want a TIMEOUT *StatusError", err)
+			}
+			if gotHandle() != handle {
+				t.Fatalf("a deadline released the handle (now %#x)", gotHandle())
+			}
+		})
+	}
 	listener := &Listener{handle: handle}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	defer cancel()
-	err := listener.runIO(ctx, "accept", func() (int32, string) {
-		<-ctx.Done()
-		time.Sleep(20 * time.Millisecond)
-		return statusTimeout, "deadline elapsed"
-	})
-	var statusErr *StatusError
-	if !errors.As(err, &statusErr) || statusErr.Code != statusTimeout {
-		t.Fatalf("deadline error = %v, want a TIMEOUT *StatusError", err)
-	}
-	if listener.Handle() != handle {
-		t.Fatalf("a deadline released the listener handle (now %#x)", listener.Handle())
-	}
-}
-
-// TestUDPConnDeadlineKeepsHandleUsable is the UDP mirror of the listener test.
-func TestUDPConnDeadlineKeepsHandleUsable(t *testing.T) {
-	const handle = uint64(0x5eed)
+	check("listener", func(ctx context.Context, fn func() (int32, string)) error {
+		return listener.runIO(ctx, "accept", fn)
+	}, listener.Handle)
 	conn := &UDPConn{handle: handle}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	defer cancel()
-	err := conn.runIO(ctx, "receive udp", func() (int32, string) {
-		<-ctx.Done()
-		time.Sleep(20 * time.Millisecond)
-		return statusTimeout, "deadline elapsed"
-	})
-	var statusErr *StatusError
-	if !errors.As(err, &statusErr) || statusErr.Code != statusTimeout {
-		t.Fatalf("deadline error = %v, want a TIMEOUT *StatusError", err)
-	}
-	if conn.Handle() != handle {
-		t.Fatalf("a deadline released the UDP handle (now %#x)", conn.Handle())
-	}
+	check("udp", func(ctx context.Context, fn func() (int32, string)) error {
+		return conn.runIO(ctx, "receive udp", fn)
+	}, conn.Handle)
 }
 
 func TestMDNSCanonicalJSON(t *testing.T) {
@@ -340,42 +285,6 @@ type contextReader struct {
 
 func (r *contextReader) Read(p []byte) (int, error) { return r.stream.Read(r.ctx, p) }
 
-func TestUDPLoopbackEcho(t *testing.T) {
-	path := requireTestLibrary(t)
-	server, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
-	if err != nil {
-		t.Fatalf("listen udp: %v", err)
-	}
-	defer server.Close()
-	go func() {
-		buf := make([]byte, 64)
-		n, peer, err := server.ReadFromUDP(buf)
-		if err != nil {
-			return
-		}
-		_, _ = server.WriteToUDP(buf[:n], peer)
-	}()
-
-	ctx := loopbackContext(t)
-	conn, err := OpenUDP(ctx, Env{Library: path}, "", 0, UDPOptions{Bind: "127.0.0.1"})
-	if err != nil {
-		t.Fatalf("open udp: %v", err)
-	}
-	defer conn.Close()
-
-	peer := &UDPAddr{Address: "127.0.0.1", Port: server.LocalAddr().(*net.UDPAddr).Port}
-	if _, err := conn.Send(ctx, peer, []byte("ping")); err != nil {
-		t.Fatalf("send: %v", err)
-	}
-	data, from, err := conn.Receive(ctx, 0)
-	if err != nil {
-		t.Fatalf("receive: %v", err)
-	}
-	if string(data) != "ping" || from == nil || from.Port != peer.Port {
-		t.Fatalf("receive = %q from %+v", data, from)
-	}
-}
-
 // TestUDPDeadlineKeepsSocketUsableAndCancelCloses needs the native engine: a
 // deadline must report TIMEOUT and leave the socket usable, while an explicit
 // cancellation closes it. This is the behavior the Go watcher must not
@@ -422,7 +331,7 @@ func TestUDPDeadlineKeepsSocketUsableAndCancelCloses(t *testing.T) {
 	if err != nil {
 		t.Fatalf("receive after a deadline: %v", err)
 	}
-	if string(data) != "after-deadline" || from == nil {
+	if string(data) != "after-deadline" || from == nil || from.Port != echoPeer.Port {
 		t.Fatalf("receive after a deadline = %q from %+v", data, from)
 	}
 

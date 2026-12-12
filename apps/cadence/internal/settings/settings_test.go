@@ -23,15 +23,22 @@ func values(kv map[string]string) settings.Values {
 func str(s string) string { return `"` + s + `"` }
 
 func TestUnconfiguredIsNotAnError(t *testing.T) {
-	cfg, err := settings.Parse(values(nil), nil, nil)
-	if err != nil {
-		t.Fatalf("empty settings: %v", err)
-	}
-	if cfg.Configured {
-		t.Fatal("empty settings reported configured")
-	}
-	if cfg.HoldTail != time.Second || !cfg.FollowUp {
-		t.Fatalf("defaults: %+v", cfg)
+	for name, kv := range map[string]map[string]string{
+		"empty":    nil,
+		"no-token": {"server_url": str("https://cadence.example.com")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg, err := settings.Parse(values(kv), nil, nil)
+			if err != nil {
+				t.Fatalf("settings.Parse: %v", err)
+			}
+			if cfg.Configured {
+				t.Fatal("unconfigured settings reported configured")
+			}
+			if cfg.HoldTail != time.Second || !cfg.FollowUp {
+				t.Fatalf("defaults: %+v", cfg)
+			}
+		})
 	}
 }
 
@@ -54,6 +61,13 @@ func TestValidHTTPS(t *testing.T) {
 	if len(cfg.Warnings) != 0 {
 		t.Fatalf("warnings = %v", cfg.Warnings)
 	}
+	prefixed, err := settings.Parse(values(map[string]string{
+		"server_url":   str("https://example.com/cadence/"),
+		"device_token": str("tok"),
+	}), nil, nil)
+	if err != nil || prefixed.BaseURL != "https://example.com/cadence" {
+		t.Fatalf("path prefix = %q, %v", prefixed.BaseURL, err)
+	}
 }
 
 func TestPlainHTTPWarns(t *testing.T) {
@@ -69,19 +83,6 @@ func TestPlainHTTPWarns(t *testing.T) {
 	}
 	if len(cfg.Warnings) != 1 || !strings.Contains(cfg.Warnings[0], "unencrypted") {
 		t.Fatalf("warnings = %v", cfg.Warnings)
-	}
-}
-
-func TestPathPrefixAllowed(t *testing.T) {
-	cfg, err := settings.Parse(values(map[string]string{
-		"server_url":   str("https://example.com/cadence/"),
-		"device_token": str("tok"),
-	}), nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.BaseURL != "https://example.com/cadence" {
-		t.Fatalf("base = %q", cfg.BaseURL)
 	}
 }
 
@@ -143,18 +144,6 @@ func TestTokenFileErrors(t *testing.T) {
 	}), empty, nil)
 	if err == nil {
 		t.Fatal("empty token file accepted")
-	}
-}
-
-func TestNoTokenMeansUnconfigured(t *testing.T) {
-	cfg, err := settings.Parse(values(map[string]string{
-		"server_url": str("https://cadence.example.com"),
-	}), nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.Configured {
-		t.Fatal("a server without a token reported configured")
 	}
 }
 

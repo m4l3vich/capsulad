@@ -86,6 +86,11 @@ func TestEndAfterTrailingSilence(t *testing.T) {
 	if got := e.Process(silence(frameMS)); got != EndOfUtterance {
 		t.Fatalf("after completion = %v", got)
 	}
+	// Reset clears completion state and allows a new utterance to start.
+	e.Reset(0)
+	if got := feed(e, tone(400, 220, 0.25)); count(got, SpeechStarted) != 1 {
+		t.Fatalf("second utterance did not start after reset: %v", got)
+	}
 }
 
 func first(decisions []Decision, want Decision) int {
@@ -123,16 +128,5 @@ func TestFollowUpWindowOverridesNoSpeechTimeout(t *testing.T) {
 	at := first(got, NoSpeech)
 	if at < 20 || at > 30 {
 		t.Fatalf("follow-up no-speech at frame %d, want about frame 25", at)
-	}
-}
-
-func TestResetStartsANewUtterance(t *testing.T) {
-	e := New(DefaultConfig())
-	e.Reset(0)
-	feed(e, append(tone(400, 220, 0.25), silence(1000)...))
-	e.Reset(0)
-	got := feed(e, tone(400, 220, 0.25))
-	if count(got, SpeechStarted) != 1 {
-		t.Fatalf("second utterance did not start: %v", got)
 	}
 }

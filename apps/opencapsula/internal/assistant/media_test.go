@@ -6,7 +6,6 @@ import (
 	"testing"
 	"time"
 
-	"capsulad/apps/opencapsula/internal/config"
 	"capsulad/apps/opencapsula/internal/protocol"
 )
 
@@ -86,15 +85,6 @@ func TestServerMediaRejectsMissingSelectionsAndStoppedSession(t *testing.T) {
 	}
 }
 
-func TestSessionRetainsDialSnapshot(t *testing.T) {
-	cfg := config.Config{ServerURL: "wss://one.example/v1/stream", Token: "original"}
-	s := newSession(&Assistant{}, nil, cfg)
-	cfg.ServerURL, cfg.Token = "wss://two.example/v1/stream", "changed"
-	if s.dialConfig.ServerURL != "wss://one.example/v1/stream" || s.dialConfig.Token != "original" {
-		t.Fatalf("dial snapshot changed: %+v", s.dialConfig)
-	}
-}
-
 func TestServerMediaReplacementCanceledDuringShutdown(t *testing.T) {
 	s := &session{ctx: context.Background(), a: &Assistant{}}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -113,6 +103,15 @@ func TestServerMediaReplacementCanceledDuringShutdown(t *testing.T) {
 	}
 	stopped := make(chan struct{})
 	go func() { s.media.stop(); close(stopped) }()
+	for {
+		s.media.mu.Lock()
+		stopping := s.media.stopping
+		s.media.mu.Unlock()
+		if stopping {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
 	s.media.finish(previous)
 	select {
 	case err := <-result:

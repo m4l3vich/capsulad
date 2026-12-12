@@ -6,57 +6,61 @@ import (
 	"testing"
 )
 
-func TestBuildAppSettingChangesReadsRawStringFromStdin(t *testing.T) {
-	const secret = `{"token": "not-json"}`
-	changes, err := buildAppSettingChanges([]string{"marusia.session@-"}, func() (string, error) {
-		return secret, nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(changes) != 1 || changes[0].Key != "marusia.session" {
-		t.Fatalf("changes = %+v", changes)
-	}
-	if changes[0].ValueJson != `"{\"token\": \"not-json\"}"` {
-		t.Fatalf("value JSON = %s; want a quoted raw string", changes[0].ValueJson)
-	}
-	var decoded string
-	if err := json.Unmarshal([]byte(changes[0].ValueJson), &decoded); err != nil || decoded != secret {
-		t.Fatalf("decoded = %q, %v", decoded, err)
+func TestBuildAppSettingChangesStdin(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		pair      string
+		stdin     string
+		wantKey   string
+		wantJSON  string
+		wantValue string
+	}{
+		{
+			name:      "json-looking raw string",
+			pair:      "marusia.session@-",
+			stdin:     `{"token": "not-json"}` + "\n",
+			wantKey:   "marusia.session",
+			wantJSON:  `"{\"token\": \"not-json\"}"`,
+			wantValue: `{"token": "not-json"}`,
+		},
+		{
+			name:      "numeric-looking secret stays quoted",
+			pair:      "vk.token@-",
+			stdin:     "1234567890\n",
+			wantKey:   "vk.token",
+			wantJSON:  `"1234567890"`,
+			wantValue: "1234567890",
+		},
+		{
+			name:      "reads one line and strips CRLF",
+			pair:      "vk.token=-",
+			stdin:     "token-value\r\nignored-second-line\n",
+			wantKey:   "vk.token",
+			wantJSON:  `"token-value"`,
+			wantValue: "token-value",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withStdin(t, tc.stdin)
+			changes, err := buildAppSettingChanges([]string{tc.pair}, readSettingValue)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(changes) != 1 || changes[0].Key != tc.wantKey || changes[0].ValueJson != tc.wantJSON {
+				t.Fatalf("changes = %+v, want key=%q value=%s", changes, tc.wantKey, tc.wantJSON)
+			}
+			var decoded any
+			if err := json.Unmarshal([]byte(changes[0].ValueJson), &decoded); err != nil {
+				t.Fatal(err)
+			}
+			if s, ok := decoded.(string); !ok || s != tc.wantValue {
+				t.Fatalf("decoded = %#v (%T), want string %q", decoded, decoded, tc.wantValue)
+			}
+		})
 	}
 }
 
-func TestBuildAppSettingChangesKeepsNumericLookingSecretQuoted(t *testing.T) {
-	changes, err := buildAppSettingChanges([]string{"vk.token@-"}, func() (string, error) {
-		return "1234567890", nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := changes[0].ValueJson; got != `"1234567890"` {
-		t.Fatalf("numeric-looking secret = %s; want a JSON string", got)
-	}
-	var decoded any
-	if err := json.Unmarshal([]byte(changes[0].ValueJson), &decoded); err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := decoded.(string); !ok {
-		t.Fatalf("decoded value is %T, want string", decoded)
-	}
-}
-
-func TestBuildAppSettingChangesReadsOneLineAndStripsCRLF(t *testing.T) {
-	withStdin(t, "token-value\r\nignored-second-line\n")
-	changes, err := buildAppSettingChanges([]string{"vk.token=-"}, readSettingValue)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := changes[0].ValueJson; got != `"token-value"` {
-		t.Fatalf("value JSON = %s", got)
-	}
-}
-
-func TestBuildAppSettingChangesRejectsEmptyStdin(t *testing.T) {
+func TestBuildAppSettingChangesRejectsInvalidStdinForms(t *testing.T) {
 	withStdin(t, "")
 	if _, err := buildAppSettingChanges([]string{"vk.token@-"}, readSettingValue); err == nil || !strings.Contains(err.Error(), "no value on stdin") {
 		t.Fatalf("empty stdin = %v", err)
@@ -65,9 +69,6 @@ func TestBuildAppSettingChangesRejectsEmptyStdin(t *testing.T) {
 	if _, err := buildAppSettingChanges([]string{"vk.token@-"}, readSettingValue); err == nil || !strings.Contains(err.Error(), "empty") {
 		t.Fatalf("empty line = %v", err)
 	}
-}
-
-func TestBuildAppSettingChangesRejectsMixedForms(t *testing.T) {
 	for _, pairs := range [][]string{
 		{"vk.token@-", "other=1"},
 		{"other=1", "vk.token@-"},

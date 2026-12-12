@@ -152,35 +152,6 @@ func TestBluetoothIndicatorContent(t *testing.T) {
 	}
 }
 
-// TestBluetoothNoticeOwnership proves the notification primitives are ordinary
-// presentation captures: holding one wins routing and releasing it restores the
-// resource to its previous owner.
-func TestBluetoothNoticeOwnership(t *testing.T) {
-	d, cancel, _ := newTestDaemon(t)
-	defer cancel()
-	ringID := d.ringResourceID()
-	if ringID == "" {
-		t.Fatal("no ring resource")
-	}
-	content, life, err := bluetoothPulseContent(bluetoothPulseCount)
-	if err != nil {
-		t.Fatal(err)
-	}
-	n := &bluetoothNotice{}
-	n.show(d, ringID, content, life)
-	if n.capture == "" {
-		t.Fatal("notice acquired no capture")
-	}
-	capture := n.capture
-	if got := d.router.Current(ringID).SelectedCaptureID; got != capture {
-		t.Fatalf("selected capture = %q, want %q", got, capture)
-	}
-	n.close(d)
-	if got := d.router.Current(ringID).SelectedCaptureID; got == capture {
-		t.Fatalf("notice capture %q still selected after release", capture)
-	}
-}
-
 // TestBluetoothConnectNotifications drives a simulated source connect through
 // the real watcher and checks the ring pulse and the two-cell bt indicator are
 // presented, then released.

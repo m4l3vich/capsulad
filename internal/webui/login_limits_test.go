@@ -183,14 +183,20 @@ func TestThrottledAndBusyAdmissionsDeferSourceSweep(t *testing.T) {
 	}
 }
 
-func TestAuthRejectsStreamedOversizedTrailingData(t *testing.T) {
+func TestAuthRejectsOversizedBody(t *testing.T) {
 	for _, tc := range []struct {
-		name, path, body string
-		max              int
-		authenticated    bool
+		name          string
+		path          string
+		contentType   string
+		body          string
+		streamed      bool
+		authenticated bool
 	}{
-		{"login", "/api/login", `{"password":"correct horse battery"}`, maxLoginBodyBytes, false},
-		{"change", "/api/password", `{"current":"correct horse battery","next":"new password","confirm":"new password"}`, maxChangePasswordBodyBytes, true},
+		{"login-json", "/api/login", "application/json", `{"password":"` + strings.Repeat("x", maxLoginBodyBytes) + `"}`, false, false},
+		{"login-form", "/api/login", "application/x-www-form-urlencoded", "password=" + strings.Repeat("x", maxLoginBodyBytes), false, false},
+		{"change-json", "/api/password", "application/json", `{"current":"` + strings.Repeat("x", maxChangePasswordBodyBytes) + `","next":"abcdefgh","confirm":"abcdefgh"}`, false, true},
+		{"login-streamed", "/api/login", "application/json", `{"password":"correct horse battery"}` + strings.Repeat(" ", maxLoginBodyBytes), true, false},
+		{"change-streamed", "/api/password", "application/json", `{"current":"correct horse battery","next":"new password","confirm":"new password"}` + strings.Repeat(" ", maxChangePasswordBodyBytes), true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env := newTestEnv(t)
@@ -199,12 +205,15 @@ func TestAuthRejectsStreamedOversizedTrailingData(t *testing.T) {
 				loginSession(t, env, client)
 			}
 			csrf := csrfToken(t, client, env.ts.URL)
-			stream := io.NopCloser(strings.NewReader(tc.body + strings.Repeat(" ", tc.max)))
-			req, err := http.NewRequest(http.MethodPost, env.ts.URL+tc.path, stream)
+			var bodyReader io.Reader = strings.NewReader(tc.body)
+			if tc.streamed {
+				bodyReader = io.NopCloser(bodyReader)
+			}
+			req, err := http.NewRequest(http.MethodPost, env.ts.URL+tc.path, bodyReader)
 			if err != nil {
 				t.Fatal(err)
 			}
-			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Content-Type", tc.contentType)
 			req.Header.Set("X-Capsulad-CSRF", csrf)
 			resp, err := client.Do(req)
 			if err != nil {
@@ -280,65 +289,6 @@ func TestWriteAuthThrottledSetsRetryAfter(t *testing.T) {
 	body := w.Body.String()
 	if !strings.Contains(body, `"retry_after":2`) || !strings.Contains(body, "try again") {
 		t.Fatalf("body = %s", body)
-	}
-}
-
-func TestLoginRejectsOversizedBody(t *testing.T) {
-	env := newTestEnv(t)
-	c := env.client(t)
-	token := csrfToken(t, c, env.ts.URL)
-
-	for _, tc := range []struct {
-		contentType string
-		body        string
-	}{
-		{"application/json", `{"password":"` + strings.Repeat("x", maxLoginBodyBytes) + `"}`},
-		{"application/x-www-form-urlencoded", "password=" + strings.Repeat("x", maxLoginBodyBytes)},
-	} {
-		req, err := http.NewRequest(http.MethodPost, env.ts.URL+"/api/login", strings.NewReader(tc.body))
-		if err != nil {
-			t.Fatal(err)
-		}
-		req.Header.Set("Content-Type", tc.contentType)
-		req.Header.Set("X-Capsulad-CSRF", token)
-		resp, err := c.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		resp.Body.Close()
-		if resp.StatusCode != http.StatusRequestEntityTooLarge {
-			t.Fatalf("%s body status = %d, want 413", tc.contentType, resp.StatusCode)
-		}
-	}
-	_, body, _ := doJSON(t, c, http.MethodGet, env.ts.URL+"/api/session", nil, nil)
-	if body["authenticated"] != false {
-		t.Fatalf("oversized body created a session: %v", body)
-	}
-}
-
-func TestChangePasswordRejectsOversizedBody(t *testing.T) {
-	env := newTestEnv(t)
-	c := env.client(t)
-	loginSession(t, env, c)
-	token := csrfToken(t, c, env.ts.URL)
-
-	body := `{"current":"` + strings.Repeat("x", maxChangePasswordBodyBytes) + `","next":"abcdefgh","confirm":"abcdefgh"}`
-	req, err := http.NewRequest(http.MethodPost, env.ts.URL+"/api/password", strings.NewReader(body))
-	if err != nil {
-		t.Fatal(err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Capsulad-CSRF", token)
-	resp, err := c.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusRequestEntityTooLarge {
-		t.Fatalf("oversized change status = %d, want 413", resp.StatusCode)
-	}
-	if !env.store.VerifyPassword("correct horse battery") {
-		t.Fatal("oversized change altered the stored password")
 	}
 }
 

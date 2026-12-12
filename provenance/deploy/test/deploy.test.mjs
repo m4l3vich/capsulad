@@ -217,50 +217,46 @@ test('packaged wrapper signs metadata and delegates verification', async () => {
   }
 });
 
-test('packaged wrapper fails closed without a signing key', async () => {
-  const out = join(tempRoot, 'server-missing-key');
+test('packaged wrapper fails closed on missing or malformed signing key', async () => {
+  const out = join(tempRoot, 'server-bad-or-missing-key');
   mustBuild(out);
   const previous = process.env.PROVENANCE_RESPONSE_SIGNING_KEY;
-  delete process.env.PROVENANCE_RESPONSE_SIGNING_KEY;
-  const local = await startLocalServer({ outputDir: out });
   try {
-    for (const init of [
-      undefined,
-      {
-        method: 'POST',
-        body: JSON.stringify({ kind: 'first_party_core', sha256: '0'.repeat(64) }),
-        headers: { 'content-type': 'application/json' },
-      },
-    ]) {
-      const response = await fetch(`${local.baseUrl}/api/v1/${init ? 'verify' : 'deployment'}`, init);
+    delete process.env.PROVENANCE_RESPONSE_SIGNING_KEY;
+    const missing = await startLocalServer({ outputDir: out });
+    try {
+      for (const init of [
+        undefined,
+        {
+          method: 'POST',
+          body: JSON.stringify({ kind: 'first_party_core', sha256: '0'.repeat(64) }),
+          headers: { 'content-type': 'application/json' },
+        },
+      ]) {
+        const response = await fetch(`${missing.baseUrl}/api/v1/${init ? 'verify' : 'deployment'}`, init);
+        assert.equal(response.status, 503);
+        assert.equal(response.headers.get(SIGNATURE_HEADER), null);
+        assert.equal((await response.json()).status, 'unavailable');
+      }
+    } finally {
+      await missing.close();
+    }
+
+    process.env.PROVENANCE_RESPONSE_SIGNING_KEY = Buffer.from('not a p384 key').toString('base64');
+    const malformed = await startLocalServer({ outputDir: out });
+    try {
+      const response = await fetch(`${malformed.baseUrl}/api/v1/deployment`);
       assert.equal(response.status, 503);
       assert.equal(response.headers.get(SIGNATURE_HEADER), null);
-      assert.equal((await response.json()).status, 'unavailable');
+      const body = await response.json();
+      assert.equal(body.status, 'unavailable');
+      assert.equal(body.detail, 'response signing is misconfigured');
+    } finally {
+      await malformed.close();
     }
   } finally {
     if (previous === undefined) delete process.env.PROVENANCE_RESPONSE_SIGNING_KEY;
     else process.env.PROVENANCE_RESPONSE_SIGNING_KEY = previous;
-    await local.close();
-  }
-});
-
-test('packaged wrapper fails closed on a malformed signing key', async () => {
-  const out = join(tempRoot, 'server-bad-key');
-  mustBuild(out);
-  const previous = process.env.PROVENANCE_RESPONSE_SIGNING_KEY;
-  process.env.PROVENANCE_RESPONSE_SIGNING_KEY = Buffer.from('not a p384 key').toString('base64');
-  const local = await startLocalServer({ outputDir: out });
-  try {
-    const response = await fetch(`${local.baseUrl}/api/v1/deployment`);
-    assert.equal(response.status, 503);
-    assert.equal(response.headers.get(SIGNATURE_HEADER), null);
-    const body = await response.json();
-    assert.equal(body.status, 'unavailable');
-    assert.equal(body.detail, 'response signing is misconfigured');
-  } finally {
-    if (previous === undefined) delete process.env.PROVENANCE_RESPONSE_SIGNING_KEY;
-    else process.env.PROVENANCE_RESPONSE_SIGNING_KEY = previous;
-    await local.close();
   }
 });
 

@@ -51,28 +51,35 @@ abi = "` + abi + `"
 }
 
 // A static musl entrypoint cannot dlopen the shared runtime, so packaging a
-// package that declares [native_sdk] must be refused with a clear reason.
-func TestPackageRejectsStaticMuslNativeSDK(t *testing.T) {
-	dir := writePackage(t, true, "linux-musl")
-	out := filepath.Join(t.TempDir(), "probe.tar.gz")
-	err := runAppPackage([]string{dir, "-out", out, "-target-abi", "linux-musl", "-target-arch", "aarch64"})
-	if err == nil || !strings.Contains(err.Error(), "statically linked") {
-		t.Fatalf("static musl native-SDK package accepted: %v", err)
-	}
-	if _, statErr := os.Stat(out); statErr == nil {
-		t.Fatal("rejected package was still written")
-	}
-}
-
-// The same static binary is fine when the app does not need the shared runtime,
-// and a gnu target keeps its own ceiling rules.
-func TestPackageAcceptsStaticWithoutNativeSDK(t *testing.T) {
-	dir := writePackage(t, false, "linux-musl")
-	out := filepath.Join(t.TempDir(), "probe.tar.gz")
-	if err := runAppPackage([]string{dir, "-out", out, "-target-abi", "linux-musl", "-target-arch", "aarch64"}); err != nil {
-		t.Fatalf("static non-SDK package rejected: %v", err)
-	}
-	if _, err := os.Stat(out); err != nil {
-		t.Fatalf("package not written: %v", err)
+// package that declares [native_sdk] must be refused, while the same static
+// binary without [native_sdk] is accepted.
+func TestPackageStaticMuslNativeSDKGate(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		withSDK bool
+	}{
+		{"rejects with native_sdk", true},
+		{"accepts without native_sdk", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := writePackage(t, tc.withSDK, "linux-musl")
+			out := filepath.Join(t.TempDir(), "probe.tar.gz")
+			err := runAppPackage([]string{dir, "-out", out, "-target-abi", "linux-musl", "-target-arch", "aarch64"})
+			if tc.withSDK {
+				if err == nil || !strings.Contains(err.Error(), "statically linked") {
+					t.Fatalf("static musl native-SDK package accepted: %v", err)
+				}
+				if _, statErr := os.Stat(out); statErr == nil {
+					t.Fatal("rejected package was still written")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("static non-SDK package rejected: %v", err)
+			}
+			if _, statErr := os.Stat(out); statErr != nil {
+				t.Fatalf("package not written: %v", statErr)
+			}
+		})
 	}
 }

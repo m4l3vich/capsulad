@@ -140,22 +140,12 @@ func TestParseTimingReplyRejectsMalformed(t *testing.T) {
 	if _, ok := ParseTimingReply(nil); ok {
 		t.Error("nil packet accepted")
 	}
+	if _, ok := ParseTimingReply(bytes.Repeat([]byte{0xd3}, 40)); ok {
+		t.Error("garbage 40-byte packet accepted")
+	}
 	// Longer packets (e.g. a buffer with trailing data) are parsed from the
 	// first 32 bytes.
 	if _, ok := ParseTimingReply(append(valid, 0xff, 0xff)); !ok {
 		t.Error("valid reply with trailing bytes rejected")
-	}
-}
-
-// TestTimingPacketNoPanic exercises the parser over every prefix and a few
-// random-looking buffers.
-func TestTimingPacketNoPanic(t *testing.T) {
-	base := make([]byte, timingPacketLen)
-	base[0], base[1] = 0x80, 0xd3
-	for i := range len(base) + 1 {
-		_, _ = ParseTimingReply(base[:i])
-	}
-	for _, b := range [][]byte{{0x00}, {0xff}, bytes.Repeat([]byte{0xd3}, 40)} {
-		_, _ = ParseTimingReply(b)
 	}
 }

@@ -108,16 +108,16 @@ func f32Constant(frames int, v float32) []byte {
 // app playback stream through gRPC, then measures the simulator sink after the
 // stream has fully drained.
 func TestDaemonMasterVolumeEndToEnd(t *testing.T) {
+	d := newVolumeDaemon(t)
+	client := newBuiltinAppClient(d, clockAppID)
+	defer client.Close()
+	tail, ok := d.dev.Audio().(outputTail)
+	if !ok {
+		t.Fatal("simulator audio has no LastOutput")
+	}
 	for _, vol := range []float64{0.5, 0.2, 0.1} {
 		vol := vol
 		t.Run("master_"+floatLabel(vol), func(t *testing.T) {
-			d := newVolumeDaemon(t)
-			client := newBuiltinAppClient(d, clockAppID)
-			defer client.Close()
-			tail, ok := d.dev.Audio().(outputTail)
-			if !ok {
-				t.Fatal("simulator audio has no LastOutput")
-			}
 			if err := d.applyMasterVolume(vol); err != nil {
 				t.Fatal(err)
 			}

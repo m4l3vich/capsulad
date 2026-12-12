@@ -51,48 +51,36 @@ func fileLines(t *testing.T, path string) []string {
 	return out
 }
 
-func TestErrorPersistsExactlyItsPrecedingContext(t *testing.T) {
+func TestErrorPersistsExactlyItsPrecedingContextWithoutRepeating(t *testing.T) {
 	b, _, path := contextBus(t, Options{})
 	for i := range 50 {
 		b.Infof("test", "", "MARK %04d info", i)
 	}
 	b.Errorf("test", "", "MARK %04d error", 50)
+	b.Errorf("test", "", "MARK %04d error", 51) // consecutive error: nothing new in between
+	b.Infof("test", "", "MARK %04d info", 52)
+	b.Infof("test", "", "MARK %04d info", 53)
+	b.Errorf("test", "", "MARK %04d error", 54)
 	closeBus(t, b)
 	lines := fileLines(t, path)
 	var want []int
-	for i := 30; i <= 50; i++ {
+	for i := 30; i <= 54; i++ {
 		want = append(want, i)
 	}
 	if got := fmt.Sprint(markers(strings.Join(lines, "\n"))); got != fmt.Sprint(want) {
 		t.Fatalf("file markers = %s, want %v", got, want)
 	}
 	// The line format is unchanged: context keeps its own severity and
-	// timestamp column; only the error says ERROR.
+	// timestamp column; only errors say ERROR.
 	for i, line := range lines {
+		n := 30 + i
 		wantSev := " INFO  test "
-		if i == len(lines)-1 {
+		if n == 50 || n == 51 || n == 54 {
 			wantSev = " ERROR test "
 		}
 		if !strings.Contains(line, wantSev) {
 			t.Fatalf("line %d = %q, want severity column %q", i, line, wantSev)
 		}
-	}
-}
-
-func TestConsecutiveErrorsDoNotRepeatContext(t *testing.T) {
-	b, _, path := contextBus(t, Options{})
-	for i := range 10 {
-		b.Infof("test", "", "MARK %04d", i)
-	}
-	b.Errorf("test", "", "MARK %04d", 10)
-	b.Errorf("test", "", "MARK %04d", 11) // nothing new in between
-	b.Infof("test", "", "MARK %04d", 12)
-	b.Infof("test", "", "MARK %04d", 13)
-	b.Errorf("test", "", "MARK %04d", 14)
-	closeBus(t, b)
-	got := fmt.Sprint(markers(strings.Join(fileLines(t, path), "\n")))
-	if want := fmt.Sprint([]int{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14}); got != want {
-		t.Fatalf("file markers = %s, want each record once in ring order %s", got, want)
 	}
 }
 
@@ -250,10 +238,15 @@ func TestMirrorEverythingHasNoContextLogic(t *testing.T) {
 		t.Fatalf("context enabled while mirroring every level")
 	}
 	for i := range 30 {
-		if i%10 == 9 {
-			b.Errorf("test", "", "MARK %04d", i)
-		} else {
+		switch i % 4 {
+		case 0:
+			b.Debugf("test", "", "MARK %04d", i)
+		case 1:
 			b.Infof("test", "", "MARK %04d", i)
+		case 2:
+			b.Warnf("test", "", "MARK %04d", i)
+		case 3:
+			b.Errorf("test", "", "MARK %04d", i)
 		}
 	}
 	closeBus(t, b)

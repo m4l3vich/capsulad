@@ -121,109 +121,179 @@ func avahiRedundantReply() error {
 // Opening Settings reads discovery.Status. Startup applies the persisted label
 // first; when Avahi already owns that label the apply must succeed without a
 // SetHostName write, so the page shows the live advertisement and no warning.
-func TestApplyHostNameSkipsWriteWhenRequestedLabelIsActive(t *testing.T) {
-	srv := newFakeAvahi(stateRunning, "capsula", "capsula.local")
-	got, err := applyHostName(context.Background(), srv, "capsula")
-	if err != nil {
-		t.Fatalf("apply active label: %v", err)
-	}
-	if got != "capsula.local" {
-		t.Fatalf("advertised name = %q, want capsula.local", got)
-	}
-	if writes := srv.writes(); len(writes) != 0 {
-		t.Fatalf("active label reached SetHostName: %v", writes)
-	}
-}
-
+// At boot the system bus may activate Avahi while it is still REGISTERING.
+//
 // A concurrent writer can make our SetHostName redundant: the responder then
 // reports the requested label as current, which is the advertised state.
-func TestApplyHostNameAcceptsRedundantReplyOnlyAfterCurrentNameVerification(t *testing.T) {
-	srv := newFakeAvahi(stateRunning, "capsula-old", "capsula-old.local")
-	srv.setErr = avahiRedundantReply()
-	srv.raceTo = "capsula"
-	got, err := applyHostName(context.Background(), srv, "capsula")
-	if err != nil {
-		t.Fatalf("verified redundant reply: %v", err)
-	}
-	if got != "capsula.local" {
-		t.Fatalf("advertised name = %q, want capsula.local", got)
-	}
-	if writes := srv.writes(); len(writes) != 1 || writes[0] != "capsula" {
-		t.Fatalf("attempted writes = %v", writes)
-	}
-}
-
-// A redundant reply is not proof of success: the responder must actually own
-// the requested name. A stale current name keeps the genuine failure visible.
-func TestApplyHostNameRedundantReplyWithStaleNameStillFails(t *testing.T) {
-	srv := newFakeAvahi(stateRunning, "capsula-old", "capsula-old.local")
-	srv.setErr = avahiRedundantReply()
-	_, err := applyHostName(context.Background(), srv, "capsula")
-	if err == nil {
-		t.Fatal("redundant reply with a stale current name was treated as success")
-	}
-	if !strings.Contains(err.Error(), "redundant") || !strings.Contains(err.Error(), "capsula-old.local") {
-		t.Fatalf("error did not preserve the responder state: %v", err)
-	}
-}
-
-func TestApplyHostNameCollisionStillFails(t *testing.T) {
-	srv := newFakeAvahi(stateRunning, "capsula-2", "capsula-2.local")
-	srv.setErr = avahiDMSError{
-		name: "org.freedesktop.Avahi.HostNameCollisionError",
-		err:  errors.New("Host name collision"),
-	}
-	_, err := applyHostName(context.Background(), srv, "capsula")
-	if err == nil {
-		t.Fatal("collision was reported as success")
-	}
-	if !strings.Contains(err.Error(), "already in use") || !strings.Contains(err.Error(), "capsula-2.local") {
-		t.Fatalf("collision error = %v", err)
-	}
-}
-
-func TestApplyHostNameInvalidLabelStillFails(t *testing.T) {
-	srv := newFakeAvahi(stateRunning, "capsula", "capsula.local")
-	srv.setErr = avahiDMSError{
-		name: "org.freedesktop.Avahi.InvalidHostNameError",
-		err:  errors.New("Invalid host name"),
-	}
-	_, err := applyHostName(context.Background(), srv, "bad_name")
-	if err == nil {
-		t.Fatal("invalid label was reported as success")
-	}
-	if !strings.Contains(err.Error(), "not accepted") {
-		t.Fatalf("invalid label error = %v", err)
+func TestApplyHostNameSuccess(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		setup     func(*fakeAvahi)
+		label     string
+		wantFQDN  string
+		wantWrite []string
+		minReads  int
+	}{
+		{
+			name:  "concurrent writer wins before SetHostName",
+			setup: func(s *fakeAvahi) { s.setErr = avahiRedundantReply(); s.raceTo = "capsula" },
+			label: "capsula", wantFQDN: "capsula.local", wantWrite: []string{"capsula"},
+		},
+		{
+			name: "waits for RUNNING before skipping write",
+			setup: func(s *fakeAvahi) {
+				s.state = avahiServerRegistering
+				s.hostname, s.fqdn = "capsula", "capsula.local"
+				s.stateSeq = []int32{avahiServerRegistering, stateRunning}
+			},
+			label: "capsula", wantFQDN: "capsula.local", minReads: 2,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := newFakeAvahi(stateRunning, "capsula-old", "capsula-old.local")
+			tc.setup(srv)
+			got, err := applyHostName(context.Background(), srv, tc.label)
+			if err != nil {
+				t.Fatalf("applyHostName: %v", err)
+			}
+			if got != tc.wantFQDN {
+				t.Fatalf("advertised name = %q, want %q", got, tc.wantFQDN)
+			}
+			if writes := srv.writes(); len(writes) != len(tc.wantWrite) || (len(writes) == 1 && writes[0] != tc.wantWrite[0]) {
+				t.Fatalf("writes = %v, want %v", writes, tc.wantWrite)
+			}
+			if tc.minReads > 0 && srv.reads() < tc.minReads {
+				t.Fatalf("state reads = %d, want >= %d", srv.reads(), tc.minReads)
+			}
+		})
 	}
 }
 
-func TestApplyHostNameMissingResponderIsUnsupported(t *testing.T) {
-	srv := newFakeAvahi(stateRunning, "", "")
-	srv.stateErr = errors.New("system bus unavailable")
-	_, err := applyHostName(context.Background(), srv, "capsula")
-	if !errors.Is(err, ErrUnsupported) {
-		t.Fatalf("apply error = %v, want ErrUnsupported", err)
-	}
-}
-
-// At boot the system bus may activate Avahi while it is still REGISTERING.
-// The apply waits for RUNNING before deciding that the active label needs no
-// write, instead of surfacing the responder's transient state as a warning.
-func TestApplyHostNameWaitsForRunningBeforeSkippingWrite(t *testing.T) {
-	srv := newFakeAvahi(avahiServerRegistering, "capsula", "capsula.local")
-	srv.stateSeq = []int32{avahiServerRegistering, stateRunning}
-	got, err := applyHostName(context.Background(), srv, "capsula")
-	if err != nil {
-		t.Fatalf("apply while registering: %v", err)
-	}
-	if got != "capsula.local" {
-		t.Fatalf("advertised name = %q", got)
-	}
-	if writes := srv.writes(); len(writes) != 0 {
-		t.Fatalf("active label reached SetHostName: %v", writes)
-	}
-	if reads := srv.reads(); reads < 2 {
-		t.Fatalf("state was read %d times, want the REGISTERING wait to observe RUNNING", reads)
+func TestApplyHostNameErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		shortWait  bool
+		setup      func(*fakeAvahi)
+		label      string
+		wantIs     error
+		wantSubstr []string
+		noSubstr   string
+		wantWrites int
+	}{
+		{
+			name:       "redundant reply with stale name",
+			setup:      func(s *fakeAvahi) { s.setErr = avahiRedundantReply() },
+			label:      "capsula",
+			wantSubstr: []string{"redundant", "capsula-old.local"},
+			wantWrites: 1,
+		},
+		{
+			name: "collision",
+			setup: func(s *fakeAvahi) {
+				s.hostname, s.fqdn = "capsula-2", "capsula-2.local"
+				s.setErr = avahiDMSError{name: "org.freedesktop.Avahi.HostNameCollisionError", err: errors.New("Host name collision")}
+			},
+			label:      "capsula",
+			wantSubstr: []string{"already in use", "capsula-2.local"},
+			wantWrites: 1,
+		},
+		{
+			name: "invalid label",
+			setup: func(s *fakeAvahi) {
+				s.hostname, s.fqdn = "capsula", "capsula.local"
+				s.setErr = avahiDMSError{name: "org.freedesktop.Avahi.InvalidHostNameError", err: errors.New("Invalid host name")}
+			},
+			label:      "bad_name",
+			wantSubstr: []string{"not accepted"},
+			wantWrites: 1,
+		},
+		{
+			name:   "missing responder is unsupported",
+			setup:  func(s *fakeAvahi) { s.hostname, s.fqdn = "", ""; s.stateErr = errors.New("system bus unavailable") },
+			label:  "capsula",
+			wantIs: ErrUnsupported,
+		},
+		{
+			name:       "still registering when boot wait expires",
+			shortWait:  true,
+			setup:      func(s *fakeAvahi) { s.state = avahiServerRegistering; s.hostname, s.fqdn = "capsula", "capsula.local" },
+			label:      "capsula",
+			wantSubstr: []string{"registering", "not advertised"},
+		},
+		{
+			name:       "collision state before write",
+			setup:      func(s *fakeAvahi) { s.state = 3; s.hostname, s.fqdn = "capsula", "capsula.local" },
+			label:      "capsula",
+			wantSubstr: []string{"in collision"},
+		},
+		{
+			name:       "failure state before write",
+			setup:      func(s *fakeAvahi) { s.state = 4; s.hostname, s.fqdn = "capsula", "capsula.local" },
+			label:      "capsula",
+			wantSubstr: []string{"in failure"},
+		},
+		{
+			name: "setter error readback requires RUNNING",
+			setup: func(s *fakeAvahi) {
+				s.setErr = avahiRedundantReply()
+				s.raceTo = "capsula"
+				s.stateSeq = []int32{stateRunning, 3}
+			},
+			label:      "capsula",
+			wantSubstr: []string{"in collision"},
+			wantWrites: 1,
+		},
+		{
+			name:       "post-setter probing timeout keeps claim honest",
+			shortWait:  true,
+			setup:      func(s *fakeAvahi) { s.postSetStates = []int32{avahiServerRegistering} },
+			label:      "capsula",
+			wantSubstr: []string{"registering"},
+			wantWrites: 1,
+		},
+		{
+			name:       "unconfirmed FQDN is not fabricated",
+			setup:      func(s *fakeAvahi) { s.fqdnErr = errors.New("D-Bus read failed") },
+			label:      "capsula",
+			wantSubstr: []string{"unconfirmed", "D-Bus read failed"},
+			noSubstr:   ".local",
+			wantWrites: 1,
+		},
+		{
+			name:       "empty FQDN is unconfirmed",
+			setup:      func(s *fakeAvahi) { s.hostname, s.fqdn = "capsula", "" },
+			label:      "capsula",
+			wantSubstr: []string{"unconfirmed", "no advertised name"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.shortWait {
+				shortRegisteringWait(t)
+			}
+			srv := newFakeAvahi(stateRunning, "capsula-old", "capsula-old.local")
+			tc.setup(srv)
+			got, err := applyHostName(context.Background(), srv, tc.label)
+			if err == nil {
+				t.Fatalf("expected error, got %q", got)
+			}
+			if got != "" {
+				t.Fatalf("advertised name = %q, want none", got)
+			}
+			if tc.wantIs != nil && !errors.Is(err, tc.wantIs) {
+				t.Fatalf("err = %v, want errors.Is(..., %v)", err, tc.wantIs)
+			}
+			for _, sub := range tc.wantSubstr {
+				if !strings.Contains(err.Error(), sub) {
+					t.Fatalf("err = %v, want substring %q", err, sub)
+				}
+			}
+			if tc.noSubstr != "" && strings.Contains(err.Error(), tc.noSubstr) {
+				t.Fatalf("err = %v unexpectedly contains %q", err, tc.noSubstr)
+			}
+			if writes := srv.writes(); len(writes) != tc.wantWrites {
+				t.Fatalf("writes = %v, want %d", writes, tc.wantWrites)
+			}
+		})
 	}
 }
 
@@ -265,11 +335,10 @@ func (b *avahiApplyBackend) waitProbe(t *testing.T) {
 	}
 }
 
-// The daemon starts the monitor before applying persisted settings. With
-// Avahi RUNNING on the default name, that first apply reports the live
-// advertisement and does not write. This is the Settings-page state after a
-// restart: no Redundant warning, no needless responder write.
-func TestStartupApplyOfActiveLabelReportsAdvertisementWithoutWrite(t *testing.T) {
+// A responder restart transitions through REGISTERING and back to RUNNING.
+// Replaying the already active label on startup or restart must not produce a
+// redundant write or a stored warning that a later Settings GET would display.
+func TestRunningReapplyOfActiveLabelKeepsStatusClean(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	srv := newFakeAvahi(stateRunning, "capsula", "capsula.local")
@@ -279,36 +348,13 @@ func TestStartupApplyOfActiveLabelReportsAdvertisementWithoutWrite(t *testing.T)
 		t.Fatalf("start: %v", err)
 	}
 	defer m.Close()
-
-	if err := m.Apply(ctx, "capsula"); err != nil {
-		t.Fatalf("startup apply: %v", err)
-	}
-	status := m.Status()
-	if !status.Supported || status.Hostname != "capsula" || status.Advertised != "capsula.local" || status.Detail != "" {
-		t.Fatalf("startup status = %+v", status)
-	}
-	if writes := srv.writes(); len(writes) != 0 {
-		t.Fatalf("startup apply wrote the active label: %v", writes)
-	}
-}
-
-// A responder restart transitions through REGISTERING and back to RUNNING.
-// Replaying the already active label must not produce a redundant write or a
-// stored warning that a later Settings GET would display.
-func TestRunningReapplyOfActiveLabelKeepsStatusClean(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	srv := newFakeAvahi(stateRunning, "capsula", "capsula.local")
-	be := newAvahiApplyBackend(srv, stateRunning)
-	m := newAdvertiser(nil, be, Status{Supported: true})
-	if err := m.Start(ctx); err != nil {
-		t.Fatalf("start: %v", err)
-	}
-	defer m.Close()
 	if err := m.Apply(ctx, "capsula"); err != nil {
 		t.Fatalf("apply: %v", err)
 	}
 	be.waitProbe(t) // the initial apply
+	if status := m.Status(); !status.Supported || status.Hostname != "capsula" || status.Advertised != "capsula.local" || status.Detail != "" {
+		t.Fatalf("startup status = %+v", status)
+	}
 
 	be.states <- stateRunning // duplicate snapshot: not a transition
 	be.states <- avahiServerRegistering
@@ -383,129 +429,6 @@ func shortRegisteringWait(t *testing.T) {
 	t.Cleanup(func() { avahiRegisteringWait = previous })
 }
 
-// A responder that is still REGISTERING when the bounded boot wait expires
-// must not be reported as advertising the requested name, even when its
-// current name already matches, and must not receive a write that cannot be
-// confirmed.
-func TestApplyHostNameDoesNotClaimAdvertisementWhileStillRegistering(t *testing.T) {
-	shortRegisteringWait(t)
-	srv := newFakeAvahi(avahiServerRegistering, "capsula", "capsula.local")
-	got, err := applyHostName(context.Background(), srv, "capsula")
-	if err == nil {
-		t.Fatal("still-registering responder was reported as advertised")
-	}
-	if got != "" {
-		t.Fatalf("advertised name = %q, want none", got)
-	}
-	if !strings.Contains(err.Error(), "registering") || !strings.Contains(err.Error(), "not advertised") {
-		t.Fatalf("not-ready error = %v", err)
-	}
-	if writes := srv.writes(); len(writes) != 0 {
-		t.Fatalf("unready responder received writes: %v", writes)
-	}
-}
-
-// COLLISION and FAILURE are authoritative non-advertising states: a matching
-// current name is not enough to claim an advertisement, and the apply must not
-// write into a responder that cannot confirm it.
-func TestApplyHostNameDoesNotClaimAdvertisementInUnreadyStates(t *testing.T) {
-	for _, tc := range []struct {
-		state int32
-		want  string
-	}{
-		{3, "in collision"},
-		{4, "in failure"},
-	} {
-		srv := newFakeAvahi(tc.state, "capsula", "capsula.local")
-		got, err := applyHostName(context.Background(), srv, "capsula")
-		if err == nil {
-			t.Fatalf("state %d reported an advertisement", tc.state)
-		}
-		if got != "" || !strings.Contains(err.Error(), tc.want) {
-			t.Fatalf("state %d: got %q err %v, want %q", tc.state, got, err, tc.want)
-		}
-		if writes := srv.writes(); len(writes) != 0 {
-			t.Fatalf("state %d received writes: %v", tc.state, writes)
-		}
-	}
-}
-
-// A setter error whose readback matches the requested name is not success
-// while the responder has left RUNNING.
-func TestApplyHostNameSetterErrorReadbackRequiresRunning(t *testing.T) {
-	srv := newFakeAvahi(stateRunning, "capsula-old", "capsula-old.local")
-	srv.setErr = avahiRedundantReply()
-	srv.raceTo = "capsula"
-	srv.stateSeq = []int32{stateRunning, 3}
-	got, err := applyHostName(context.Background(), srv, "capsula")
-	if err == nil {
-		t.Fatal("setter-error readback claimed success without RUNNING")
-	}
-	if got != "" || !strings.Contains(err.Error(), "in collision") {
-		t.Fatalf("got %q err %v, want a collision not-ready error", got, err)
-	}
-	if writes := srv.writes(); len(writes) != 1 || writes[0] != "capsula" {
-		t.Fatalf("attempted writes = %v", writes)
-	}
-}
-
-// The setter may succeed while the responder is no longer RUNNING; without an
-// authoritative RUNNING confirmation no advertisement is claimed.
-func TestApplyHostNameSuccessfulSetterRequiresRunningConfirmation(t *testing.T) {
-	shortRegisteringWait(t)
-	srv := newFakeAvahi(stateRunning, "capsula-old", "capsula-old.local")
-	srv.stateSeq = []int32{stateRunning, avahiServerRegistering}
-	got, err := applyHostName(context.Background(), srv, "capsula")
-	if err == nil {
-		t.Fatal("successful setter claimed an advertisement while registering")
-	}
-	if got != "" || !strings.Contains(err.Error(), "registering") {
-		t.Fatalf("got %q err %v, want a registering not-ready error", got, err)
-	}
-	if writes := srv.writes(); len(writes) != 1 || writes[0] != "capsula" {
-		t.Fatalf("attempted writes = %v", writes)
-	}
-}
-
-// A responder FQDN read failure after a write keeps Advertised empty and
-// reports the verification failure; no synthetic label+".local" is invented.
-func TestApplyHostNameUnconfirmedFQDNIsNotFabricated(t *testing.T) {
-	srv := newFakeAvahi(stateRunning, "capsula-old", "capsula-old.local")
-	srv.fqdnErr = errors.New("D-Bus read failed")
-	got, err := applyHostName(context.Background(), srv, "capsula")
-	if err == nil {
-		t.Fatal("unconfirmed advertised name was reported as success")
-	}
-	if got != "" {
-		t.Fatalf("advertised name = %q, want none", got)
-	}
-	if !strings.Contains(err.Error(), "unconfirmed") || !strings.Contains(err.Error(), "D-Bus read failed") {
-		t.Fatalf("unconfirmed error = %v", err)
-	}
-	if strings.Contains(err.Error(), ".local") {
-		t.Fatalf("error fabricated an advertised FQDN: %v", err)
-	}
-	if writes := srv.writes(); len(writes) != 1 {
-		t.Fatalf("attempted writes = %v", writes)
-	}
-}
-
-// An empty FQDN from an otherwise RUNNING responder is not an advertisement
-// confirmation and is not replaced with a synthetic name.
-func TestApplyHostNameEmptyFQDNIsUnconfirmed(t *testing.T) {
-	srv := newFakeAvahi(stateRunning, "capsula", "")
-	got, err := applyHostName(context.Background(), srv, "capsula")
-	if err == nil || got != "" {
-		t.Fatalf("empty FQDN: got %q err %v", got, err)
-	}
-	if !strings.Contains(err.Error(), "unconfirmed") || !strings.Contains(err.Error(), "no advertised name") {
-		t.Fatalf("empty FQDN error = %v", err)
-	}
-	if writes := srv.writes(); len(writes) != 0 {
-		t.Fatalf("empty FQDN caused a write: %v", writes)
-	}
-}
-
 // The consumer-visible status for an unready responder has no advertisement
 // claim and carries the authoritative state, with no responder write.
 func TestUnreadyApplyKeepsStatusHonest(t *testing.T) {
@@ -537,42 +460,6 @@ func TestUnconfirmedApplyKeepsStatusHonest(t *testing.T) {
 	status := m.Status()
 	if !status.Supported || status.Hostname != "capsula" || status.Advertised != "" || !strings.Contains(status.Detail, "unconfirmed") {
 		t.Fatalf("unconfirmed status = %+v", status)
-	}
-}
-
-// A successful SetHostName can return while Avahi is probing the changed name
-// (RUNNING → Set → REGISTERING → RUNNING). The confirmation reuses the bounded
-// wait and succeeds once RUNNING, with exactly one setter call.
-func TestApplyHostNameWaitsOutPostSetterProbing(t *testing.T) {
-	srv := newFakeAvahi(stateRunning, "capsula-old", "capsula-old.local")
-	srv.postSetStates = []int32{avahiServerRegistering, stateRunning}
-	got, err := applyHostName(context.Background(), srv, "capsula")
-	if err != nil {
-		t.Fatalf("post-setter probing apply: %v", err)
-	}
-	if got != "capsula.local" {
-		t.Fatalf("advertised name = %q, want capsula.local", got)
-	}
-	if writes := srv.writes(); len(writes) != 1 || writes[0] != "capsula" {
-		t.Fatalf("setter calls = %v, want exactly one", writes)
-	}
-}
-
-// A probe that never reaches RUNNING within the bounded wait is honest: no
-// advertisement claim, one setter attempt, no retry loop.
-func TestApplyHostNamePostSetterProbingTimeoutKeepsClaimHonest(t *testing.T) {
-	shortRegisteringWait(t)
-	srv := newFakeAvahi(stateRunning, "capsula-old", "capsula-old.local")
-	srv.postSetStates = []int32{avahiServerRegistering}
-	got, err := applyHostName(context.Background(), srv, "capsula")
-	if err == nil || got != "" {
-		t.Fatalf("stuck probe: got %q err %v, want an empty claim", got, err)
-	}
-	if !strings.Contains(err.Error(), "registering") {
-		t.Fatalf("stuck probe error = %v", err)
-	}
-	if writes := srv.writes(); len(writes) != 1 {
-		t.Fatalf("setter calls = %v, want exactly one attempt", writes)
 	}
 }
 

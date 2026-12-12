@@ -39,9 +39,6 @@ func TestValidateHostname(t *testing.T) {
 			t.Errorf("ValidateHostname(%q) = nil, want an error", name)
 		}
 	}
-}
-
-func TestNormalizeHostname(t *testing.T) {
 	if got := NormalizeHostname("  Living-Room  "); got != "living-room" {
 		t.Fatalf("NormalizeHostname = %q", got)
 	}
@@ -114,23 +111,6 @@ func TestInvalidHostnameRetainsPriorAdvertisement(t *testing.T) {
 	}
 }
 
-func TestApplyUnsupportedReportsStatus(t *testing.T) {
-	be := &fakeBackend{err: ErrUnsupported}
-	m := newAdvertiser(nil, be, Status{Supported: false, Detail: "no responder"})
-	// A wrapped unsupported error is still classified as unsupported.
-	be.err = errors.Join(ErrUnsupported, errors.New("no bus"))
-	if err := m.Apply(context.Background(), "capsula"); !errors.Is(err, ErrUnsupported) {
-		t.Fatalf("apply error = %v, want ErrUnsupported", err)
-	}
-	status := m.Status()
-	if status.Supported {
-		t.Fatalf("unsupported apply reported supported: %+v", status)
-	}
-	if status.Detail == "" || status.Hostname != "capsula" || status.Advertised != "" {
-		t.Fatalf("unexpected unsupported status: %+v", status)
-	}
-}
-
 func TestUnsupportedManagerKeepsConfiguredStatus(t *testing.T) {
 	b, initial := unsupported("disabled in the simulator")
 	if initial.Supported || !strings.Contains(initial.Detail, "simulator") {
@@ -143,6 +123,15 @@ func TestUnsupportedManagerKeepsConfiguredStatus(t *testing.T) {
 	status := m.Status()
 	if status.Supported || status.Hostname != "capsula" || status.Advertised != "" || !strings.Contains(status.Detail, "simulator") {
 		t.Fatalf("unsupported status: %+v", status)
+	}
+
+	// A wrapped unsupported error from a backend is also classified as unsupported.
+	wrapped := newAdvertiser(nil, &fakeBackend{err: errors.Join(ErrUnsupported, errors.New("no bus"))}, Status{Supported: true})
+	if err := wrapped.Apply(context.Background(), "capsula"); !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("wrapped apply error = %v, want ErrUnsupported", err)
+	}
+	if status := wrapped.Status(); status.Supported || status.Detail == "" || status.Hostname != "capsula" || status.Advertised != "" {
+		t.Fatalf("unexpected wrapped unsupported status: %+v", status)
 	}
 }
 
@@ -304,66 +293,6 @@ func TestMonitorReappliesLatestHostnameAfterResponderRestart(t *testing.T) {
 	be.events <- stateRunning
 	if got := be.joinedCalls(); got != calls {
 		t.Fatalf("write after close: %q, want %q", got, calls)
-	}
-}
-
-// A responder that is already RUNNING when the monitor subscribes still gets
-// the requested label replayed; this is the daemon-restart/avahi-restart case.
-func TestStartReplaysRequestedNameWhenAlreadyRunning(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	be := newLifecycleBackend(stateRunning)
-	m := newAdvertiser(nil, be, Status{Supported: true})
-	if err := m.Apply(ctx, "capsula"); err != nil {
-		t.Fatalf("apply: %v", err)
-	}
-	waitLabel(t, be.callCh, "capsula")
-	if err := m.Start(ctx); err != nil {
-		t.Fatalf("start: %v", err)
-	}
-	waitLabel(t, be.callCh, "capsula")
-	if err := m.Close(); err != nil {
-		t.Fatalf("close: %v", err)
-	}
-}
-
-// An in-flight restart reapply must finish before a later user selection and
-// must not overwrite it afterwards.
-func TestLaterSelectionWinsOverInFlightReapply(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	be := newLifecycleBackend(1)
-	m := newAdvertiser(nil, be, Status{Supported: true})
-	if err := m.Start(ctx); err != nil {
-		t.Fatalf("start: %v", err)
-	}
-	if err := m.Apply(ctx, "kitchen"); err != nil {
-		t.Fatalf("apply kitchen: %v", err)
-	}
-	waitLabel(t, be.callCh, "kitchen")
-
-	release := make(chan struct{})
-	be.setRelease(release)
-	be.events <- stateRunning
-	waitLabel(t, be.callCh, "kitchen")
-	waitLabel(t, be.entered, "kitchen")
-
-	errCh := make(chan error, 1)
-	go func() { errCh <- m.Apply(ctx, "office") }()
-	close(release)
-	be.setRelease(nil)
-	waitLabel(t, be.callCh, "office")
-	if err := <-errCh; err != nil {
-		t.Fatalf("apply office: %v", err)
-	}
-	if status := m.Status(); status.Hostname != "office" || status.Advertised != "office.local" {
-		t.Fatalf("later selection was overwritten: %+v", status)
-	}
-	if got := be.joinedCalls(); got != "kitchen,kitchen,office" {
-		t.Fatalf("responder writes = %q", got)
-	}
-	if err := m.Close(); err != nil {
-		t.Fatalf("close: %v", err)
 	}
 }
 

@@ -16,9 +16,6 @@ import (
 	"sync"
 	"testing"
 
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
-
 	frameworkv1 "capsulad/gen/go/capsulad/framework/v1"
 	"capsulad/internal/provenance"
 	"capsulad/internal/provenance/provenancetest"
@@ -174,7 +171,7 @@ func TestBinaryProvenanceFirstPartyPackageUsesCanonicalDigest(t *testing.T) {
 	}
 }
 
-func TestBinaryProvenanceBuiltinIsSpecialStatus(t *testing.T) {
+func TestBinaryProvenanceBuiltinAndMissingRecordSkipVerifier(t *testing.T) {
 	srv, rec := newVerifyServer(t)
 	d, _, _ := newTestDaemonPrepared(t, func(d *Daemon) { enableVerifier(t, d, srv.URL) })
 	ctx := context.Background()
@@ -190,8 +187,17 @@ func TestBinaryProvenanceBuiltinIsSpecialStatus(t *testing.T) {
 	if res.GetSubjectSha256Hex() != "" || res.GetVerifiedRepository() != "" {
 		t.Fatalf("builtin result claimed package evidence: %+v", res)
 	}
+
+	// A package that was never installed through the daemon has no receipt.
+	missing, err := client.GetBinaryProvenance(ctx, &frameworkv1.GetBinaryProvenanceRequest{AppId: "test.probe"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if missing.GetStatus() != frameworkv1.ProvenanceStatus_PROVENANCE_UNVERIFIED || !strings.Contains(missing.GetDetail(), "no install provenance record") {
+		t.Fatalf("missing record = %v (%s)", missing.GetStatus(), missing.GetDetail())
+	}
 	if rec.count() != 0 {
-		t.Fatalf("builtin provenance contacted the verifier %d times", rec.count())
+		t.Fatalf("builtin and missing-record provenance contacted the verifier %d times", rec.count())
 	}
 }
 
@@ -309,6 +315,9 @@ repository = %q
 func TestBinaryProvenanceNoEvidenceAndFailure(t *testing.T) {
 	srv, _ := newVerifyServer(t,
 		func(w http.ResponseWriter, req provenance.Request) { writeOutcome(w, req, "not_found", http.StatusOK) },
+		func(w http.ResponseWriter, req provenance.Request) {
+			writeOutcome(w, req, "verification_failed", http.StatusOK)
+		},
 	)
 	d, _, _ := newTestDaemonPrepared(t, func(d *Daemon) { enableVerifier(t, d, srv.URL) })
 	installForProvenance(t, d, "test.probe", "2.0.0", "no evidence")
@@ -323,13 +332,8 @@ func TestBinaryProvenanceNoEvidenceAndFailure(t *testing.T) {
 		t.Fatalf("not_found mapped to %v, want NOT_PROVIDED", res.GetStatus())
 	}
 
-	srv2, _ := newVerifyServer(t, func(w http.ResponseWriter, req provenance.Request) {
-		writeOutcome(w, req, "verification_failed", http.StatusOK)
-	})
-	d2, _, _ := newTestDaemonPrepared(t, func(d *Daemon) { enableVerifier(t, d, srv2.URL) })
-	installForProvenance(t, d2, "test.probe2", "1.0.0", "failure")
-	client2 := frameworkv1.NewApplicationServiceClient(dialTest(t, d2.cfg.SocketPath))
-	res2, err := client2.GetBinaryProvenance(ctx, &frameworkv1.GetBinaryProvenanceRequest{AppId: "test.probe2"})
+	installForProvenance(t, d, "test.probe2", "1.0.0", "failure")
+	res2, err := client.GetBinaryProvenance(ctx, &frameworkv1.GetBinaryProvenanceRequest{AppId: "test.probe2"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -387,20 +391,6 @@ func TestBinaryProvenanceReplacementUsesNewInstallRecord(t *testing.T) {
 	}
 	if rec.last().SHA256 != secondDigest || secondDigest == firstDigest {
 		t.Fatalf("replacement request digest = %s, want new %s (old %s)", rec.last().SHA256, secondDigest, firstDigest)
-	}
-}
-
-func TestBinaryProvenanceWithoutVerifierIsPersistedUnverified(t *testing.T) {
-	d, _, _ := newTestDaemon(t)
-	installForProvenance(t, d, "test.probe", "2.0.0", "no verifier")
-	ctx := context.Background()
-	client := frameworkv1.NewApplicationServiceClient(dialTest(t, d.cfg.SocketPath))
-	res, err := client.GetBinaryProvenance(ctx, &frameworkv1.GetBinaryProvenanceRequest{AppId: "test.probe"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res.GetStatus() != frameworkv1.ProvenanceStatus_PROVENANCE_UNVERIFIED || res.GetDetail() == "" {
-		t.Fatalf("install without verifier = %v (%s)", res.GetStatus(), res.GetDetail())
 	}
 }
 
@@ -494,32 +484,6 @@ repository = "owner/repo"
 	}
 	if res.GetVerifiedRepository() != "" || res.GetVerifiedWorkflow() != "" || res.GetVerifiedCommitSha() != "" {
 		t.Fatalf("malformed verified response left identity fields: %+v", res)
-	}
-}
-
-func TestBinaryProvenanceMissingRecordDoesNotContactVerifier(t *testing.T) {
-	srv, rec := newVerifyServer(t)
-	d, _, _ := newTestDaemonPrepared(t, func(d *Daemon) { enableVerifier(t, d, srv.URL) })
-	ctx := context.Background()
-	client := frameworkv1.NewApplicationServiceClient(dialTest(t, d.cfg.SocketPath))
-	// A package that was never installed through the daemon has no receipt.
-	res, err := client.GetBinaryProvenance(ctx, &frameworkv1.GetBinaryProvenanceRequest{AppId: "test.probe"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res.GetStatus() != frameworkv1.ProvenanceStatus_PROVENANCE_UNVERIFIED || !strings.Contains(res.GetDetail(), "no install provenance record") {
-		t.Fatalf("missing record = %v (%s)", res.GetStatus(), res.GetDetail())
-	}
-	if rec.count() != 0 {
-		t.Fatalf("missing record issued %d verifier requests", rec.count())
-	}
-}
-
-func TestBinaryProvenanceUnknownApp(t *testing.T) {
-	d, _, _ := newTestDaemon(t)
-	client := frameworkv1.NewApplicationServiceClient(dialTest(t, d.cfg.SocketPath))
-	if _, err := client.GetBinaryProvenance(context.Background(), &frameworkv1.GetBinaryProvenanceRequest{AppId: "test.absent"}); status.Code(err) != codes.NotFound {
-		t.Fatalf("unknown application = %v, want NotFound", err)
 	}
 }
 

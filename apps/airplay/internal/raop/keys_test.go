@@ -31,48 +31,6 @@ import (
 // The explicit sha1 OAEP parameters name the OpenSSL defaults that
 // shairport-sync relies on in common.c rsa_apply(), RSA_MODE_KEY.
 
-func TestGenerateKeyPairRoundTrip(t *testing.T) {
-	kp, err := GenerateKeyPair()
-	if err != nil {
-		t.Fatalf("GenerateKeyPair: %v", err)
-	}
-
-	priv, err := x509.ParsePKCS1PrivateKey(kp.PrivateKey)
-	if err != nil {
-		t.Fatalf("PrivateKey is not PKCS#1 DER: %v", err)
-	}
-	if priv.N.BitLen() != 2048 {
-		t.Errorf("key size = %d bits, want 2048", priv.N.BitLen())
-	}
-
-	pubDER, err := base64.StdEncoding.DecodeString(kp.PublicTXT)
-	if err != nil {
-		t.Fatalf("PublicTXT is not base64: %v", err)
-	}
-	pub, err := x509.ParsePKCS1PublicKey(pubDER)
-	if err != nil {
-		t.Fatalf("PublicTXT is not a PKCS#1 public key: %v", err)
-	}
-	if pub.N.Cmp(priv.N) != 0 || pub.E != priv.E {
-		t.Error("PublicTXT does not match the private key")
-	}
-
-	// Encrypt with the published key using the reference padding mode, and
-	// recover the AES key through the frozen API.
-	want := []byte("0123456789abcdef")
-	blob, err := rsa.EncryptOAEP(sha1.New(), rand.Reader, pub, want, nil)
-	if err != nil {
-		t.Fatalf("EncryptOAEP: %v", err)
-	}
-	got, err := kp.DecryptAESKey(blob)
-	if err != nil {
-		t.Fatalf("DecryptAESKey: %v", err)
-	}
-	if !bytes.Equal(got, want) {
-		t.Errorf("DecryptAESKey = %q, want %q", got, want)
-	}
-}
-
 func TestOpenSSLFixture(t *testing.T) {
 	privDER := readTestFile(t, "openssl_rsa_priv.der")
 	pubDER := readTestFile(t, "openssl_rsa_pub.der")
@@ -93,16 +51,13 @@ func TestOpenSSLFixture(t *testing.T) {
 	if want := []byte("0123456789abcdef"); !bytes.Equal(got, want) {
 		t.Errorf("DecryptAESKey = %q, want %q", got, want)
 	}
-}
 
-// TestDecryptAESKeyUsesSHA1OAEP proves the fixture is SHA-1 OAEP: the same
-// ciphertext must not decrypt with SHA-256 OAEP.
-func TestDecryptAESKeyUsesSHA1OAEP(t *testing.T) {
-	priv, err := x509.ParsePKCS1PrivateKey(readTestFile(t, "openssl_rsa_priv.der"))
+	// Prove the fixture uses SHA-1 OAEP: the same ciphertext must not decrypt
+	// with SHA-256 OAEP.
+	priv, err := x509.ParsePKCS1PrivateKey(privDER)
 	if err != nil {
 		t.Fatalf("parse fixture: %v", err)
 	}
-	ciphertext := readTestFile(t, "openssl_oaep_sha1_aes.enc")
 	if _, err := rsa.DecryptOAEP(sha256.New(), rand.Reader, priv, ciphertext, nil); err == nil {
 		t.Fatal("SHA-256 OAEP decrypted a SHA-1 OAEP ciphertext")
 	}
@@ -153,6 +108,13 @@ func TestAnnounceDecryptRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GenerateKeyPair: %v", err)
 	}
+	priv, err := x509.ParsePKCS1PrivateKey(kp.PrivateKey)
+	if err != nil {
+		t.Fatalf("PrivateKey is not PKCS#1 DER: %v", err)
+	}
+	if priv.N.BitLen() != 2048 {
+		t.Errorf("key size = %d bits, want 2048", priv.N.BitLen())
+	}
 	pubDER, err := base64.StdEncoding.DecodeString(kp.PublicTXT)
 	if err != nil {
 		t.Fatalf("PublicTXT: %v", err)
@@ -160,6 +122,9 @@ func TestAnnounceDecryptRoundTrip(t *testing.T) {
 	pub, err := x509.ParsePKCS1PublicKey(pubDER)
 	if err != nil {
 		t.Fatalf("parse public key: %v", err)
+	}
+	if pub.N.Cmp(priv.N) != 0 || pub.E != priv.E {
+		t.Error("PublicTXT does not match the private key")
 	}
 
 	wantKey := []byte("abcdefghijklmnop")

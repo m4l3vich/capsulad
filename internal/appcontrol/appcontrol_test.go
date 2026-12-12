@@ -192,8 +192,11 @@ func TestPolicyRejections(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			resp := exchange(t, child, tc.request)
-			if resp.body.OK || resp.body.Error == "" {
-				t.Fatalf("response = %+v, want an error", resp.body)
+			if resp.body.OK || resp.body.Error == "" || resp.body.ID != 0 {
+				t.Fatalf("response = %+v, want an id-0 error", resp.body)
+			}
+			if resp.body.Status != StatusInvalidArgument {
+				t.Fatalf("status = %d, want %d (%+v)", resp.body.Status, StatusInvalidArgument, resp.body)
 			}
 			if len(resp.fds) != 0 {
 				resp.closeFDs(t)
@@ -279,30 +282,6 @@ func TestSendErrorClosesDupWithoutLeak(t *testing.T) {
 }
 
 func itoa(n int) string { return strconv.Itoa(n) }
-
-func TestErrorStatusClassification(t *testing.T) {
-	_, child := newTestManager(t)
-	resp := exchange(t, child, listenRequest{Op: "listen", Protocol: "tcp", Bind: "127.0.0.1", Port: 80})
-	if resp.body.Status != StatusInvalidArgument {
-		t.Fatalf("policy refusal status = %d, want %d (%+v)", resp.body.Status, StatusInvalidArgument, resp.body)
-	}
-
-	// Occupy an ephemeral port so the daemon's bind fails with the transport
-	// class rather than a policy class.
-	occupied, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer occupied.Close()
-	port := occupied.Addr().(*net.TCPAddr).Port
-	resp = exchange(t, child, listenRequest{Op: "listen", Protocol: "tcp", Bind: "127.0.0.1", Port: port})
-	if resp.body.Status != StatusTransport {
-		t.Fatalf("bind failure status = %d, want %d (%+v)", resp.body.Status, StatusTransport, resp.body)
-	}
-	if len(resp.fds) != 0 {
-		resp.closeFDs(t)
-	}
-}
 
 // TestControlRepliesEchoRequestID proves the reply carries the request id on
 // every path: success, policy refusal, transport failure and unknown op. An app
@@ -408,23 +387,6 @@ func TestControlRepliesAreOrderedPerRequestID(t *testing.T) {
 	}
 	if resp.body.Status != StatusInvalidArgument {
 		t.Fatalf("refusal status = %d, want %d", resp.body.Status, StatusInvalidArgument)
-	}
-}
-
-// TestControlUndecodableRequestStillReplies covers the one reply that cannot
-// name an id: the request itself was not JSON. The reply must still be a
-// refusal with the invalid-argument class, never a crash or a silent drop.
-func TestControlUndecodableRequestStillReplies(t *testing.T) {
-	_, child := newTestManager(t)
-	resp := exchange(t, child, "{not json")
-	if resp.body.OK || resp.body.Error == "" || resp.body.ID != 0 {
-		t.Fatalf("response = %+v, want an id-0 refusal", resp.body)
-	}
-	if resp.body.Status != StatusInvalidArgument {
-		t.Fatalf("status = %d, want %d", resp.body.Status, StatusInvalidArgument)
-	}
-	if len(resp.fds) != 0 {
-		resp.closeFDs(t)
 	}
 }
 

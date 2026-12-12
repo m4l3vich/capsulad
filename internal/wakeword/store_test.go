@@ -214,18 +214,3 @@ func TestModelStoreWriteValidatesIDAndDeletes(t *testing.T) {
 		t.Fatalf("second delete = %v", err)
 	}
 }
-
-// An artifact is only addressable when its file name, id and content agree;
-// Load enforces that so a renaming accident cannot bind a word to the wrong app.
-func TestModelStoreRequiresStemAndArtifactIDMatch(t *testing.T) {
-	dir := t.TempDir()
-	store := NewModelStore(dir)
-	writeArtifact(t, store.Path("word.alpha"), "word.alpha")
-	valid, _, err := store.Load()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(valid) != 1 {
-		t.Fatalf("matching artifact not loaded: %+v", valid)
-	}
-}

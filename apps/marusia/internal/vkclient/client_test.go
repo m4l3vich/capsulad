@@ -1318,60 +1318,56 @@ func TestEOSLeavesTheRequestSideOpen(t *testing.T) {
 	}
 }
 
-func TestBuildInitKeywordMediaState(t *testing.T) {
-	init := BuildInit(SpeechOptions{Format: FormatWave, Keyword: "marusya", KeywordInAudio: true,
-		HWID: "9F25725B"}, testSerial, "44.91")
-	params := init.GetKeywordOptions().GetKwParams()
-	if params.GetMediaState() != clientpb.MediaState_MEDIA_STATE_STOP {
-		t.Fatalf("media_state = %v, want STOP (the service refuses an unspecified state)",
-			params.GetMediaState())
-	}
-
-	playing := BuildInit(SpeechOptions{Format: FormatWave, Keyword: "marusya", KeywordInAudio: true,
-		HWID: "9F25725B", MediaState: clientpb.MediaState_MEDIA_STATE_PLAY}, testSerial, "44.91")
-	if got := playing.GetKeywordOptions().GetKwParams().GetMediaState(); got != clientpb.MediaState_MEDIA_STATE_PLAY {
-		t.Fatalf("explicit media_state = %v", got)
-	}
-	// An absent variant is rejected by the service ("unknown keyword type"), so
-	// a turn without a keyword states no_kw explicitly.
-	plain := BuildInit(SpeechOptions{Format: FormatWave}, testSerial, "44.91").GetKeywordOptions()
-	if plain.GetNoKw() == nil {
-		t.Fatalf("no_keyword init = %+v, want no_kw", plain)
-	}
-	if plain.GetKwParams() != nil {
-		t.Fatalf("no_keyword init carried kw_params: %+v", plain.GetKwParams())
-	}
-}
-
-// The recovery token is the only capability evidence the device leaks, and the
-// init field it fills was the one field the previous build omitted entirely.
-// These tests pin the exact bytes so a future refactor cannot silently drop
-// them back to a bare init.
-func TestBuildInitSendsTheRecoveredCapabilitiesPayload(t *testing.T) {
-	init := BuildInit(SpeechOptions{Format: FormatWave}, testSerial, "44.91")
-	capabilities := init.GetClientOptions().GetCapabilities()
-	if capabilities == nil {
-		t.Fatal("init has no RequestClientOptions.capabilities")
-	}
-	const want = `{"capabilities_hex":"31c0255a004201d1408a235de880400000"}`
-	if got := string(capabilities.GetJson()); got != want {
-		t.Fatalf("capabilities.json = %q, want %q", got, want)
-	}
-	if got := DefaultCapabilitiesHex; got != "31c0255a004201d1408a235de880400000" {
-		t.Fatalf("DefaultCapabilitiesHex = %q", got)
-	}
-
-	// The payload is also present on the wire, not just in the struct.
-	payload, err := proto.Marshal(init)
-	if err != nil {
-		t.Fatalf("marshal: %v", err)
-	}
-	decoded := &phrasepb.SpeechRequestInit{}
-	if err := proto.Unmarshal(payload, decoded); err != nil {
-		t.Fatalf("unmarshal: %v", err)
-	}
-	if got := string(decoded.GetClientOptions().GetCapabilities().GetJson()); got != want {
-		t.Fatalf("round-tripped capabilities.json = %q, want %q", got, want)
+// kw_params is only valid when the uploaded phrase begins with the keyword;
+// the service confirms the keyword from the received audio, so a capture whose
+// audio starts at the command (a touch or API activation) sends no_kw, and any
+// keyword turn must specify an explicit MediaState.
+func TestBuildInitKeywordPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		opts      SpeechOptions
+		wantMode  string
+		wantMedia clientpb.MediaState
+	}{
+		{
+			name:      "keyword in audio defaults to STOP",
+			opts:      SpeechOptions{Format: FormatWave, Keyword: "marusya", KeywordInAudio: true, HWID: "9F25725B"},
+			wantMode:  "kw_params",
+			wantMedia: clientpb.MediaState_MEDIA_STATE_STOP,
+		},
+		{
+			name:      "keyword in audio preserves explicit PLAY",
+			opts:      SpeechOptions{Format: FormatWave, Keyword: "marusya", KeywordInAudio: true, HWID: "9F25725B", MediaState: clientpb.MediaState_MEDIA_STATE_PLAY},
+			wantMode:  "kw_params",
+			wantMedia: clientpb.MediaState_MEDIA_STATE_PLAY,
+		},
+		{
+			name:     "command-first keyword sends no_kw",
+			opts:     SpeechOptions{Format: FormatWave, Keyword: "marusya", HWID: "9F25725B"},
+			wantMode: "no_kw",
+		},
+		{
+			name:     "plain no-keyword sends no_kw",
+			opts:     SpeechOptions{Format: FormatWave},
+			wantMode: "no_kw",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.opts.KeywordMode(); got != tc.wantMode {
+				t.Fatalf("KeywordMode() = %q, want %q", got, tc.wantMode)
+			}
+			kw := BuildInit(tc.opts, testSerial, "44.91").GetKeywordOptions()
+			if tc.wantMode == "kw_params" {
+				params := kw.GetKwParams()
+				if params == nil || params.GetKeyword() != "marusya" || params.GetMediaState() != tc.wantMedia {
+					t.Fatalf("kw_params = %+v, want keyword=marusya media=%v", params, tc.wantMedia)
+				}
+				return
+			}
+			if kw.GetNoKw() == nil || kw.GetKwParams() != nil {
+				t.Fatalf("keyword_options = %+v, want no_kw only", kw)
+			}
+		})
 	}
 }
 
@@ -1395,33 +1391,6 @@ func TestBuildInitUsesAnOverriddenCapabilitiesAndClientData(t *testing.T) {
 	plain := BuildInit(SpeechOptions{Format: FormatWave}, testSerial, "44.91")
 	if plain.GetClientOptions().GetClientData() != nil {
 		t.Fatalf("client_data = %+v, want unset", plain.GetClientOptions().GetClientData())
-	}
-}
-
-// kw_params is only valid when the uploaded phrase begins with the keyword;
-// the service confirms the keyword from the received audio, so a capture whose
-// audio starts at the command (a touch or API activation) can only ever be
-// answered with "keyword not confirmed".
-func TestBuildInitKeywordRequiresTheKeywordInAudio(t *testing.T) {
-	commandFirst := BuildInit(SpeechOptions{Format: FormatWave, Keyword: "marusya", HWID: "9F25725B"},
-		testSerial, "44.91")
-	if commandFirst.GetKeywordOptions().GetNoKw() == nil {
-		t.Fatalf("command-first keyword init = %+v, want no_kw", commandFirst.GetKeywordOptions())
-	}
-	if params := commandFirst.GetKeywordOptions().GetKwParams(); params != nil {
-		t.Fatalf("command-first init claimed kw_params: %+v", params)
-	}
-	if got := (SpeechOptions{Keyword: "marusya"}).KeywordMode(); got != "no_kw" {
-		t.Fatalf("KeywordMode = %q, want no_kw", got)
-	}
-
-	fullUtterance := BuildInit(SpeechOptions{Format: FormatWave, Keyword: "marusya",
-		KeywordInAudio: true, HWID: "9F25725B"}, testSerial, "44.91")
-	if params := fullUtterance.GetKeywordOptions().GetKwParams(); params == nil || params.GetKeyword() != "marusya" {
-		t.Fatalf("whole-utterance init kw_params = %+v", params)
-	}
-	if got := (SpeechOptions{Keyword: "marusya", KeywordInAudio: true}).KeywordMode(); got != "kw_params" {
-		t.Fatalf("KeywordMode = %q, want kw_params", got)
 	}
 }
 
@@ -1477,6 +1446,9 @@ func TestValidateCapabilitiesJSON(t *testing.T) {
 const wantInitWireHex = "0a020801120308e8071a6b0a3b0a397b226361706162696c69746965735f686578223a2233316330323535613030343230316431343038613233356465383830343030303030227d12060a041a022001220d4575726f70652f4d6f73636f7762150a0c534e2d544553542d30303031120534342e3931200132022200"
 
 func TestBuildInitWireBytes(t *testing.T) {
+	if got := DefaultCapabilitiesHex; got != "31c0255a004201d1408a235de880400000" {
+		t.Fatalf("DefaultCapabilitiesHex = %q", got)
+	}
 	init := BuildInit(SpeechOptions{
 		Format:           FormatWave,
 		Timezone:         "Europe/Moscow",
@@ -1488,6 +1460,15 @@ func TestBuildInitWireBytes(t *testing.T) {
 	}
 	if got := hex.EncodeToString(payload); got != wantInitWireHex {
 		t.Fatalf("init bytes changed:\n got %s\nwant %s", got, wantInitWireHex)
+	}
+
+	decoded := &phrasepb.SpeechRequestInit{}
+	if err := proto.Unmarshal(payload, decoded); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	const wantCaps = `{"capabilities_hex":"31c0255a004201d1408a235de880400000"}`
+	if got := string(decoded.GetClientOptions().GetCapabilities().GetJson()); got != wantCaps {
+		t.Fatalf("round-tripped capabilities.json = %q, want %q", got, wantCaps)
 	}
 
 	// The capability payload must sit at client_options(3).capabilities(1).json(1).

@@ -29,37 +29,29 @@ func TestFragmentReassembly(t *testing.T) {
 	if got := Encode(items...); !bytes.Equal(got, enc) {
 		t.Fatalf("re-encode mismatch")
 	}
-}
-
-func TestDecodeMergesSameTagFragments(t *testing.T) {
-	raw := []byte{TagPublicKey, 2, 0xaa, 0xbb, TagPublicKey, 1, 0xcc}
-	items, err := Decode(raw)
+	// Consecutive short same-tag fragments also merge.
+	short, err := Decode([]byte{TagPublicKey, 2, 0xaa, 0xbb, TagPublicKey, 1, 0xcc})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(items) != 1 || len(items[0].Value) != 3 {
-		t.Fatalf("expected merged 3-byte item, got %+v", items)
-	}
-	if !bytes.Equal(items[0].Value, []byte{0xaa, 0xbb, 0xcc}) {
-		t.Fatal("merged value mismatch")
+	if len(short) != 1 || !bytes.Equal(short[0].Value, []byte{0xaa, 0xbb, 0xcc}) {
+		t.Fatalf("short merged fragments = %+v", short)
 	}
 }
 
-func TestEmptyInput(t *testing.T) {
-	if _, err := Decode(nil); err == nil {
-		t.Fatal("expected error for empty input")
-	}
-	if _, err := Decode([]byte{}); err == nil {
-		t.Fatal("expected error for empty input")
-	}
-}
-
-func TestTruncated(t *testing.T) {
-	if _, err := Decode([]byte{TagState}); err == nil {
-		t.Fatal("expected error for truncated header")
-	}
-	if _, err := Decode([]byte{TagState, 4, 1, 2}); err == nil {
-		t.Fatal("expected error for truncated value")
+func TestDecodeRejectsInvalidInput(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		raw  []byte
+	}{
+		{"nil", nil},
+		{"empty", []byte{}},
+		{"truncated header", []byte{TagState}},
+		{"truncated value", []byte{TagState, 4, 1, 2}},
+	} {
+		if _, err := Decode(tc.raw); err == nil {
+			t.Errorf("%s: expected error", tc.name)
+		}
 	}
 }
 

@@ -223,6 +223,14 @@ func TestRejectsOversize(t *testing.T) {
 		!strings.Contains(err.Error(), "per-file limit") {
 		t.Fatalf("archive per-file error = %v", err)
 	}
+	data, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenReader(t.TempDir(), bytes.NewReader(data), Limits{MaxFileBytes: 16, MaxTotalBytes: 1024, MaxEntries: 32}); err == nil ||
+		!strings.Contains(err.Error(), "per-file limit") {
+		t.Fatalf("streamed limit error = %v, want the per-file limit", err)
+	}
 }
 
 func TestRejectsMissingRootManifest(t *testing.T) {
@@ -406,23 +414,5 @@ func TestOpenReaderRequiresRootManifest(t *testing.T) {
 	_, err := OpenReader(t.TempDir(), bytes.NewReader(buf.Bytes()), DefaultLimits)
 	if err == nil || !strings.Contains(err.Error(), ManifestFile) {
 		t.Fatalf("missing manifest error = %v, want a %s diagnostic", err, ManifestFile)
-	}
-}
-
-func TestOpenReaderAppliesLimits(t *testing.T) {
-	src := t.TempDir()
-	writeFile(t, src, "manifest.toml", testManifest, 0o644)
-	writeFile(t, src, "bin/app", strings.Repeat("x", 4096), 0o755)
-	archivePath := filepath.Join(t.TempDir(), "pkg.tar.gz")
-	if err := WriteLimit(src, archivePath, Limits{MaxFileBytes: 8192, MaxTotalBytes: 64 << 20, MaxEntries: 4096}); err != nil {
-		t.Fatal(err)
-	}
-	data, err := os.ReadFile(archivePath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = OpenReader(t.TempDir(), bytes.NewReader(data), Limits{MaxFileBytes: 1024, MaxTotalBytes: 64 << 20, MaxEntries: 4096})
-	if err == nil || !strings.Contains(err.Error(), "per-file limit") {
-		t.Fatalf("streamed limit error = %v, want the per-file limit", err)
 	}
 }

@@ -175,6 +175,7 @@ func TestReadStdinLineStripsOnlyOneLineEnding(t *testing.T) {
 		{"abc\rdef\r\n", "abc\rdef"},
 		{"abc\r", "abc\r"},
 		{"abc", "abc"},
+		{"\n", ""},
 	} {
 		got, err := readStdinLine(strings.NewReader(tc.input))
 		if err != nil || got != tc.want {
@@ -186,18 +187,17 @@ func TestReadStdinLineStripsOnlyOneLineEnding(t *testing.T) {
 	}
 }
 
-// The line discipline caps canonical input below the 1368-character frame, so
-// a real terminal must be read in raw mode. The prompt is the readiness signal:
-// it is emitted only after raw mode is active, so a prompt-driven client cannot
-// have its answer echoed. This also proves the previous settings are restored.
-func TestAuthPasswordStdinFlagsAreUnambiguous(t *testing.T) {
+func TestAuthPasswordStdinFlagValidation(t *testing.T) {
 	dataDir := t.TempDir()
 	legacyCredential(t, dataDir, "irrelevant")
 
 	withStdin(t, "QQ==\n")
-	err := runAuth([]string{"migrate-password"}, dataDir, "")
-	if err == nil || !strings.Contains(err.Error(), "-password-stdin") {
+	if err := runAuth([]string{"migrate-password"}, dataDir, ""); err == nil || !strings.Contains(err.Error(), "-password-stdin") {
 		t.Fatalf("no flag = %v", err)
+	}
+	withStdin(t, "QQ==\n")
+	if err := runAuth([]string{"verify-password", "-password-stdin", "-password-stdin-base64"}, dataDir, ""); err == nil || !strings.Contains(err.Error(), "not both") {
+		t.Fatalf("both flags = %v", err)
 	}
 }
 
@@ -341,15 +341,5 @@ func TestOrdinaryStdinPasswordIsNeverDecoded(t *testing.T) {
 	withStdin(t, base64.StdEncoding.EncodeToString([]byte(password))+"\n")
 	if err := runAuth([]string{"verify-password", "-password-stdin-base64"}, dataDir, ""); err != nil {
 		t.Fatalf("explicit base64 mode: %v", err)
-	}
-}
-
-func TestAuthPasswordStdinFlagsAreMutuallyExclusive(t *testing.T) {
-	dataDir := t.TempDir()
-	legacyCredential(t, dataDir, "irrelevant")
-	withStdin(t, "QQ==\n")
-	err := runAuth([]string{"verify-password", "-password-stdin", "-password-stdin-base64"}, dataDir, "")
-	if err == nil || !strings.Contains(err.Error(), "not both") {
-		t.Fatalf("both flags = %v", err)
 	}
 }

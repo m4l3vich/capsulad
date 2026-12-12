@@ -1503,65 +1503,43 @@ func startPlayingType103(t *testing.T) (*type103Rig, *reopeningSinks, []byte, ui
 // generation, so an explicit Playing report after a pause or immediate flush
 // shows buffering until a fresh anchor and PCM arrive.
 func TestBufferedType103ResumeWithoutFreshPCMStaysBuffering(t *testing.T) {
-	t.Run("pause", func(t *testing.T) {
-		rig, sinks, frame, base := startPlayingType103(t)
-		rig.sendRate(t, 0)
-		waitForBuffered(t, "the transport pause", func() bool {
-			return playbackState(rig.board) == string(media.StatePaused)
-		})
-		sendPlaybackState(t, rig.client, 1)
-		waitForBuffered(t, "buffering after the report", func() bool {
-			return playbackState(rig.board) == string(media.StateBuffering)
-		})
-		if got := playbackState(rig.board); got == string(media.StatePlaying) {
-			t.Fatal("an explicit playing report repainted a paused generation with no PCM")
-		}
+	for _, tc := range []struct {
+		name    string
+		retire  func(*testing.T, *type103Rig)
+	}{
+		{"pause", func(t *testing.T, rig *type103Rig) { rig.sendRate(t, 0) }},
+		{"flush", func(t *testing.T, rig *type103Rig) { rig.sendImmediateFlush(t) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rig, sinks, frame, base := startPlayingType103(t)
+			tc.retire(t, rig)
+			waitForBuffered(t, "the "+tc.name+" transition to paused", func() bool {
+				return playbackState(rig.board) == string(media.StatePaused)
+			})
+			sendPlaybackState(t, rig.client, 1)
+			waitForBuffered(t, "buffering after the report", func() bool {
+				return playbackState(rig.board) == string(media.StateBuffering)
+			})
+			if got := playbackState(rig.board); got == string(media.StatePlaying) {
+				t.Fatalf("an explicit playing report repainted a %s generation with no PCM", tc.name)
+			}
 
-		before, _ := sinks.state()
-		next := base + 352
-		if err := sendBufferedPacket(rig.data, rig.shk, 1, next, bufferedSSRCALAC48, frame); err != nil {
-			t.Fatalf("post-pause packet: %v", err)
-		}
-		rig.waitQueued(t, 1)
-		rig.playAnchor(t, next)
-		waitForBuffered(t, "fresh PCM after the pause", func() bool {
-			written, _ := sinks.state()
-			return written > before
+			before, _ := sinks.state()
+			next := base + 352
+			if err := sendBufferedPacket(rig.data, rig.shk, 1, next, bufferedSSRCALAC48, frame); err != nil {
+				t.Fatalf("post-%s packet: %v", tc.name, err)
+			}
+			rig.waitQueued(t, 1)
+			rig.playAnchor(t, next)
+			waitForBuffered(t, "fresh PCM after the "+tc.name, func() bool {
+				written, _ := sinks.state()
+				return written > before
+			})
+			waitForBuffered(t, "playing after fresh PCM", func() bool {
+				return playbackState(rig.board) == string(media.StatePlaying)
+			})
 		})
-		waitForBuffered(t, "playing after fresh PCM", func() bool {
-			return playbackState(rig.board) == string(media.StatePlaying)
-		})
-	})
-
-	t.Run("flush", func(t *testing.T) {
-		rig, sinks, frame, base := startPlayingType103(t)
-		rig.sendImmediateFlush(t)
-		waitForBuffered(t, "the immediate flush pause", func() bool {
-			return playbackState(rig.board) == string(media.StatePaused)
-		})
-		sendPlaybackState(t, rig.client, 1)
-		waitForBuffered(t, "buffering after the report", func() bool {
-			return playbackState(rig.board) == string(media.StateBuffering)
-		})
-		if got := playbackState(rig.board); got == string(media.StatePlaying) {
-			t.Fatal("an explicit playing report repainted a flushed generation with no PCM")
-		}
-
-		before, _ := sinks.state()
-		next := base + 352
-		if err := sendBufferedPacket(rig.data, rig.shk, 1, next, bufferedSSRCALAC48, frame); err != nil {
-			t.Fatalf("post-flush packet: %v", err)
-		}
-		rig.waitQueued(t, 1)
-		rig.playAnchor(t, next)
-		waitForBuffered(t, "fresh PCM after the flush", func() bool {
-			written, _ := sinks.state()
-			return written > before
-		})
-		waitForBuffered(t, "playing after fresh PCM", func() bool {
-			return playbackState(rig.board) == string(media.StatePlaying)
-		})
-	})
+	}
 }
 
 // stageAdditionalType103 stages one more type-103 stream on the active session

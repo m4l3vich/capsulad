@@ -60,21 +60,6 @@ func newTestRegistry(t *testing.T) *Registry {
 	return reg
 }
 
-func TestRegistryRootIsTheScannedDirectory(t *testing.T) {
-	root := t.TempDir()
-	logs, err := logbus.New(ids.NewClock(), 16, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	reg, err := Open(root, logs)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := reg.Root(); got != root {
-		t.Fatalf("Root() = %q, want %q", got, root)
-	}
-}
-
 // A failed install must not leave a partial package behind: on the 78.5 MiB
 // data partition the remnants would consume the space a retry needs.
 func TestInstallFailureRemovesPartialPackage(t *testing.T) {
@@ -91,6 +76,9 @@ func TestInstallFailureRemovesPartialPackage(t *testing.T) {
 	reg, err := Open(root, logs)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if got := reg.Root(); got != root {
+		t.Fatalf("Root() = %q, want %q", got, root)
 	}
 	if _, err := reg.Install(src); err == nil {
 		t.Fatal("install of a package with a symlink succeeded")
@@ -175,6 +163,13 @@ func TestInstallArchive(t *testing.T) {
 	if info.Mode().Perm() != 0o755 {
 		t.Fatalf("executable mode = %04o", info.Mode().Perm())
 	}
+	// The installed package tree must be traversable (0755) while files keep 0444.
+	if dirInfo, err := os.Stat(app.Dir); err != nil || dirInfo.Mode().Perm() != 0o755 {
+		t.Fatalf("installed directory mode = %v, %v, want 0755", dirInfo, err)
+	}
+	if fileInfo, err := os.Stat(filepath.Join(app.Dir, "data.txt")); err != nil || fileInfo.Mode().Perm() != 0o444 {
+		t.Fatalf("package file mode = %v, %v, want 0444", fileInfo, err)
+	}
 }
 
 func TestInstallRejectsTraversal(t *testing.T) {
@@ -214,90 +209,44 @@ func TestInstallRejectsTraversal(t *testing.T) {
 	}
 }
 
-func TestInstallRefusesBuiltin(t *testing.T) {
-	reg := newTestRegistry(t)
-	builtin := &manifest.Manifest{
-		ID: "test.pkg", Name: "Built in", Version: "1.0.0",
-		Entrypoint: manifest.Entrypoint{Runtime: manifest.RuntimeBuiltin},
-	}
-	if err := reg.RegisterBuiltin(&App{Manifest: builtin}); err != nil {
-		t.Fatalf("register builtin: %v", err)
-	}
-	src := testPackage(t, "0.1.0", nil)
-	if _, err := reg.Install(src); err == nil || !strings.Contains(err.Error(), "built-in") {
-		t.Fatalf("install error = %v, want a builtin refusal", err)
-	}
-}
-
 // A compiled-in system app is a real registry entry: it lists, resolves and
-// survives a package rescan, but it is not a directory and cannot be removed.
+// survives a package rescan, cannot be overwritten by an install, and cannot be removed.
 func TestBuiltinRegistrationSurvivesRescanAndCannotBeUninstalled(t *testing.T) {
-	logs, err := logbus.New(ids.NewClock(), 16, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	reg, err := Open(t.TempDir(), logs)
-	if err != nil {
-		t.Fatal(err)
-	}
+	reg := newTestRegistry(t)
 	m := &manifest.Manifest{
-		ID: "capsulad.clock", Name: "Clock", Version: "1.0.0",
+		ID: "test.pkg", Name: "Clock", Version: "1.0.0",
 		Provides:   []string{"segment_display_provider"},
 		Entrypoint: manifest.Entrypoint{Runtime: manifest.RuntimeBuiltin},
 	}
 	if err := reg.RegisterBuiltin(&App{Manifest: m}); err != nil {
 		t.Fatalf("register: %v", err)
 	}
-	if !reg.IsBuiltin("capsulad.clock") {
+	if !reg.IsBuiltin("test.pkg") {
 		t.Fatal("builtin not reported")
 	}
-	if app, ok := reg.Get("capsulad.clock"); !ok || app.Manifest != m {
+	if app, ok := reg.Get("test.pkg"); !ok || app.Manifest != m {
 		t.Fatalf("get = %+v, %v", app, ok)
 	}
 	if err := reg.Rescan(); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := reg.Get("capsulad.clock"); !ok {
+	if _, ok := reg.Get("test.pkg"); !ok {
 		t.Fatal("rescan dropped the builtin")
 	}
 	listed := false
 	for _, app := range reg.List() {
-		listed = listed || app.ID() == "capsulad.clock"
+		listed = listed || app.ID() == "test.pkg"
 	}
 	if !listed {
 		t.Fatal("builtin is not listed")
 	}
-	if err := reg.Uninstall("capsulad.clock"); err == nil {
+	if _, err := reg.Install(testPackage(t, "0.1.0", nil)); err == nil || !strings.Contains(err.Error(), "built-in") {
+		t.Fatalf("install error = %v, want a builtin refusal", err)
+	}
+	if err := reg.Uninstall("test.pkg"); err == nil {
 		t.Fatal("builtin was uninstalled")
 	}
 	if err := reg.RegisterBuiltin(&App{Manifest: m}); err == nil {
 		t.Fatal("duplicate builtin registration was accepted")
-	}
-}
-
-// The installed package tree must be traversable. artifact.OpenIn stages the
-// tree with os.MkdirTemp, which creates it 0700; the sandbox mounts it
-// read-only and walks it as an unprivileged user, so the directory itself has
-// to be 0755 even though the package's files keep their artifact modes.
-func TestInstallApplicationDirectoryIsTraversable(t *testing.T) {
-	reg := newTestRegistry(t)
-	src := testPackage(t, "0.1.0", map[string]string{"data.txt": "payload"})
-	app, err := reg.Install(src)
-	if err != nil {
-		t.Fatalf("install: %v", err)
-	}
-	info, err := os.Stat(app.Dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if info.Mode().Perm() != 0o755 {
-		t.Fatalf("installed directory mode = %04o, want 0755", info.Mode().Perm())
-	}
-	file, err := os.Stat(filepath.Join(app.Dir, "data.txt"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if file.Mode().Perm() != 0o444 {
-		t.Fatalf("package file mode = %04o, want the artifact policy 0444", file.Mode().Perm())
 	}
 }

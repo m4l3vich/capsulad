@@ -265,3 +265,78 @@ func TestAPIKeyBoundary(t *testing.T) {
 		t.Fatal("empty key name should fail")
 	}
 }
+
+func TestAdminRoutesRequireBrowserSessionAndCSRF(t *testing.T) {
+	env := newTestEnv(t)
+	c := env.client(t)
+	apiKey, _, err := env.store.CreateAPIKey("routes-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	routes := []struct {
+		method, path, contentType, body string
+		checkAPIKey                     bool
+		checkCSRF                       bool
+	}{
+		{http.MethodPost, "/api/apps", "application/gzip", "x", true, true},
+		{http.MethodDelete, "/api/apps/org.example.player", "", "", false, true},
+		{http.MethodPost, "/api/apps/url", "application/json", `{"url":"https://example.test/pkg.tar.gz"}`, false, true},
+		{http.MethodPost, "/api/restart", "application/json", "", false, true},
+		{http.MethodGet, "/api/update/check", "", "", false, false},
+		{http.MethodGet, "/api/update/status", "", "", false, false},
+		{http.MethodPost, "/api/update/apply", "application/json", "", false, true},
+		{http.MethodGet, "/api/apps/org.example.guide/guide", "", "", false, false},
+		{http.MethodGet, "/api/apps/org.example.ui/settings-ui", "", "", false, false},
+	}
+
+	newBody := func(s string) io.Reader {
+		if s == "" {
+			return nil
+		}
+		return strings.NewReader(s)
+	}
+	for _, rt := range routes {
+		code, _ := rawRequest(t, c, rt.method, env.ts.URL+rt.path, newBody(rt.body), rt.contentType, nil)
+		if code != http.StatusUnauthorized {
+			t.Fatalf("unauthenticated %s %s = %d, want 401", rt.method, rt.path, code)
+		}
+		if rt.checkAPIKey {
+			code, _ = rawRequest(t, c, rt.method, env.ts.URL+rt.path, newBody(rt.body), rt.contentType,
+				map[string]string{"X-API-Key": apiKey})
+			if code != http.StatusUnauthorized {
+				t.Fatalf("API-key %s %s = %d, want 401", rt.method, rt.path, code)
+			}
+		}
+	}
+
+	loginSession(t, env, c)
+	for _, rt := range routes {
+		if !rt.checkCSRF {
+			continue
+		}
+		code, _ := rawRequest(t, c, rt.method, env.ts.URL+rt.path, newBody(rt.body), rt.contentType, nil)
+		if code != http.StatusForbidden {
+			t.Fatalf("missing CSRF %s %s = %d, want 403", rt.method, rt.path, code)
+		}
+	}
+}
+
+func TestAdminMaintenanceRouteValidation(t *testing.T) {
+	env := newTestEnv(t)
+	c := env.client(t)
+	loginSession(t, env, c)
+	token := csrfToken(t, c, env.ts.URL)
+	headers := map[string]string{"X-Capsulad-CSRF": token}
+
+	env.srv.Platform = "simulator"
+	code, _, _ := doJSON(t, c, http.MethodPost, env.ts.URL+"/api/restart", nil, headers)
+	if code != http.StatusBadRequest {
+		t.Fatalf("simulator restart = %d, want 400", code)
+	}
+
+	code, _, _ = doJSON(t, c, http.MethodPost, env.ts.URL+"/api/update/apply", map[string]any{"version": "1.2.3"}, headers)
+	if code != http.StatusBadRequest {
+		t.Fatalf("unconfirmed update apply = %d, want 400", code)
+	}
+}

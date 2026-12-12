@@ -185,6 +185,7 @@ func TestBufferedDecoderAuthenticationFailureIsDiscardable(t *testing.T) {
 		{name: "nonce", mutate: func(b []byte) { b[len(b)-1] ^= 0x01 }},
 		{name: "timestamp AAD", mutate: func(b []byte) { b[2+4] ^= 0x01 }},
 		{name: "SSRC AAD", mutate: func(b []byte) { b[2+8] ^= 0x01 }},
+		{name: "zeroed plaintext", mutate: func(b []byte) { clear(b[2+headerSize:]) }},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -254,21 +255,6 @@ func TestBufferedDecoderSequenceIsNotAAD(t *testing.T) {
 	assertBufferedTestPacket(t, got, 0x123457, 0x01020304, 0xa0b0c0d0, independentBufferedPayload(t))
 }
 
-func TestBufferedDecoderDoesNotAcceptPlaintext(t *testing.T) {
-	wire := independentBufferedVector(t)
-	// Preserve the structurally valid header but replace ciphertext, tag and
-	// nonce with bytes that cannot authenticate as an encrypted record.
-	for i := 2 + headerSize; i < len(wire); i++ {
-		wire[i] = 0
-	}
-	d := newBufferedTestDecoder(t, bufferedTestKey())
-	got, err := d.Read(bytes.NewReader(wire))
-	if !errors.Is(err, ErrBufferedAuthentication) {
-		t.Fatalf("Read error = %v, want ErrBufferedAuthentication", err)
-	}
-	assertZeroBufferedTestPacket(t, got)
-}
-
 func TestBufferedDecoderRejectsInvalidRecordLengths(t *testing.T) {
 	for _, size := range []int{0, 1, 2, MinPacketSize + 1, bufferedPacketBufferSize + 2, 0xffff} {
 		t.Run(strconv.Itoa(size), func(t *testing.T) {
@@ -322,46 +308,33 @@ func TestBufferedDecoderAuthenticatedBodyBounds(t *testing.T) {
 
 func TestBufferedDecoderTruncationIsTerminal(t *testing.T) {
 	wire := independentBufferedVector(t)
+	ioErr := errors.New("buffered TCP read failed")
 	for _, test := range []struct {
-		name string
-		wire []byte
-		want error
+		name   string
+		reader func() io.Reader
+		want   error
 	}{
-		{name: "clean EOF between records", wire: nil, want: io.EOF},
-		{name: "partial length", wire: wire[:1], want: io.ErrUnexpectedEOF},
-		{name: "missing body", wire: wire[:2], want: io.ErrUnexpectedEOF},
-		{name: "partial header", wire: wire[:2+headerSize-1], want: io.ErrUnexpectedEOF},
-		{name: "partial tag", wire: wire[:len(wire)-nonceSize-1], want: io.ErrUnexpectedEOF},
-		{name: "partial nonce", wire: wire[:len(wire)-1], want: io.ErrUnexpectedEOF},
+		{name: "clean EOF between records", reader: func() io.Reader { return bytes.NewReader(nil) }, want: io.EOF},
+		{name: "partial length", reader: func() io.Reader { return bytes.NewReader(wire[:1]) }, want: io.ErrUnexpectedEOF},
+		{name: "missing body", reader: func() io.Reader { return bytes.NewReader(wire[:2]) }, want: io.ErrUnexpectedEOF},
+		{name: "partial header", reader: func() io.Reader { return bytes.NewReader(wire[:2+headerSize-1]) }, want: io.ErrUnexpectedEOF},
+		{name: "partial tag", reader: func() io.Reader { return bytes.NewReader(wire[:len(wire)-nonceSize-1]) }, want: io.ErrUnexpectedEOF},
+		{name: "partial nonce", reader: func() io.Reader { return bytes.NewReader(wire[:len(wire)-1]) }, want: io.ErrUnexpectedEOF},
+		{name: "io error", reader: func() io.Reader { return io.MultiReader(bytes.NewReader(wire[:10]), iotest.ErrReader(ioErr)) }, want: ioErr},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			d := newBufferedTestDecoder(t, bufferedTestKey())
-			got, err := d.Read(bytes.NewReader(test.wire))
+			got, err := d.Read(test.reader())
 			if !errors.Is(err, test.want) {
 				t.Fatalf("Read error = %v, want %v", err, test.want)
 			}
 			assertZeroBufferedTestPacket(t, got)
 			if errors.Is(err, ErrBufferedAuthentication) {
-				t.Fatal("truncation was misreported as discardable authentication failure")
+				t.Fatal("truncation or I/O error was misreported as discardable authentication failure")
 			}
 			if _, again := d.Read(bytes.NewReader(independentBufferedVector(t))); again != err {
 				t.Fatalf("terminal error changed from %v to %v", err, again)
 			}
 		})
-	}
-}
-
-func TestBufferedDecoderIOErrorIsTerminal(t *testing.T) {
-	wire := independentBufferedVector(t)
-	want := errors.New("buffered TCP read failed")
-	r := io.MultiReader(bytes.NewReader(wire[:10]), iotest.ErrReader(want))
-	d := newBufferedTestDecoder(t, bufferedTestKey())
-	got, err := d.Read(r)
-	if err != want {
-		t.Fatalf("Read error = %v, want %v", err, want)
-	}
-	assertZeroBufferedTestPacket(t, got)
-	if _, again := d.Read(bytes.NewReader(independentBufferedVector(t))); again != want {
-		t.Fatalf("terminal error = %v, want %v", again, want)
 	}
 }

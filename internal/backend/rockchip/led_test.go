@@ -32,6 +32,11 @@ func writeDTNode(t *testing.T, dir, name string, compatible string, ledLabels in
 }
 
 func TestProbeLEDDeviceTree(t *testing.T) {
+	absent := probeLEDDeviceTree(t.TempDir())
+	if absent.Ring != nil || absent.Segment != nil {
+		t.Fatalf("unexpected nodes on absent tree: %+v", absent)
+	}
+
 	root := t.TempDir()
 	base := filepath.Join(root, "proc/device-tree")
 	spi := filepath.Join(base, "spi@ff120000")
@@ -52,13 +57,6 @@ func TestProbeLEDDeviceTree(t *testing.T) {
 	}
 	if dt.Segment == nil || dt.Segment.Cells != 30 {
 		t.Fatalf("segment node = %+v", dt.Segment)
-	}
-}
-
-func TestProbeLEDDeviceTreeAbsent(t *testing.T) {
-	dt := probeLEDDeviceTree(t.TempDir())
-	if dt.Ring != nil || dt.Segment != nil {
-		t.Fatalf("unexpected nodes: %+v", dt)
 	}
 }
 

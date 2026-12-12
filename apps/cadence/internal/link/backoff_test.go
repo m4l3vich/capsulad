@@ -22,9 +22,6 @@ func TestDelayDoublesThenCaps(t *testing.T) {
 			t.Fatalf("delay(%d) = %s want %s", attempt, got, d)
 		}
 	}
-}
-
-func TestDelayJitterBounds(t *testing.T) {
 	if got := delay(1, func() float64 { return 0 }); got != 800*time.Millisecond {
 		t.Fatalf("low jitter = %s", got)
 	}

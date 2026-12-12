@@ -73,7 +73,7 @@ func TestExplicitNoRingProviderSurvivesRestart(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(base, startupSoundMarker), []byte("played\n"), 0o644); err != nil {
 				t.Fatal(err)
 			}
-			for _, boot := range []string{"first-boot", "restart", "selection"} {
+			for _, boot := range []string{"first-boot", "restart-and-selection"} {
 				t.Run(boot, func(t *testing.T) {
 					d := startEmptyDaemon(t, base)
 					waitForAppSelection(t, d, "display.segment.front", clockAppID)
@@ -99,7 +99,7 @@ func TestExplicitNoRingProviderSurvivesRestart(t *testing.T) {
 						}
 						return true
 					})
-					if boot == "selection" {
+					if boot == "restart-and-selection" {
 						if err := d.writeUserSettings([]string{"default_app_by_resource"}, func(v *settings.UserSettings) {
 							v.DefaultAppByResource["light.ring.main"] = ringAppID
 						}); err != nil {

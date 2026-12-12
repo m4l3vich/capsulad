@@ -81,54 +81,52 @@ type failingSDKStream struct {
 
 func (s *failingSDKStream) Write(context.Context, []byte) (int, error) { return s.n, s.err }
 
-func TestWriteFullCompletesSDKShortWrites(t *testing.T) {
-	stream := &chunkSDKStream{max: 7}
-	payload := make([]byte, 100)
-	for i := range payload {
-		payload[i] = byte(i)
-	}
-	n, err := writeFull(stream, payload)
-	if err != nil || n != len(payload) {
-		t.Fatalf("writeFull = %d,%v, want %d,nil", n, err, len(payload))
-	}
-	if stream.calls < 2 {
-		t.Fatalf("underlying Write called %d time(s), want retries", stream.calls)
-	}
-	if !bytes.Equal(stream.buf.Bytes(), payload) {
-		t.Fatal("short writes did not reassemble the payload")
-	}
-}
+func TestWriteFull(t *testing.T) {
+	t.Run("completes short writes", func(t *testing.T) {
+		stream := &chunkSDKStream{max: 7}
+		payload := make([]byte, 100)
+		for i := range payload {
+			payload[i] = byte(i)
+		}
+		n, err := writeFull(stream, payload)
+		if err != nil || n != len(payload) {
+			t.Fatalf("writeFull = %d,%v, want %d,nil", n, err, len(payload))
+		}
+		if stream.calls < 2 {
+			t.Fatalf("underlying Write called %d time(s), want retries", stream.calls)
+		}
+		if !bytes.Equal(stream.buf.Bytes(), payload) {
+			t.Fatal("short writes did not reassemble the payload")
+		}
+	})
 
-func TestWriteFullNoProgressIsShortWrite(t *testing.T) {
-	stream := &stuckSDKStream{}
-	n, err := writeFull(stream, []byte("payload"))
-	if n != 0 || !errors.Is(err, io.ErrShortWrite) {
-		t.Fatalf("writeFull = %d,%v, want 0,io.ErrShortWrite", n, err)
-	}
-	if stream.calls != 1 {
-		t.Fatalf("underlying Write called %d times, want 1 (no spin)", stream.calls)
-	}
-}
+	t.Run("empty write is no-op", func(t *testing.T) {
+		stream := &chunkSDKStream{max: 1}
+		if n, err := writeFull(stream, nil); n != 0 || err != nil || stream.calls != 0 {
+			t.Fatalf("writeFull(nil) = %d,%v calls=%d, want a no-op", n, err, stream.calls)
+		}
+	})
 
-func TestWriteFullPropagatesErrors(t *testing.T) {
 	sentinel := errors.New("stream closed")
-	stream := &failingSDKStream{n: 3, err: sentinel}
-	n, err := writeFull(stream, []byte("payload"))
-	if n != 3 || !errors.Is(err, sentinel) {
-		t.Fatalf("writeFull = %d,%v, want 3,%v", n, err, sentinel)
-	}
-}
+	t.Run("no progress is short write", func(t *testing.T) {
+		stream := &stuckSDKStream{}
+		if n, err := writeFull(stream, []byte("payload")); n != 0 || !errors.Is(err, io.ErrShortWrite) {
+			t.Fatalf("writeFull = %d,%v, want 0,io.ErrShortWrite", n, err)
+		}
+		if stream.calls != 1 {
+			t.Fatalf("underlying Write called %d times, want 1 (no spin)", stream.calls)
+		}
+	})
 
-func TestWriteFullRejectsInvalidCount(t *testing.T) {
-	n, err := writeFull(&failingSDKStream{n: 8, err: nil}, []byte("payload"))
-	if n != 0 || !errors.Is(err, io.ErrShortWrite) {
-		t.Fatalf("writeFull = %d,%v, want 0,io.ErrShortWrite", n, err)
-	}
-}
+	t.Run("propagates errors", func(t *testing.T) {
+		if n, err := writeFull(&failingSDKStream{n: 3, err: sentinel}, []byte("payload")); n != 3 || !errors.Is(err, sentinel) {
+			t.Fatalf("writeFull = %d,%v, want 3,%v", n, err, sentinel)
+		}
+	})
 
-func TestWriteFullEmptyWrite(t *testing.T) {
-	stream := &chunkSDKStream{max: 1}
-	if n, err := writeFull(stream, nil); n != 0 || err != nil || stream.calls != 0 {
-		t.Fatalf("writeFull(nil) = %d,%v calls=%d, want a no-op", n, err, stream.calls)
-	}
+	t.Run("rejects invalid count", func(t *testing.T) {
+		if n, err := writeFull(&failingSDKStream{n: 8, err: nil}, []byte("payload")); n != 0 || !errors.Is(err, io.ErrShortWrite) {
+			t.Fatalf("writeFull = %d,%v, want 0,io.ErrShortWrite", n, err)
+		}
+	})
 }

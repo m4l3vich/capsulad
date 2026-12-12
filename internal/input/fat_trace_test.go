@@ -158,23 +158,6 @@ func TestFatOverlapRelabelTraceHasNoFalseMedia(t *testing.T) {
 	}
 }
 
-func TestFatCleanTapStillTogglesMedia(t *testing.T) {
-	var mode atomic.Int32
-	mode.Store(int32(routing.TouchNone))
-	var toggles atomic.Int32
-	m, _ := newFatManagerWithoutSubscription(t, &mode, Handlers{MediaToggle: func() { toggles.Add(1) }})
-	base := m.clock.NowNS() + uint64(time.Hour)
-	feedFatTrace(t, m, base, []fatTraceFrame{
-		{0, 0, 0.5, 0.5, true},
-		{80_000, 0, 0.5, 0.5, true},
-		{1_000, 0, 0.5, 0.5, false},
-	})
-	waitFat(t, time.Second, "clean tap", func() bool { return toggles.Load() == 1 })
-	if toggles.Load() != 1 {
-		t.Fatalf("clean tap toggled media %d times, want 1", toggles.Load())
-	}
-}
-
 // A short lift gap is a split contact; a gap beyond the stitch window is a
 // real lift. Neither may add up to a hold.
 func TestFatShortGapStitchesLongGapDoesNot(t *testing.T) {

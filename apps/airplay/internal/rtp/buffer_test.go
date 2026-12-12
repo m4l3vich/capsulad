@@ -28,11 +28,17 @@ func pop(t *testing.T, b *Buffer, wantSeq uint16, wantTS uint32) {
 
 func TestBufferReorders(t *testing.T) {
 	b := NewBuffer(44100, 0)
+	if b.limit != defaultByteLimit {
+		t.Fatalf("limit = %d, want the %d-byte default", b.limit, defaultByteLimit)
+	}
 	for _, seq := range []uint16{3, 1, 2} {
 		b.Push(audioPacket(seq, uint32(seq)*352), frameFor(seq))
 	}
 	if got := b.Pending(); got != 3 {
 		t.Fatalf("Pending = %d, want 3", got)
+	}
+	if got := b.Bytes(); got != 6 {
+		t.Fatalf("Bytes = %d, want 6", got)
 	}
 	for _, seq := range []uint16{1, 2, 3} {
 		pop(t, b, seq, uint32(seq)*352)
@@ -42,6 +48,12 @@ func TestBufferReorders(t *testing.T) {
 	}
 	if got := b.Pending(); got != 0 {
 		t.Errorf("Pending = %d, want 0", got)
+	}
+	if got := b.Bytes(); got != 0 {
+		t.Errorf("Bytes = %d, want 0", got)
+	}
+	if s := b.Stats(); s.Dropped != 0 || s.DroppedBytes != 0 {
+		t.Errorf("stats = %+v, want nothing dropped", s)
 	}
 }
 
@@ -221,30 +233,6 @@ func pushFrames(b *Buffer, from, to uint16, size int) {
 	}
 }
 
-func TestBufferDefaultByteLimit(t *testing.T) {
-	b := NewBuffer(44100, 0)
-	if b.limit != defaultByteLimit {
-		t.Fatalf("limit = %d, want the %d-byte default", b.limit, defaultByteLimit)
-	}
-	// Well under the cap: nothing is evicted, and the accounting tracks the
-	// frames in and out.
-	for seq := uint16(1); seq <= 10; seq++ {
-		b.Push(audioPacket(seq, uint32(seq)*352), frameFor(seq))
-	}
-	if got := b.Bytes(); got != 20 {
-		t.Fatalf("Bytes = %d, want 20", got)
-	}
-	for seq := uint16(1); seq <= 10; seq++ {
-		pop(t, b, seq, uint32(seq)*352)
-	}
-	if got := b.Bytes(); got != 0 {
-		t.Fatalf("Bytes after playing everything = %d, want 0", got)
-	}
-	if s := b.Stats(); s.Dropped != 0 || s.DroppedBytes != 0 {
-		t.Errorf("stats = %+v, want nothing dropped", s)
-	}
-}
-
 func TestBufferByteLimitEvictsOldest(t *testing.T) {
 	const size = 1000
 	b := NewBuffer(44100, 0)
@@ -314,23 +302,6 @@ func TestBufferByteLimitDropsFrameLargerThanTheWholeCap(t *testing.T) {
 	}
 }
 
-// TestBufferByteLimitNonPositiveRestoresTheDefault pins the meaning of a limit
-// that is not a limit: it puts the default cap back, rather than removing the
-// cap or leaving a caller's tighter one in force.
-func TestBufferByteLimitNonPositiveRestoresTheDefault(t *testing.T) {
-	b := NewBuffer(44100, 0)
-	b.SetByteLimit(150)
-	b.SetByteLimit(0)
-	if b.limit != defaultByteLimit {
-		t.Fatalf("limit = %d after SetByteLimit(0), want the %d-byte default", b.limit, defaultByteLimit)
-	}
-	// 4096 bytes fit only because the default, not the 150-byte cap, is back.
-	b.Push(audioPacket(1, 0), frameBytes(1, 4096))
-	if got := b.Bytes(); got != 4096 {
-		t.Fatalf("Bytes = %d, want 4096 under the default cap", got)
-	}
-}
-
 // TestBufferSetByteLimitEvictsOnLowering covers the immediate eviction of a
 // lowered cap and admitting more once it is raised again.
 func TestBufferSetByteLimitEvictsOnLowering(t *testing.T) {
@@ -360,27 +331,23 @@ func TestBufferSetByteLimitEvictsOnLowering(t *testing.T) {
 }
 
 // TestBufferByteLimitCannotBeDisabled pins that there is no way to leave a
-// receiver buffering without bound: the cap starts at the default, a limit of
-// zero or less restores that default rather than removing the cap, and a
-// leftover tiny cap still evicts instead of growing.
+// receiver buffering without bound: a limit of zero or less restores the
+// default cap (lifting a tighter cap rather than disabling bounds), and a
+// buffer that refuses an oversized frame reports it without inventing loss.
 func TestBufferByteLimitCannotBeDisabled(t *testing.T) {
 	b := NewBuffer(44100, 0)
 	for _, limit := range []int{0, -1, -4096} {
+		b.SetByteLimit(150)
 		b.SetByteLimit(limit)
 		if b.limit != defaultByteLimit {
 			t.Fatalf("SetByteLimit(%d) left the cap at %d, want the %d-byte default",
 				limit, b.limit, defaultByteLimit)
 		}
 	}
-	// The restored cap is in force: under it the buffer evicts rather than
-	// growing, and a frame larger than the cap is refused outright.
-	b.SetByteLimit(150)
-	pushFrames(b, 1, 8, 100)
-	if got := b.Bytes(); got != 100 {
-		t.Fatalf("Bytes = %d, want 100 under the 150-byte cap", got)
-	}
-	if s := b.Stats(); s.Dropped != 7 || s.DroppedBytes != 700 {
-		t.Errorf("stats = %+v, want 7 packets and 700 bytes dropped", s)
+	// 4096 bytes fit only because the default, not the 150-byte cap, is back.
+	b.Push(audioPacket(1, 0), frameBytes(1, 4096))
+	if got := b.Bytes(); got != 4096 {
+		t.Fatalf("Bytes = %d, want 4096 under the default cap", got)
 	}
 
 	// A refused frame is not buffered, so it must not look received and must

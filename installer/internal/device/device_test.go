@@ -73,7 +73,7 @@ func TestADBStreamTransport(t *testing.T) {
 	}
 }
 
-func TestADBStateFailure(t *testing.T) {
+func TestADBStates(t *testing.T) {
 	if err := classifyADBStateFailure("device unauthorized\n", errors.New("exit 1")); !errors.Is(err, ErrUnauthorized) {
 		t.Fatalf("unauthorized = %v", err)
 	}
@@ -84,9 +84,6 @@ func TestADBStateFailure(t *testing.T) {
 	if err := classifyADBStateFailure("something else", errors.New("exit 1")); !errors.Is(err, ErrUnreachable) {
 		t.Fatalf("other = %v", err)
 	}
-}
-
-func TestADBStates(t *testing.T) {
 	for out, want := range map[string]ADBState{
 		"connected to 10.0.0.2:5555":    ADBConnected,
 		"already connected to 10.0.0.2": ADBAlready,
@@ -182,6 +179,11 @@ func TestMapPlatform(t *testing.T) {
 		{"rockchip alpine", "ID=alpine", "rockchip,rk3308", "", true},
 		{"unknown", "ID=buildroot", "vendor,otherboard", "", true},
 		{"empty", "ID=buildroot", "", "", true},
+		{"fat exact nul", `ID=buildroot`, "rockchip,rk3308-capsula-mini\x00rockchip,rk3308-evb-dmic-pdm-v13\x00", PlatformFatCapsulaStock, false},
+		{"fat exact first", `ID=buildroot`, "rockchip,rk3308-evb-dmic-pdm-v13\x00rockchip,rk3308-capsula-mini\x00", PlatformFatCapsulaStock, false},
+		{"fat similar rejected", `ID=buildroot`, "rockchip,rk3308-evb-dmic-pdm-v13-extra\x00", "", true},
+		{"fat alpine rejected", `ID=alpine`, "rockchip,rk3308-evb-dmic-pdm-v13\x00", "", true},
+		{"generic rk3308 stays mini", `ID=buildroot`, "rockchip,rk3308\x00", PlatformRockchipStock, false},
 	}
 	for _, c := range cases {
 		got, err := MapPlatform(c.osr, c.compat)
@@ -623,35 +625,6 @@ func TestADBCheckedExitMarker(t *testing.T) {
 	}
 }
 
-func TestMapPlatformFatExact(t *testing.T) {
-	cases := []struct {
-		name, osr, compat string
-		want              Platform
-		fail              bool
-	}{
-		{"fat exact nul", `ID=buildroot`, "rockchip,rk3308-capsula-mini\x00rockchip,rk3308-evb-dmic-pdm-v13\x00", PlatformFatCapsulaStock, false},
-		{"fat exact first", `ID=buildroot`, "rockchip,rk3308-evb-dmic-pdm-v13\x00rockchip,rk3308-capsula-mini\x00", PlatformFatCapsulaStock, false},
-		{"fat similar rejected", `ID=buildroot`, "rockchip,rk3308-evb-dmic-pdm-v13-extra\x00", "", true},
-		{"fat alpine rejected", `ID=alpine`, "rockchip,rk3308-evb-dmic-pdm-v13\x00", "", true},
-		{"generic rk3308 stays mini", `ID=buildroot`, "rockchip,rk3308\x00", PlatformRockchipStock, false},
-	}
-	for _, c := range cases {
-		got, err := MapPlatform(c.osr, c.compat)
-		if c.fail {
-			if err == nil {
-				t.Fatalf("%s: expected an error, got %s", c.name, got)
-			}
-			continue
-		}
-		if err != nil {
-			t.Fatalf("%s: %v", c.name, err)
-		}
-		if got != c.want {
-			t.Fatalf("%s: got %s, want %s", c.name, got, c.want)
-		}
-	}
-}
-
 func fakeADB(t *testing.T) (string, string) {
 	t.Helper()
 	dir := t.TempDir()
@@ -682,23 +655,6 @@ esac
 	return path, logPath
 }
 
-func TestListADBDevicesAllIncludesNetworkPeers(t *testing.T) {
-	path, _ := fakeADB(t)
-	all, err := ListADBDevicesAll(context.Background(), path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(all) != 4 {
-		t.Fatalf("all devices = %#v", all)
-	}
-	if all[0].Serial != "usb-ready" || !all[0].USB {
-		t.Fatalf("first row = %#v", all[0])
-	}
-	if all[1].Serial != "192.168.1.50:5555" || all[1].USB {
-		t.Fatalf("network row = %#v", all[1])
-	}
-}
-
 func TestParseDevinfoPlatformAndVKCapsulaCheck(t *testing.T) {
 	if got := ParseDevinfoPlatform("MODEL=x\nPLATFORM=Capsule-14\r\n"); got != "Capsule-14" {
 		t.Fatalf("platform = %q", got)
@@ -720,11 +676,11 @@ func TestListADBDevicesVerifiedProbesConnectedDevices(t *testing.T) {
 	if len(devices) != 4 {
 		t.Fatalf("devices = %#v", devices)
 	}
-	if devices[0].Platform != "Capsule-14" {
-		t.Fatalf("USB platform = %q", devices[0].Platform)
+	if devices[0].Serial != "usb-ready" || !devices[0].USB || devices[0].Platform != "Capsule-14" {
+		t.Fatalf("USB row = %#v", devices[0])
 	}
-	if devices[1].Platform != "Capsule-15" {
-		t.Fatalf("network platform = %q", devices[1].Platform)
+	if devices[1].Serial != "192.168.1.50:5555" || devices[1].USB || devices[1].Platform != "Capsule-15" {
+		t.Fatalf("network row = %#v", devices[1])
 	}
 	if devices[2].Platform != "" || devices[3].Platform != "" {
 		t.Fatalf("unauthorised/offline devices were probed: %#v", devices[2:])
@@ -789,29 +745,15 @@ func TestUSBADBDiscoveryAndPinnedSerialTransport(t *testing.T) {
 	}
 }
 
-func TestADBNetworkTransportStillConnectsExplicitAddress(t *testing.T) {
-	path, calls := fakeADB(t)
-	a := NewADB(path, "192.168.1.50")
-	if err := a.Connect(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	data, err := os.ReadFile(calls)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := string(data); !strings.Contains(got, "connect 192.168.1.50:5555") ||
-		!strings.Contains(got, "-s 192.168.1.50:5555 get-state") {
-		t.Fatalf("network adb calls = %q", got)
-	}
-}
-
 // A reconnect poll runs `adb connect` every few seconds. "already connected"
 // is the steady state, not an event: repeating it floods the installer log and
 // hides the transitions that matter.
 func TestADBConnectDoesNotRepeatAlreadyConnected(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "adb")
+	logPath := filepath.Join(dir, "calls")
 	script := `#!/bin/sh
+printf '%s\n' "$*" >> "$ADB_LOG"
 case "$*" in
   "connect 10.0.0.2:5555") echo 'already connected to 10.0.0.2:5555' ;;
   "-s 10.0.0.2:5555 get-state") echo device ;;
@@ -823,6 +765,7 @@ esac
 	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv("ADB_LOG", logPath)
 	var logged []string
 	a := NewADB(path, "10.0.0.2")
 	a.Log = func(format string, args ...any) { logged = append(logged, fmt.Sprintf(format, args...)) }
@@ -841,6 +784,14 @@ esac
 	}
 	if len(logged) != 1 || !strings.Contains(logged[0], "connected to 10.0.0.3:5555") {
 		t.Fatalf("a new connection was not reported once: %v", logged)
+	}
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(data); !strings.Contains(got, "connect 10.0.0.3:5555") ||
+		!strings.Contains(got, "-s 10.0.0.3:5555 get-state") {
+		t.Fatalf("network adb calls = %q", got)
 	}
 }
 
@@ -937,6 +888,20 @@ func TestDeployScriptSerializesCompetingAttempts(t *testing.T) {
 	base.RemoteDir = dir
 	first := base.WithAttempt("aaaaaaaa")
 	second := base.WithAttempt("bbbbbbbb")
+	for _, pair := range [][2]string{
+		{first.ScriptPath, second.ScriptPath},
+		{first.LogPath, second.LogPath},
+		{first.CLIPath, second.CLIPath},
+		{first.BundlePath, second.BundlePath},
+		{first.ReleasePath, second.ReleasePath},
+	} {
+		if pair[0] == pair[1] {
+			t.Fatalf("attempt paths are not isolated: %v", pair)
+		}
+	}
+	if DeployLockPath(first.RemoteDir) != DeployLockPath(second.RemoteDir) {
+		t.Fatal("attempts must share one device-wide lock")
+	}
 	first.CLIPath, second.CLIPath = cli, cli
 	writeDeployAttempt(t, first)
 	writeDeployAttempt(t, second)
@@ -962,9 +927,6 @@ func TestDeployScriptSerializesCompetingAttempts(t *testing.T) {
 	}
 	if _, err := os.Stat(second.LogPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("a late nonowner wrote its log: %v", err)
-	}
-	if first.LogPath == second.LogPath {
-		t.Fatal("attempts shared a result log")
 	}
 
 	if err := os.WriteFile(first.ReleasePath, nil, 0o600); err != nil {
@@ -1044,26 +1006,6 @@ func TestDeployArtifactsRemovedAndLogBoundedAfterRelease(t *testing.T) {
 	}
 }
 
-func TestDeployAttemptPathsAreIsolated(t *testing.T) {
-	base := NewDeployPlan("/data/capsulad", PlatformRockchipStock, "deploy-bundle.tar.gz")
-	a := base.WithAttempt("one")
-	b := base.WithAttempt("two")
-	for _, pair := range [][2]string{
-		{a.ScriptPath, b.ScriptPath},
-		{a.LogPath, b.LogPath},
-		{a.CLIPath, b.CLIPath},
-		{a.BundlePath, b.BundlePath},
-		{a.ReleasePath, b.ReleasePath},
-	} {
-		if pair[0] == pair[1] {
-			t.Fatalf("attempt paths are not isolated: %v", pair)
-		}
-	}
-	if DeployLockPath(a.RemoteDir) != DeployLockPath(b.RemoteDir) {
-		t.Fatal("attempts must share one device-wide lock")
-	}
-}
-
 func TestDeployScriptRejectsDuplicateWrapperWithoutWritingResult(t *testing.T) {
 	dir := t.TempDir()
 	base := NewDeployPlan(dir, PlatformRockchipStock, "bundle")
@@ -1136,53 +1078,76 @@ func TestDetachedFallbackBackgroundsUnderExecInPlaceSetsid(t *testing.T) {
 }
 
 func TestSignalLeavesDeploymentUnconfirmedAndOwned(t *testing.T) {
-	dir := t.TempDir()
-	cli := filepath.Join(dir, "fake-cli")
-	if err := os.WriteFile(cli, []byte("#!/bin/sh\nexec sleep 5\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	base := NewDeployPlan(dir, PlatformRockchipStock, "bundle")
-	base.RemoteDir = dir
-	p := base.WithAttempt("signalled")
-	p.CLIPath = cli
-	writeDeployAttempt(t, p)
-	claimDeployLock(t, dir, p.Attempt)
+	for _, tc := range []struct {
+		name        string
+		signalChild bool
+	}{
+		{"wrapper", false},
+		{"direct child", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			cli := filepath.Join(dir, "fake-cli")
+			pidPath := filepath.Join(dir, "cli.pid")
+			fake := "#!/bin/sh\necho $$ > " + pidPath + "\nexec sleep 5\n"
+			if err := os.WriteFile(cli, []byte(fake), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			base := NewDeployPlan(dir, PlatformRockchipStock, "bundle")
+			base.RemoteDir = dir
+			p := base.WithAttempt("signalled")
+			p.CLIPath = cli
+			writeDeployAttempt(t, p)
+			claimDeployLock(t, dir, p.Attempt)
 
-	cmd := exec.Command("sh", p.ScriptPath)
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	deadline := time.Now().Add(3 * time.Second)
-	for {
-		if _, err := os.Stat(p.LogPath); err == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			_ = cmd.Process.Kill()
-			t.Fatal("deployer did not start")
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
-		t.Fatal(err)
-	}
-	if err := cmd.Wait(); err != nil {
-		t.Fatalf("worker wrapper: %v", err)
-	}
-	log, err := os.ReadFile(p.LogPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(log), "exit=") {
-		t.Fatalf("signal published a releaseable terminal result: %q", log)
-	}
-	if !strings.Contains(string(log), "outcome unconfirmed") {
-		t.Fatalf("signal did not leave an unconfirmed diagnostic: %q", log)
-	}
-	for _, path := range []string{DeployLockPath(dir), p.WorkerPath, p.ScriptPath} {
-		if _, err := os.Stat(path); err != nil {
-			t.Fatalf("signal must retain ownership for recovery: %s: %v", path, err)
-		}
+			cmd := exec.Command("sh", p.ScriptPath)
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			deadline := time.Now().Add(3 * time.Second)
+			var childPID int
+			for {
+				data, err := os.ReadFile(pidPath)
+				if err == nil {
+					childPID, _ = strconv.Atoi(strings.TrimSpace(string(data)))
+					if childPID > 0 {
+						break
+					}
+				}
+				if time.Now().After(deadline) {
+					_ = cmd.Process.Kill()
+					t.Fatal("deployer child did not start")
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			if tc.signalChild {
+				if err := syscall.Kill(childPID, syscall.SIGTERM); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := cmd.Wait(); err != nil {
+				t.Fatalf("worker wrapper: %v", err)
+			}
+			log, err := os.ReadFile(p.LogPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(log), "exit=") {
+				t.Fatalf("signal published a releasable terminal result: %q", log)
+			}
+			if !strings.Contains(string(log), "outcome unconfirmed") {
+				t.Fatalf("signal did not leave an unconfirmed diagnostic: %q", log)
+			}
+			for _, path := range []string{DeployLockPath(dir), p.WorkerPath, p.ScriptPath} {
+				if _, err := os.Stat(path); err != nil {
+					t.Fatalf("signal must retain ownership for recovery: %s: %v", path, err)
+				}
+			}
+		})
 	}
 }
 
@@ -1289,63 +1254,5 @@ func TestTerminalResultSurvivesSignalUntilHostRelease(t *testing.T) {
 	}
 	if _, err := os.Stat(DeployLockPath(dir)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("lock was not removed after host release: %v", err)
-	}
-}
-
-func TestDirectChildSignalPublishesNoReleasableResult(t *testing.T) {
-	dir := t.TempDir()
-	cli := filepath.Join(dir, "fake-cli")
-	pidPath := filepath.Join(dir, "cli.pid")
-	fake := "#!/bin/sh\necho $$ > " + pidPath + "\nexec sleep 5\n"
-	if err := os.WriteFile(cli, []byte(fake), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	base := NewDeployPlan(dir, PlatformRockchipStock, "bundle")
-	base.RemoteDir = dir
-	p := base.WithAttempt("child-signal")
-	p.CLIPath = cli
-	writeDeployAttempt(t, p)
-	claimDeployLock(t, dir, p.Attempt)
-
-	cmd := exec.Command("sh", p.ScriptPath)
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	deadline := time.Now().Add(3 * time.Second)
-	var childPID int
-	for {
-		data, err := os.ReadFile(pidPath)
-		if err == nil {
-			childPID, _ = strconv.Atoi(strings.TrimSpace(string(data)))
-			if childPID > 0 {
-				break
-			}
-		}
-		if time.Now().After(deadline) {
-			_ = cmd.Process.Kill()
-			t.Fatal("deployer child did not start")
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	if err := syscall.Kill(childPID, syscall.SIGTERM); err != nil {
-		t.Fatal(err)
-	}
-	if err := cmd.Wait(); err != nil {
-		t.Fatalf("worker wrapper: %v", err)
-	}
-	log, err := os.ReadFile(p.LogPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(log), "exit=") {
-		t.Fatalf("signalled child published a releasable result: %q", log)
-	}
-	if !strings.Contains(string(log), "outcome unconfirmed") {
-		t.Fatalf("signalled child did not leave an unconfirmed diagnostic: %q", log)
-	}
-	for _, path := range []string{DeployLockPath(dir), p.WorkerPath, p.ScriptPath} {
-		if _, err := os.Stat(path); err != nil {
-			t.Fatalf("signalled child must retain ownership: %s: %v", path, err)
-		}
 	}
 }

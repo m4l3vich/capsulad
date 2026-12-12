@@ -78,66 +78,54 @@ func TestEmbeddedDistShipsOneIconSubset(t *testing.T) {
 	}
 }
 
-// The subset is Apache-2.0. The source tree keeps the licence next to the
-// asset, but a released binary only carries the embedded tree, so the served
-// dist must contain the licence and a notice naming the font.
-func TestEmbeddedDistServesFontLicense(t *testing.T) {
-	license, err := fs.ReadFile(sourceDist, "dist/LICENSE-material-symbols.txt")
-	if err != nil {
-		t.Fatalf("embedded dist has no font licence: %v", err)
-	}
-	if !strings.Contains(string(license), "Apache License") || !strings.Contains(string(license), "Version 2.0") {
-		t.Fatal("LICENSE-material-symbols.txt is not the Apache-2.0 text")
-	}
+// The embedded dist must ship and serve the full third-party license texts
+// and reference each one in THIRD-PARTY.md.
+func TestEmbeddedDistServesLicenses(t *testing.T) {
 	notice, err := fs.ReadFile(sourceDist, "dist/THIRD-PARTY.md")
 	if err != nil {
 		t.Fatalf("embedded dist has no third-party notice: %v", err)
 	}
-	for _, want := range []string{"Material Symbols Rounded", "Apache License 2.0", "LICENSE-material-symbols.txt"} {
-		if !strings.Contains(string(notice), want) {
-			t.Errorf("THIRD-PARTY.md does not mention %q", want)
-		}
-	}
-
 	handler := (&Server{}).static()
-	recorder := httptest.NewRecorder()
-	handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/LICENSE-material-symbols.txt", nil))
-	if recorder.Code != http.StatusOK {
-		t.Fatalf("GET /LICENSE-material-symbols.txt = %d, want 200", recorder.Code)
+	cases := []struct {
+		file       string
+		licenseHas []string
+		noticeHas  []string
+	}{
+		{
+			file:       "LICENSE-material-symbols.txt",
+			licenseHas: []string{"Apache License", "Version 2.0"},
+			noticeHas:  []string{"Material Symbols Rounded", "Apache License 2.0", "LICENSE-material-symbols.txt"},
+		},
+		{
+			file:       "LICENSE-tailwindcss.txt",
+			licenseHas: []string{"MIT License", "Permission is hereby granted", `THE SOFTWARE IS PROVIDED "AS IS"`},
+			noticeHas:  []string{"Tailwind CSS", "LICENSE-tailwindcss.txt"},
+		},
+		{
+			file:       "LICENSE-daisyui.txt",
+			licenseHas: []string{"MIT License", "Permission is hereby granted", `THE SOFTWARE IS PROVIDED "AS IS"`},
+			noticeHas:  []string{"daisyUI", "LICENSE-daisyui.txt"},
+		},
 	}
-	if recorder.Body.String() != string(license) {
-		t.Fatal("served licence differs from the embedded copy")
-	}
-}
-
-// The settings-document kit is generated from Tailwind CSS and daisyUI and
-// redistributed in every settings response. The release must carry their full
-// MIT notices, not just a package-name banner.
-func TestEmbeddedDistServesFrameworkLicenses(t *testing.T) {
-	for _, name := range []string{"LICENSE-tailwindcss.txt", "LICENSE-daisyui.txt"} {
-		text, err := fs.ReadFile(sourceDist, "dist/"+name)
+	for _, tc := range cases {
+		text, err := fs.ReadFile(sourceDist, "dist/"+tc.file)
 		if err != nil {
-			t.Fatalf("embedded dist has no %s: %v", name, err)
+			t.Fatalf("embedded dist has no %s: %v", tc.file, err)
 		}
-		for _, want := range []string{"MIT License", "Permission is hereby granted", `THE SOFTWARE IS PROVIDED "AS IS"`} {
+		for _, want := range tc.licenseHas {
 			if !strings.Contains(string(text), want) {
-				t.Errorf("%s does not contain %q", name, want)
+				t.Errorf("%s does not contain %q", tc.file, want)
 			}
 		}
-		handler := (&Server{}).static()
-		recorder := httptest.NewRecorder()
-		handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/"+name, nil))
-		if recorder.Code != http.StatusOK || recorder.Body.String() != string(text) {
-			t.Fatalf("GET /%s = %d, served copy differs", name, recorder.Code)
+		for _, want := range tc.noticeHas {
+			if !strings.Contains(string(notice), want) {
+				t.Errorf("THIRD-PARTY.md does not mention %q", want)
+			}
 		}
-	}
-	notice, err := fs.ReadFile(sourceDist, "dist/THIRD-PARTY.md")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, want := range []string{"Tailwind CSS", "daisyUI", "LICENSE-tailwindcss.txt", "LICENSE-daisyui.txt"} {
-		if !strings.Contains(string(notice), want) {
-			t.Errorf("THIRD-PARTY.md does not mention %q", want)
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/"+tc.file, nil))
+		if recorder.Code != http.StatusOK || recorder.Body.String() != string(text) {
+			t.Fatalf("GET /%s = %d, served copy differs", tc.file, recorder.Code)
 		}
 	}
 }

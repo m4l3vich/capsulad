@@ -185,16 +185,17 @@ func modelByID(t *testing.T, d *Daemon, id string) wakeword.Model {
 }
 
 // The previously installed single artifact is moved into the models directory on
-// the first scan: same bytes, no rewrite, no retrain, no settings write.
+// the first scan: same bytes, no rewrite, no retrain, no settings write, and the
+// bundled default must not be installed next to it.
 func TestLegacyModelMigratesOnFirstScan(t *testing.T) {
 	d := newWakewordTestDaemon(t)
-	clf := wakeword.NewClassifier("word.personal", "Маруся", "ru", 7)
+	clf := wakeword.NewClassifier("word.custom", "Custom", "ru", 7)
 	clf.Threshold = 0.59
 	legacyRaw, err := json.Marshal(clf)
 	if err != nil {
 		t.Fatal(err)
 	}
-	legacy := filepath.Join(d.cfg.DataDir, "wakeword", "model.json")
+	legacy := d.legacyClassifierPath()
 	if err := os.MkdirAll(filepath.Dir(legacy), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -208,7 +209,7 @@ func TestLegacyModelMigratesOnFirstScan(t *testing.T) {
 	if _, err := os.Stat(legacy); !os.IsNotExist(err) {
 		t.Fatalf("legacy artifact was not moved: %v", err)
 	}
-	moved := filepath.Join(d.cfg.DataDir, "wakeword", "models", "word.personal.json")
+	moved := d.classifierPath("word.custom")
 	got, err := os.ReadFile(moved)
 	if err != nil {
 		t.Fatal(err)
@@ -220,12 +221,17 @@ func TestLegacyModelMigratesOnFirstScan(t *testing.T) {
 	if settingsAfter.Revision != settingsBefore.Revision || settingsAfter.Values.Wakewords != nil {
 		t.Fatalf("migration wrote settings: %+v -> %+v", settingsBefore, settingsAfter)
 	}
-	model := modelByID(t, d, "word.personal")
+	model := modelByID(t, d, "word.custom")
 	if !model.Available || !model.Enabled || model.AppID != "" {
 		t.Fatalf("legacy model after migration = %+v, want available, live and unbound", model)
 	}
 	if model.Threshold != 0.59 {
 		t.Fatalf("threshold = %v", model.Threshold)
+	}
+	for _, m := range d.wake.Models() {
+		if m.ID == "word.personal" {
+			t.Fatalf("the bundled word was seeded beside the legacy artifact: %+v", m)
+		}
 	}
 }
 
@@ -300,33 +306,6 @@ func TestExplicitEmptyWakewordListSuppressesBundledWord(t *testing.T) {
 	for _, model := range d.wake.Models() {
 		if model.ID == "word.personal" {
 			t.Fatalf("bundled word is listed despite an explicit empty list: %+v", model)
-		}
-	}
-}
-
-// A legacy single artifact owns the device's word. The bundled default must not
-// be installed next to it, and the legacy file must keep migrating untouched.
-func TestLegacyArtifactWinsOverBundledWord(t *testing.T) {
-	d := newWakewordTestDaemon(t)
-	clf := wakeword.NewClassifier("word.custom", "Custom", "en", 3)
-	raw, err := json.Marshal(clf)
-	if err != nil {
-		t.Fatal(err)
-	}
-	legacy := d.legacyClassifierPath()
-	if err := os.MkdirAll(filepath.Dir(legacy), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(legacy, raw, 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	d.startWakewordEngine()
-
-	modelByID(t, d, "word.custom")
-	for _, model := range d.wake.Models() {
-		if model.ID == "word.personal" {
-			t.Fatalf("the bundled word was seeded beside the legacy artifact: %+v", model)
 		}
 	}
 }

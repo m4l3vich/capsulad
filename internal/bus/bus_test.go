@@ -95,26 +95,6 @@ func addReadyConn(b *Bus, appID, runID string) *conn {
 	return c
 }
 
-func TestCallRefusesStaleRunWithoutRetargeting(t *testing.T) {
-	b := newTestBus(t)
-	target := addReadyConn(b, "org.example.target", "run_new")
-
-	stream := &fakeCallStream{ctx: context.Background(), requests: []*frameworkv1.RoutedCallRequest{
-		routedStart("org.example.target", "run_old"),
-	}}
-	if err := b.Call(stream); err != nil {
-		t.Fatalf("Call: %v", err)
-	}
-	if code, detail := stream.endCode(t); code != codes.FailedPrecondition {
-		t.Fatalf("end = %v (%s), want FAILED_PRECONDITION", code, detail)
-	}
-	select {
-	case msg := <-target.out:
-		t.Fatalf("stale run delivered %+v", msg)
-	default:
-	}
-}
-
 func TestCallBindsToExactRun(t *testing.T) {
 	b := newTestBus(t)
 	target := addReadyConn(b, "org.example.target", "run_new")
@@ -218,28 +198,34 @@ func TestCallRunReplacedAfterLookupIsNotRetargeted(t *testing.T) {
 	}
 }
 
-func TestCallRejectsExitedConnectedRun(t *testing.T) {
-	for _, runID := range []string{"", "run_old"} {
-		t.Run("target_"+runID, func(t *testing.T) {
+func TestCallRejectsInvalidSupervisorIdentity(t *testing.T) {
+	cases := []struct {
+		name    string
+		runID   string
+		resolve func(string) (string, int, bool)
+		want    codes.Code
+	}{
+		{"exited app-bound", "", func(string) (string, int, bool) { return "", 0, false }, codes.Unavailable},
+		{"exited run-bound", "run_old", func(string) (string, int, bool) { return "", 0, false }, codes.FailedPrecondition},
+		{"foreign identity", "run_old", func(string) (string, int, bool) { return "org.example.other", 1, true }, codes.FailedPrecondition},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
 			b := newTestBus(t)
 			target := addReadyConn(b, "org.example.target", "run_old")
-			b.resolve = func(string) (string, int, bool) { return "", 0, false }
+			b.resolve = tc.resolve
 			stream := &fakeCallStream{ctx: context.Background(), requests: []*frameworkv1.RoutedCallRequest{
-				routedStart(target.appID, runID),
+				routedStart(target.appID, tc.runID),
 			}}
 			if err := b.Call(stream); err != nil {
 				t.Fatal(err)
 			}
-			want := codes.Unavailable
-			if runID != "" {
-				want = codes.FailedPrecondition
-			}
-			if code, detail := stream.endCode(t); code != want {
-				t.Fatalf("end = %v (%s), want %v", code, detail, want)
+			if code, detail := stream.endCode(t); code != tc.want {
+				t.Fatalf("end = %v (%s), want %v", code, detail, tc.want)
 			}
 			select {
 			case msg := <-target.out:
-				t.Fatalf("exited run received %+v", msg)
+				t.Fatalf("invalid run received %+v", msg)
 			default:
 			}
 		})
@@ -281,26 +267,6 @@ func TestCallRechecksIdentityBeforeRegistration(t *testing.T) {
 			default:
 			}
 		})
-	}
-}
-
-func TestCallRejectsConnectionWithForeignSupervisorIdentity(t *testing.T) {
-	b := newTestBus(t)
-	target := addReadyConn(b, "org.example.target", "run_old")
-	b.resolve = func(string) (string, int, bool) { return "org.example.other", 1, true }
-	stream := &fakeCallStream{ctx: context.Background(), requests: []*frameworkv1.RoutedCallRequest{
-		routedStart(target.appID, target.runID),
-	}}
-	if err := b.Call(stream); err != nil {
-		t.Fatal(err)
-	}
-	if code, detail := stream.endCode(t); code != codes.FailedPrecondition {
-		t.Fatalf("end = %v (%s), want FAILED_PRECONDITION", code, detail)
-	}
-	select {
-	case msg := <-target.out:
-		t.Fatalf("foreign run received %+v", msg)
-	default:
 	}
 }
 

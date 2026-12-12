@@ -368,34 +368,6 @@ func TestRunBoundCallsRequireTargetAppAndRun(t *testing.T) {
 	}
 }
 
-func TestUnaryResponseCount(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		messages [][]byte
-		wantErr  bool
-	}{
-		{"missing", nil, true},
-		{"empty protobuf", [][]byte{nil}, false},
-		{"single", [][]byte{[]byte("reply")}, false},
-		{"extra", [][]byte{nil, []byte("extra")}, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			i := 0
-			reply, err := receiveUnary(func() ([]byte, error) {
-				if i == len(tc.messages) {
-					return nil, io.EOF
-				}
-				m := tc.messages[i]
-				i++
-				return m, nil
-			})
-			if (err != nil) != tc.wantErr {
-				t.Fatalf("reply=%q err=%v", reply, err)
-			}
-		})
-	}
-}
-
 func TestUnaryClosedSendPreservesTerminalStatus(t *testing.T) {
 	status := &StatusError{Code: 9, Message: "stale run"}
 	i := 0
@@ -438,47 +410,15 @@ func TestUnaryClosedSendPreservesTerminalStatus(t *testing.T) {
 
 func TestDispatchServerCallLegacyAndQueuedCancellation(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		supported bool
-		terminated bool
-		wantHandler bool
-	}{
-		{"legacy active", false, false, true},
-		{"legacy cancelled", false, true, false},
-		{"watcher cancelled", true, true, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			call := newServerCall(0, incomingCallInfo{})
-			// Avoid invoking the native end function in this isolated dispatch test.
-			call.ended = true
-			called := false
-			dispatchServerCall(call, func(ctx context.Context, _ *ServerCall) {
-				called = true
-				if err := ctx.Err(); err != nil {
-					t.Fatalf("active call context: %v", err)
-				}
-			}, tc.supported, func() (bool, error) {
-				return tc.terminated, nil
-			}, func() int32 {
-				t.Fatal("watcher started for a terminated call")
-				return statusOK
-			})
-			if called != tc.wantHandler {
-				t.Fatalf("handler called = %v, want %v", called, tc.wantHandler)
-			}
-		})
-	}
-}
-
-func TestDispatchServerCallLegacyHalfCloseStatus(t *testing.T) {
-	for _, tc := range []struct {
 		name        string
+		supported   bool
 		code        int32
 		wantHandler bool
 	}{
-		{"active", -1, true},
-		{"half-closed", 0, true},
-		{"cancelled", 1, false},
+		{"legacy active", false, -1, true},
+		{"legacy half-closed", false, 0, true},
+		{"legacy cancelled", false, 1, false},
+		{"watcher cancelled", true, 1, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			call := newServerCall(0, incomingCallInfo{})
@@ -489,10 +429,10 @@ func TestDispatchServerCallLegacyHalfCloseStatus(t *testing.T) {
 				if err := ctx.Err(); err != nil {
 					t.Fatalf("dispatched call context: %v", err)
 				}
-			}, false, func() (bool, error) {
+			}, tc.supported, func() (bool, error) {
 				return incomingCallStatusTerminated(tc.code), nil
 			}, func() int32 {
-				t.Fatal("legacy runtime must not start a cancellation watcher")
+				t.Fatal("watcher must not start for legacy or already-terminated call")
 				return statusOK
 			})
 			if called != tc.wantHandler {

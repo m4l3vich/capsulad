@@ -736,20 +736,6 @@ func TestClientSubscribeRejectsEmptyFilters(t *testing.T) {
 	}
 }
 
-func TestEncodeConnectKeepsEmptyPassword(t *testing.T) {
-	raw, err := encodeConnect(connectOptions{clientID: "c", hasPassword: true})
-	if err != nil {
-		t.Fatalf("encodeConnect: %v", err)
-	}
-	opts, err := decodeConnectForTest(raw)
-	if err != nil {
-		t.Fatalf("decodeConnectForTest: %v", err)
-	}
-	if !opts.hasPassword || opts.password != "" {
-		t.Fatalf("empty password not preserved: %+v", opts)
-	}
-}
-
 func TestStatsPendingTracksWaiters(t *testing.T) {
 	client := newTestClient(lonePipeEnd(), Config{MaxInflight: 4})
 	if got := client.Stats().Pending; got != 0 {
@@ -838,88 +824,73 @@ func (c *deadlineRecordingConn) lastWrite() time.Time {
 	return c.writes[len(c.writes)-1]
 }
 
-func TestPublishBoundsOnlyTheWrite(t *testing.T) {
+func TestOperationsBoundOnlyTheirWrites(t *testing.T) {
 	clientEnd, brokerEnd := newPipe()
 	broker := &testBroker{t: t, conn: brokerEnd}
 	recorder := &deadlineRecordingConn{Conn: clientEnd}
 	go func() {
 		broker.read(packetTypeConnect)
 		broker.connack(connackAccepted)
-		pub := broker.read(packetTypePublish)
-		ack, _ := encodePacketID(packetTypePuback, packetIDOf(pub))
-		broker.send(ack)
-		broker.drainUntilEOF()
+		for {
+			pkt, err := readRawPacket(brokerEnd)
+			if err != nil {
+				return
+			}
+			switch pkt.packetType {
+			case packetTypePublish:
+				ack, _ := encodePacketID(packetTypePuback, packetIDOf(pkt))
+				broker.send(ack)
+			case packetTypeSubscribe:
+				id := packetIDOf(pkt)
+				ack, _ := frame(packetTypeSuback, 0, []byte{byte(id >> 8), byte(id), 0})
+				broker.send(ack)
+			case packetTypeDisconnect:
+				return
+			}
+		}
 	}()
 
 	client := NewClient(recorder, Config{ClientID: "c", KeepAlive: time.Second, ConnectTimeout: time.Second})
 	if err := client.Connect(); err != nil {
 		t.Fatalf("Connect: %v", err)
 	}
-	// Acknowledgements are consumed by the session reader, so it must run.
 	runCtx, stopRun := context.WithCancel(context.Background())
 	defer stopRun()
 	go client.Run(runCtx) //nolint:errcheck // the assertion is on the deadlines
+
 	// CONNECT bounds both directions and clears both afterwards.
 	reads, writes := recorder.counts()
 	if reads < 2 || writes < 2 {
 		t.Fatalf("CONNECT set %d read and %d write deadlines, want a bound and a clear in each direction", reads, writes)
 	}
 
+	assertWriteOnly := func(name string, fn func() error) {
+		t.Helper()
+		readsBefore, writesBefore := recorder.counts()
+		if err := fn(); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		readsAfter, writesAfter := recorder.counts()
+		if readsAfter != readsBefore {
+			t.Fatalf("%s installed a read deadline, which would abort a blocked reader", name)
+		}
+		if writesAfter != writesBefore+2 {
+			t.Fatalf("%s installed %d write deadlines, want the bound and its clear", name, writesAfter-writesBefore)
+		}
+		if last := recorder.lastWrite(); !last.IsZero() {
+			t.Fatalf("write deadline was not cleared after %s: %s", name, last)
+		}
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	readsBefore, _ := recorder.counts()
-	if err := client.Publish(ctx, Message{Topic: "a", Payload: []byte("x"), QoS: 1}); err != nil {
-		t.Fatalf("Publish: %v", err)
-	}
-	readsAfter, writesAfter := recorder.counts()
-	if readsAfter != readsBefore {
-		t.Fatal("a publish installed a read deadline, which would abort a blocked reader")
-	}
-	if writesAfter != writes+2 {
-		t.Fatalf("publish installed %d write deadlines, want the bound and its clear", writesAfter-writes)
-	}
-	if last := recorder.lastWrite(); !last.IsZero() {
-		t.Fatalf("the write deadline was not cleared after the publish: %s", last)
-	}
-}
-
-func TestSubscribeBoundsOnlyTheWrite(t *testing.T) {
-	clientEnd, brokerEnd := newPipe()
-	broker := &testBroker{t: t, conn: brokerEnd}
-	recorder := &deadlineRecordingConn{Conn: clientEnd}
-	go func() {
-		broker.read(packetTypeConnect)
-		broker.connack(connackAccepted)
-		sub := broker.read(packetTypeSubscribe)
-		id := packetIDOf(sub)
-		ack, _ := frame(packetTypeSuback, 0, []byte{byte(id >> 8), byte(id), 0})
-		broker.send(ack)
-		broker.drainUntilEOF()
-	}()
-
-	client := NewClient(recorder, Config{ClientID: "c", KeepAlive: time.Second})
-	if err := client.Connect(); err != nil {
-		t.Fatalf("Connect: %v", err)
-	}
-	runCtx, stopRun := context.WithCancel(context.Background())
-	defer stopRun()
-	go client.Run(runCtx) //nolint:errcheck // the assertion is on the deadlines
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	readsBefore, writesBefore := recorder.counts()
-	if err := client.Subscribe(ctx, "a/set"); err != nil {
-		t.Fatalf("Subscribe: %v", err)
-	}
-	readsAfter, writesAfter := recorder.counts()
-	if readsAfter != readsBefore {
-		t.Fatal("a subscribe installed a read deadline")
-	}
-	if writesAfter <= writesBefore {
-		t.Fatal("a subscribe with a context deadline installed no write deadline")
-	}
-	if last := recorder.lastWrite(); !last.IsZero() {
-		t.Fatalf("the write deadline was not cleared after the subscribe: %s", last)
-	}
+	assertWriteOnly("Publish", func() error {
+		return client.Publish(ctx, Message{Topic: "a", Payload: []byte("x"), QoS: 1})
+	})
+	assertWriteOnly("Subscribe", func() error {
+		return client.Subscribe(ctx, "a/set")
+	})
+	assertWriteOnly("Disconnect", client.Disconnect)
 }
 
 // wedgingConn blocks every write until Close, which is what a peer that stops
@@ -944,20 +915,15 @@ func (c *wedgingConn) Close() error {
 	return nil
 }
 
-func TestWedgedWriteDoesNotBlockOtherWriters(t *testing.T) {
-	// One writer is wedged mid-write and therefore holds the write path. A
-	// second writer must fail within its own budget instead of queueing behind
-	// it — that is what keeps the teardown writes (offline marker, DISCONNECT)
-	// from hanging on a frozen broker.
+func startWedgedClient(t *testing.T) *Client {
+	t.Helper()
 	conn := &wedgingConn{release: make(chan struct{})}
 	client := NewClient(conn, Config{ClientID: "c", KeepAlive: time.Second})
-
 	wedged := make(chan struct{})
 	go func() {
 		defer close(wedged)
 		_ = client.Publish(context.Background(), Message{Topic: "a", Payload: []byte("x")})
 	}()
-	// Wait until the wedged writer holds the write path.
 	deadline := time.Now().Add(time.Second)
 	for len(client.writeSem) == 0 {
 		if time.Now().After(deadline) {
@@ -965,90 +931,40 @@ func TestWedgedWriteDoesNotBlockOtherWriters(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond)
 	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
-	defer cancel()
-	started := time.Now()
-	err := client.Publish(ctx, Message{Topic: "b", Payload: []byte("y")})
-	elapsed := time.Since(started)
-	if err == nil {
-		t.Fatal("a publish succeeded while the write path was wedged")
-	}
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("second publish error = %v, want its context deadline", err)
-	}
-	if elapsed > time.Second {
-		t.Fatalf("the second publish waited %s, want it bounded by its context", elapsed)
-	}
-
-	_ = conn.Close()
-	select {
-	case <-wedged:
-	case <-time.After(2 * time.Second):
-		t.Fatal("the wedged writer did not finish after the connection closed")
-	}
-}
-
-func TestDisconnectDoesNotQueueBehindAWedgedWriter(t *testing.T) {
-	// The write path is held by a writer that cannot finish because the peer
-	// stopped draining. Disconnect must give up on the bounded budget and close
-	// the connection instead of waiting for the path forever.
-	conn := &wedgingConn{release: make(chan struct{})}
-	client := NewClient(conn, Config{ClientID: "c", KeepAlive: time.Second})
-
-	wedged := make(chan struct{})
-	go func() {
-		defer close(wedged)
-		_ = client.Publish(context.Background(), Message{Topic: "a", Payload: []byte("x")})
-	}()
-	deadline := time.Now().Add(time.Second)
-	for len(client.writeSem) == 0 {
-		if time.Now().After(deadline) {
-			t.Fatal("the wedged writer never entered the write path")
+	t.Cleanup(func() {
+		_ = conn.Close()
+		select {
+		case <-wedged:
+		case <-time.After(2 * time.Second):
+			t.Error("the wedged writer did not finish after the connection closed")
 		}
-		time.Sleep(time.Millisecond)
-	}
-
-	started := time.Now()
-	err := client.Disconnect()
-	elapsed := time.Since(started)
-	if err == nil {
-		t.Fatal("Disconnect reported success while the write path was wedged")
-	}
-	if elapsed > 3*time.Second {
-		t.Fatalf("Disconnect waited %s, want it bounded by the disconnect budget", elapsed)
-	}
-	_ = conn.Close()
-	select {
-	case <-wedged:
-	case <-time.After(2 * time.Second):
-		t.Fatal("the wedged writer did not finish after the connection closed")
-	}
+	})
+	return client
 }
 
-func TestDisconnectBoundsItsWrite(t *testing.T) {
-	clientEnd, brokerEnd := newPipe()
-	broker := &testBroker{t: t, conn: brokerEnd}
-	recorder := &deadlineRecordingConn{Conn: clientEnd}
-	go func() {
-		broker.read(packetTypeConnect)
-		broker.connack(connackAccepted)
-		broker.read(packetTypeDisconnect)
-	}()
+func TestWedgedWriteDoesNotBlockOtherWriters(t *testing.T) {
+	t.Run("publish", func(t *testing.T) {
+		client := startWedgedClient(t)
+		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+		defer cancel()
+		started := time.Now()
+		err := client.Publish(ctx, Message{Topic: "b", Payload: []byte("y")})
+		if err == nil || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("second publish error = %v, want context.DeadlineExceeded", err)
+		}
+		if elapsed := time.Since(started); elapsed > time.Second {
+			t.Fatalf("the second publish waited %s, want it bounded by its context", elapsed)
+		}
+	})
 
-	client := NewClient(recorder, Config{ClientID: "c", KeepAlive: time.Second})
-	if err := client.Connect(); err != nil {
-		t.Fatalf("Connect: %v", err)
-	}
-	_, writesBefore := recorder.counts()
-	if err := client.Disconnect(); err != nil {
-		t.Fatalf("Disconnect: %v", err)
-	}
-	_, writesAfter := recorder.counts()
-	if writesAfter <= writesBefore {
-		t.Fatal("Disconnect installed no write deadline")
-	}
-	if last := recorder.lastWrite(); !last.IsZero() {
-		t.Fatalf("the write deadline was not cleared after Disconnect: %s", last)
-	}
+	t.Run("disconnect", func(t *testing.T) {
+		client := startWedgedClient(t)
+		started := time.Now()
+		if err := client.Disconnect(); err == nil {
+			t.Fatal("Disconnect reported success while the write path was wedged")
+		}
+		if elapsed := time.Since(started); elapsed > 3*time.Second {
+			t.Fatalf("Disconnect waited %s, want it bounded by the disconnect budget", elapsed)
+		}
+	})
 }

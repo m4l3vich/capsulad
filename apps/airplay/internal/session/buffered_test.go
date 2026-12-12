@@ -63,35 +63,6 @@ func (w *bufferedBitWriter) write(value uint32, count uint) {
 
 func (w *bufferedBitWriter) finish() []byte { return w.data }
 
-func TestBufferedALAC352FrameDecodes(t *testing.T) {
-	format, ok := formatForSSRC(bufferedSSRCALAC48)
-	if !ok {
-		t.Fatal("buffered ALAC format is not recognised")
-	}
-	decoder, err := format.decoder()
-	if err != nil {
-		t.Fatalf("open decoder: %v", err)
-	}
-	defer decoder.Close()
-	pcm, err := decoder.Decode(bufferedALAC352Frame(1), nil)
-	if err != nil {
-		t.Fatalf("decode verbatim frame: %v", err)
-	}
-	if got, want := len(pcm), 352*2*2; got != want {
-		t.Fatalf("decoded PCM = %d bytes, want %d", got, want)
-	}
-	nonZero := false
-	for _, value := range pcm {
-		if value != 0 {
-			nonZero = true
-			break
-		}
-	}
-	if !nonZero {
-		t.Fatal("decoded verbatim frame is all zero")
-	}
-}
-
 func TestBufferedPeerIdentityNormalizesMappedIPv4(t *testing.T) {
 	cases := []struct {
 		control, data string
@@ -129,38 +100,40 @@ func TestBufferedSequenceWrapComparison(t *testing.T) {
 	}
 }
 
-func TestBufferedImmediateFlushPreservesEndpointAndLaterPrefetch(t *testing.T) {
-	stream := newBufferedStream(nil)
-	defer stream.stop()
-	stream.connID = 1
-	for sequence := uint32(10); sequence <= 12; sequence++ {
-		stream.enqueue(1, rtp.BufferedPacket{Sequence: sequence, Timestamp: sequence * 352})
-	}
-	stream.flush(0, 11, true)
-	if stream.pendingLockedForTest() != 2 {
-		t.Fatalf("buffered queue after immediate flush has %d packets, want 2", stream.pendingLockedForTest())
-	}
-	packet := stream.popForTest()
-	if packet.sequence != 11 {
-		t.Fatalf("buffered queue preserved sequence %d, want endpoint 11", packet.sequence)
-	}
-}
+func TestBufferedImmediateFlush(t *testing.T) {
+	t.Run("preserves endpoint and later prefetch", func(t *testing.T) {
+		stream := newBufferedStream(nil)
+		defer stream.stop()
+		stream.connID = 1
+		for sequence := uint32(10); sequence <= 12; sequence++ {
+			stream.enqueue(1, rtp.BufferedPacket{Sequence: sequence, Timestamp: sequence * 352})
+		}
+		stream.flush(0, 11, true)
+		if stream.pendingLockedForTest() != 2 {
+			t.Fatalf("buffered queue after immediate flush has %d packets, want 2", stream.pendingLockedForTest())
+		}
+		packet := stream.popForTest()
+		if packet.sequence != 11 {
+			t.Fatalf("buffered queue preserved sequence %d, want endpoint 11", packet.sequence)
+		}
+	})
 
-func TestBufferedZeroEndpointFlushClearsQueueButAllowsPrefetch(t *testing.T) {
-	stream := newBufferedStream(nil)
-	defer stream.stop()
-	stream.connID = 1
-	for sequence := uint32(1); sequence <= 3; sequence++ {
-		stream.enqueue(1, rtp.BufferedPacket{Sequence: sequence, Timestamp: sequence * 352})
-	}
-	stream.flush(0, 0, true)
-	if stream.pendingLockedForTest() != 0 {
-		t.Fatalf("zero-endpoint flush left %d queued packets", stream.pendingLockedForTest())
-	}
-	stream.enqueue(1, rtp.BufferedPacket{Sequence: 20, Timestamp: 20 * 352})
-	if stream.pendingLockedForTest() != 1 {
-		t.Fatalf("zero-endpoint flush dropped post-flush prefetch")
-	}
+	t.Run("zero endpoint clears queue and allows prefetch", func(t *testing.T) {
+		stream := newBufferedStream(nil)
+		defer stream.stop()
+		stream.connID = 1
+		for sequence := uint32(1); sequence <= 3; sequence++ {
+			stream.enqueue(1, rtp.BufferedPacket{Sequence: sequence, Timestamp: sequence * 352})
+		}
+		stream.flush(0, 0, true)
+		if stream.pendingLockedForTest() != 0 {
+			t.Fatalf("zero-endpoint flush left %d queued packets", stream.pendingLockedForTest())
+		}
+		stream.enqueue(1, rtp.BufferedPacket{Sequence: 20, Timestamp: 20 * 352})
+		if stream.pendingLockedForTest() != 1 {
+			t.Fatalf("zero-endpoint flush dropped post-flush prefetch")
+		}
+	})
 }
 
 func TestBufferedTrimHandlesTimestampWrap(t *testing.T) {

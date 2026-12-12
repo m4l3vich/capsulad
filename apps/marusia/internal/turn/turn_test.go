@@ -338,67 +338,66 @@ func TestTurnReportsNoSpeech(t *testing.T) {
 	}
 }
 
-func TestTurnPlayerFailureIsActionable(t *testing.T) {
-	var stream *fakeStream
-	stream = newFakeStream(func() {
-		for _, event := range playingFrames("https://tts.example/broken.ogg") {
-			stream.events <- event
-		}
-	})
-	chunks := make(chan []byte, 4)
-	chunks <- loudFrame()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	result := Run(ctx, Options{
-		Endpoint:   &fakeEndpoint{stream: stream},
-		Chunks:     chunks,
-		Player:     &fakePlayer{err: errors.New("the body is Ogg (Opus), which this build cannot decode")},
-		EndSilence: 40 * time.Millisecond,
-	})
-	if result.Outcome != Failed {
-		t.Fatalf("outcome = %v", result.Outcome)
-	}
-	if !strings.Contains(result.Detail, "broken.ogg") || !strings.Contains(result.Detail, "Ogg") {
-		t.Fatalf("detail = %q", result.Detail)
-	}
-}
-
-// TestTurnPlayerFailureDropsTheSignedQuery covers the Detail that main logs:
-// the vendor signs the reply URL in its query string, so neither the Detail's
-// copy of the URL nor an error that quotes it may carry the signature. The
-// Player still receives the signed URL, because that is what fetches the audio.
-func TestTurnPlayerFailureDropsTheSignedQuery(t *testing.T) {
+// TestTurnPlayerFailure covers actionable playback failures and ensures signed
+// play_url query strings are dropped from Detail while still sent to Player.
+func TestTurnPlayerFailure(t *testing.T) {
 	const signed = "https://tts.example/broken.wav?X-Amz-Signature=deadbeef&X-Amz-Credential=secret"
-	var stream *fakeStream
-	stream = newFakeStream(func() {
-		for _, event := range playingFrames(signed) {
-			stream.events <- event
-		}
-	})
-	chunks := make(chan []byte, 4)
-	chunks <- loudFrame()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	player := &fakePlayer{err: errors.New("media: fetch " + signed + ": HTTP 403")}
-	result := Run(ctx, Options{
-		Endpoint:   &fakeEndpoint{stream: stream},
-		Chunks:     chunks,
-		Player:     player,
-		EndSilence: 40 * time.Millisecond,
-	})
-	if result.Outcome != Failed {
-		t.Fatalf("outcome = %v (%s)", result.Outcome, result.Detail)
-	}
-	if !strings.Contains(result.Detail, "https://tts.example/broken.wav") {
-		t.Fatalf("detail must name the reply host and path: %q", result.Detail)
-	}
-	for _, secret := range []string{"deadbeef", "X-Amz-Signature", "X-Amz-Credential", "?"} {
-		if strings.Contains(result.Detail, secret) {
-			t.Fatalf("detail leaked %q: %q", secret, result.Detail)
-		}
-	}
-	if player.url != signed {
-		t.Fatalf("the player must receive the signed URL, got %q", player.url)
+	for _, tc := range []struct {
+		name      string
+		url       string
+		err       string
+		wantSub   []string
+		forbidSub []string
+	}{
+		{
+			name:    "actionable error",
+			url:     "https://tts.example/broken.ogg",
+			err:     "the body is Ogg (Opus), which this build cannot decode",
+			wantSub: []string{"broken.ogg", "Ogg"},
+		},
+		{
+			name:      "drops signed query",
+			url:       signed,
+			err:       "media: fetch " + signed + ": HTTP 403",
+			wantSub:   []string{"https://tts.example/broken.wav"},
+			forbidSub: []string{"deadbeef", "X-Amz-Signature", "X-Amz-Credential", "?"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stream *fakeStream
+			stream = newFakeStream(func() {
+				for _, event := range playingFrames(tc.url) {
+					stream.events <- event
+				}
+			})
+			chunks := make(chan []byte, 4)
+			chunks <- loudFrame()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			player := &fakePlayer{err: errors.New(tc.err)}
+			result := Run(ctx, Options{
+				Endpoint:   &fakeEndpoint{stream: stream},
+				Chunks:     chunks,
+				Player:     player,
+				EndSilence: 40 * time.Millisecond,
+			})
+			if result.Outcome != Failed {
+				t.Fatalf("outcome = %v (%s)", result.Outcome, result.Detail)
+			}
+			for _, sub := range tc.wantSub {
+				if !strings.Contains(result.Detail, sub) {
+					t.Fatalf("detail = %q, want %q", result.Detail, sub)
+				}
+			}
+			for _, secret := range tc.forbidSub {
+				if strings.Contains(result.Detail, secret) {
+					t.Fatalf("detail leaked %q: %q", secret, result.Detail)
+				}
+			}
+			if player.url != tc.url {
+				t.Fatalf("player URL = %q, want %q", player.url, tc.url)
+			}
+		})
 	}
 }
 
@@ -543,7 +542,7 @@ func cpuTime(t *testing.T) time.Duration {
 // a permanently ready arm.
 func TestTurnReleaseDoesNotSpin(t *testing.T) {
 	stream := newFakeStream(nil) // never sends a terminal frame
-	chunks := make(chan []byte)
+	chunks := make(chan []byte, 1)
 	release := make(chan struct{})
 	close(release)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -576,6 +575,8 @@ func TestTurnReleaseDoesNotSpin(t *testing.T) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
+	// A capture chunk arriving after EOS must be drained without uploading.
+	chunks <- loudFrame()
 
 	const window = 400 * time.Millisecond
 	before := cpuTime(t)
@@ -590,6 +591,9 @@ func TestTurnReleaseDoesNotSpin(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("the turn did not return after dismissal")
+	}
+	if sent := stream.ChunksSent(); sent != 0 {
+		t.Fatalf("post-EOS chunk was uploaded (%d chunks sent)", sent)
 	}
 	// A blocking select costs a ticker wake-up every 20 ms; a busy one costs a
 	// full core, i.e. the whole window.
@@ -650,40 +654,6 @@ func TestTurnDismissDuringPlaybackIsDismissed(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("the turn did not return after dismissal")
-	}
-}
-
-func TestTurnReportsNoAnswerInsteadOfSuccess(t *testing.T) {
-	var stream *fakeStream
-	stream = newFakeStream(func() {
-		stream.events <- &vkclient.Event{Kind: vkclient.EventInit, PhraseID: "p-3"}
-		stream.events <- &vkclient.Event{Kind: vkclient.EventStatus, Status: &vkclient.StreamStatus{
-			ChunksReceived: 13, AudioReceivedMS: 1040,
-		}}
-		stream.events <- &vkclient.Event{Kind: vkclient.EventFinish, Finish: vkclient.FinishResult}
-		stream.events <- &vkclient.Event{Kind: vkclient.EventEOS}
-	})
-	player := &fakePlayer{}
-	chunks := make(chan []byte, 8)
-	for range 3 {
-		chunks <- loudFrame()
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	result := Run(ctx, Options{
-		Endpoint:   &fakeEndpoint{stream: stream},
-		Chunks:     chunks,
-		Player:     player,
-		EndSilence: 40 * time.Millisecond,
-	})
-	if result.Outcome != NoAnswer {
-		t.Fatalf("outcome = %v (%s)", result.Outcome, result.Detail)
-	}
-	if !strings.Contains(result.Detail, "no answer") || !strings.Contains(result.Detail, "result") {
-		t.Fatalf("detail = %q; it must name the terminal frame", result.Detail)
-	}
-	if player.called {
-		t.Fatal("a turn without a play_url must not open playback")
 	}
 }
 
@@ -953,6 +923,7 @@ func TestTurnNoAnswerNamesTheInitFacts(t *testing.T) {
 		stream.events <- &vkclient.Event{Kind: vkclient.EventFinish, Finish: vkclient.FinishResult}
 		stream.events <- &vkclient.Event{Kind: vkclient.EventEOS}
 	})
+	player := &fakePlayer{}
 	chunks := make(chan []byte, 8)
 	for range 3 {
 		chunks <- loudFrame()
@@ -963,14 +934,17 @@ func TestTurnNoAnswerNamesTheInitFacts(t *testing.T) {
 		Endpoint:   &fakeEndpoint{stream: stream},
 		Speech:     vkclient.SpeechOptions{Format: vkclient.FormatWave},
 		Chunks:     chunks,
-		Player:     &fakePlayer{},
+		Player:     player,
 		Indicator:  &fakeIndicator{},
 		EndSilence: 40 * time.Millisecond,
 	})
 	if result.Outcome != NoAnswer {
 		t.Fatalf("outcome = %v (%s)", result.Outcome, result.Detail)
 	}
-	for _, want := range []string{"keyword_mode=no_kw",
+	if player.called {
+		t.Fatal("a turn without a play_url must not open playback")
+	}
+	for _, want := range []string{"no answer", "keyword_mode=no_kw",
 		fmt.Sprintf("capabilities=%dB", len(vkclient.DefaultCapabilitiesJSON)),
 		"terminal frame: result"} {
 		if !strings.Contains(result.Detail, want) {
@@ -979,41 +953,55 @@ func TestTurnNoAnswerNamesTheInitFacts(t *testing.T) {
 	}
 }
 
-func TestTurnDeliversFinishAndResultBeforeEOF(t *testing.T) {
-	stream := newFakeStream(nil)
-	stream.onEOS = func() {
-		stream.events <- &vkclient.Event{Kind: vkclient.EventInit, PhraseID: "p-1", ChunkLengthHintMS: 20}
-		stream.events <- &vkclient.Event{Kind: vkclient.EventFinish, Finish: vkclient.FinishResult}
-		stream.Close()
-	}
-	stream.resultEvents = []*vkclient.Event{
-		{Kind: vkclient.EventTextSoFar, Text: "answer"},
-		{Kind: vkclient.EventCommands, Commands: []vkclient.Command{
-			{Kind: vkclient.CommandPlayURL, URL: "https://tts.example/stream?stream_id=1"},
-		}},
-	}
-	chunks := make(chan []byte, 8)
-	chunks <- loudFrame()
-	chunks <- loudFrame()
-	chunks <- loudFrame()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	result := Run(ctx, Options{
-		Endpoint:      &fakeEndpoint{stream: stream},
-		Chunks:        chunks,
-		Player:        &fakePlayer{},
-		EndSilence:    40 * time.Millisecond,
-		MaxSpeech:     2 * time.Second,
-		ResultTimeout: time.Second,
-	})
-	if result.Outcome != Completed {
-		t.Fatalf("outcome = %v (%s)", result.Outcome, result.Detail)
-	}
-	if result.Text != "answer" || result.PlayedURL != "https://tts.example/stream?stream_id=1" {
-		t.Fatalf("result = %+v", result)
-	}
-	if stream.resultCalls != 1 {
-		t.Fatalf("result calls = %d, want 1", stream.resultCalls)
+func TestTurnFetchesResultAfterFinish(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		eosBefore bool
+	}{
+		{"finish before EOF", false},
+		{"EOS before finish", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stream := newFakeStream(nil)
+			stream.onEOS = func() {
+				stream.events <- &vkclient.Event{Kind: vkclient.EventInit, PhraseID: "p-1", ChunkLengthHintMS: 20}
+				if tc.eosBefore {
+					// The live service sends eos before the answer and terminal finish.
+					stream.events <- &vkclient.Event{Kind: vkclient.EventEOS}
+				}
+				stream.events <- &vkclient.Event{Kind: vkclient.EventFinish, Finish: vkclient.FinishResult}
+				stream.Close()
+			}
+			stream.resultEvents = []*vkclient.Event{
+				{Kind: vkclient.EventTextSoFar, Text: "answer"},
+				{Kind: vkclient.EventCommands, Commands: []vkclient.Command{
+					{Kind: vkclient.CommandPlayURL, URL: "https://tts.example/stream?stream_id=1"},
+				}},
+			}
+			chunks := make(chan []byte, 8)
+			chunks <- loudFrame()
+			chunks <- loudFrame()
+			chunks <- loudFrame()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			result := Run(ctx, Options{
+				Endpoint:      &fakeEndpoint{stream: stream},
+				Chunks:        chunks,
+				Player:        &fakePlayer{},
+				EndSilence:    40 * time.Millisecond,
+				MaxSpeech:     2 * time.Second,
+				ResultTimeout: time.Second,
+			})
+			if result.Outcome != Completed {
+				t.Fatalf("outcome = %v (%s)", result.Outcome, result.Detail)
+			}
+			if result.Text != "answer" || result.PlayedURL != "https://tts.example/stream?stream_id=1" {
+				t.Fatalf("result = %+v", result)
+			}
+			if stream.resultCalls != 1 {
+				t.Fatalf("result calls = %d, want 1", stream.resultCalls)
+			}
+		})
 	}
 }
 
@@ -1053,42 +1041,5 @@ func TestTurnResultFetchHasSeparateDeadline(t *testing.T) {
 	}
 	if stream.resultCalls != 1 {
 		t.Fatalf("result calls = %d, want 1", stream.resultCalls)
-	}
-}
-
-func TestTurnEOSBeforeFinishStillFetchesResult(t *testing.T) {
-	stream := newFakeStream(nil)
-	stream.onEOS = func() {
-		stream.events <- &vkclient.Event{Kind: vkclient.EventInit, PhraseID: "p-1", ChunkLengthHintMS: 20}
-		// The live service sends eos before the answer and terminal finish.
-		stream.events <- &vkclient.Event{Kind: vkclient.EventEOS}
-		stream.events <- &vkclient.Event{Kind: vkclient.EventFinish, Finish: vkclient.FinishResult}
-		stream.Close()
-	}
-	stream.resultEvents = []*vkclient.Event{
-		{Kind: vkclient.EventTextSoFar, Text: "answer"},
-		{Kind: vkclient.EventCommands, Commands: []vkclient.Command{
-			{Kind: vkclient.CommandPlayURL, URL: "https://tts.example/stream?stream_id=1"},
-		}},
-	}
-	chunks := make(chan []byte, 8)
-	chunks <- loudFrame()
-	chunks <- loudFrame()
-	chunks <- loudFrame()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	result := Run(ctx, Options{
-		Endpoint:      &fakeEndpoint{stream: stream},
-		Chunks:        chunks,
-		Player:        &fakePlayer{},
-		EndSilence:    40 * time.Millisecond,
-		MaxSpeech:     2 * time.Second,
-		ResultTimeout: time.Second,
-	})
-	if result.Outcome != Completed {
-		t.Fatalf("outcome = %v (%s)", result.Outcome, result.Detail)
-	}
-	if result.Text != "answer" || result.PlayedURL != "https://tts.example/stream?stream_id=1" {
-		t.Fatalf("result = %+v", result)
 	}
 }

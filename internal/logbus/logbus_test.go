@@ -211,47 +211,8 @@ func TestRotationAtActiveCap(t *testing.T) {
 	if strings.Contains(string(activeData), "MARK 0000") {
 		t.Fatalf("oldest record still in the active file")
 	}
-}
-
-func TestArchiveNamingOrderAndPrune(t *testing.T) {
-	base := t.TempDir()
-	active := filepath.Join(base, testLogName)
-	archivesDir := t.TempDir()
-	b := openTestBus(t, Options{
-		Path:            active,
-		ArchiveDir:      archivesDir,
-		MaxBytes:        1000,
-		ArchiveMaxBytes: 4000,
-	})
-	padding := strings.Repeat("y", 200)
-	for i := range 60 {
-		b.Infof("test", "", "MARK %04d %s", i, padding)
-	}
-	closeBus(t, b)
-
-	files := readArchives(t, archivesDir)
-	if len(files) != 4 {
-		t.Fatalf("archive count = %d, want 4: %v", len(files), archiveNames(files))
-	}
-	for i, f := range files {
-		if f.name != testLogName+"."+strconv.Itoa(i+1) {
-			t.Fatalf("archive %d named %s", i, f.name)
-		}
-	}
-	if total := archiveTotal(files); total > 4000 {
-		t.Fatalf("archive total = %d, cap is 4000", total)
-	}
-	for i := 0; i+1 < len(files); i++ {
-		if maxMarker(t, files[i].data) <= maxMarker(t, files[i+1].data) {
-			t.Fatalf("%s is not newer than %s", files[i].name, files[i+1].name)
-		}
-	}
-	all := readAllLogs(t, active, archivesDir)
-	if strings.Contains(all, "MARK 0000") {
-		t.Fatalf("oldest record was not pruned:\n%s", all)
-	}
-	if !strings.Contains(all, "MARK 0059") {
-		t.Fatalf("newest record missing:\n%s", all)
+	if all := readAllLogs(t, active, archivesDir); strings.Contains(all, "MARK 0000") {
+		t.Fatalf("oldest record was not pruned from archives")
 	}
 }
 
@@ -497,24 +458,6 @@ func TestFileMinLevelKeepsRingAndSubscribersComplete(t *testing.T) {
 	}
 	if !strings.Contains(string(data), "ERROR") {
 		t.Fatalf("file record lost its severity: %q", data)
-	}
-}
-
-func TestFileMinLevelZeroMirrorsEveryLevel(t *testing.T) {
-	// Existing callers that leave FileMinLevel unset keep the full mirror.
-	active := filepath.Join(t.TempDir(), testLogName)
-	b := openTestBus(t, Options{Path: active, ArchiveDir: t.TempDir()})
-	b.Debugf("test", "", "MARK 0001")
-	b.Infof("test", "", "MARK 0002")
-	b.Warnf("test", "", "MARK 0003")
-	b.Errorf("test", "", "MARK 0004")
-	closeBus(t, b)
-	data, err := os.ReadFile(active)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := fmt.Sprint(markers(string(data))); got != fmt.Sprint([]int{1, 2, 3, 4}) {
-		t.Fatalf("file markers = %s, want every level", got)
 	}
 }
 

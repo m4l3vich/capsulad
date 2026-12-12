@@ -639,6 +639,11 @@ func TestAccessChangesReachEveryWebSocketSession(t *testing.T) {
 	}
 }
 
+type failWriteConn struct{ net.Conn }
+
+func (failWriteConn) SetWriteDeadline(time.Time) error { return nil }
+func (failWriteConn) Write([]byte) (int, error)        { return 0, io.ErrClosedPipe }
+
 func TestOutboundQueueMarksResync(t *testing.T) {
 	c := &wsConn{
 		out:    make(chan outFrame, 1),
@@ -651,6 +656,11 @@ func TestOutboundQueueMarksResync(t *testing.T) {
 	case <-c.resync:
 	default:
 		t.Fatal("a full outbound queue did not request a resync")
+	}
+
+	cClosed := &wsConn{conn: failWriteConn{}}
+	if err := cClosed.writeFrameWithDeadline(opBinary, []byte("hi"), time.Second); err == nil {
+		t.Fatal("writeFrameWithDeadline with write error succeeded")
 	}
 }
 
@@ -871,6 +881,17 @@ func TestApplicationSnapshotSelectedRoles(t *testing.T) {
 	if view.GetSelectedDefault() || len(view.GetSelectedDefaultRoles()) != 0 {
 		t.Fatalf("unselected app snapshot = %v", view)
 	}
+	env.back.mu.Lock()
+	reqs := append([]*frameworkv1.GetBinaryProvenanceRequest(nil), env.back.provenanceRequests...)
+	env.back.mu.Unlock()
+	if len(reqs) == 0 {
+		t.Fatal("application snapshot did not read provenance")
+	}
+	for _, req := range reqs {
+		if req.GetAppId() == "" {
+			t.Fatalf("application snapshot sent an empty provenance request: %+v", req)
+		}
+	}
 }
 
 // TestOverviewHidesPairedAddressAndUnlaunchedProviders covers two browser
@@ -909,6 +930,9 @@ func TestOverviewHidesPairedAddressAndUnlaunchedProviders(t *testing.T) {
 	providers := overview.GetProviders()
 	if len(providers) != 1 || providers[0].GetAppId() != "org.example.player" {
 		t.Fatalf("providers = %v, want only the running player", providers)
+	}
+	if overviewProvider(overview, webv1.MediaProviderKind_MEDIA_PROVIDER_KIND_FRAMEWORK_BLUETOOTH_MEDIA) != nil {
+		t.Fatalf("overview lists a Bluetooth provider without a source: %v", providers)
 	}
 }
 
@@ -1218,25 +1242,5 @@ func TestDismissFalseDetection(t *testing.T) {
 			}
 			break
 		}
-	}
-}
-
-// A failed run listing proves nothing about which providers are live, so the
-// overview offers none instead of listing installed-but-unroutable players.
-func TestOverviewDropsProvidersWhenRunsAreUnknown(t *testing.T) {
-	env := newTestEnv(t)
-	env.back.mu.Lock()
-	env.back.runsErr = status.Error(codes.Unavailable, "run table unavailable")
-	env.back.mu.Unlock()
-	conn, _, _ := connectSession(t, env)
-	conn.send(&webv1.ClientFrame{RequestId: 50, Body: &webv1.ClientFrame_SnapshotRequest{
-		SnapshotRequest: &webv1.SnapshotRequest{Topic: webv1.Topic_TOPIC_OVERVIEW},
-	}})
-	overview := conn.waitSnapshot(t, 50).GetOverview()
-	if len(overview.GetProviders()) != 0 {
-		t.Fatalf("providers = %v, want none when runs are unknown", overview.GetProviders())
-	}
-	if len(overview.GetRuns()) != 0 {
-		t.Fatalf("runs = %v, want none", overview.GetRuns())
 	}
 }

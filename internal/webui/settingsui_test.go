@@ -1,6 +1,7 @@
 package webui
 
 import (
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -58,17 +59,21 @@ html = "ui/settings.html"
 }
 
 func TestSettingsUIHandlerServesSandboxedDocument(t *testing.T) {
+	env := newTestEnv(t)
 	reg, _ := testRegistryWithUI(t)
-	logs, _ := logbus.New(ids.NewClock(), 20, "")
-	srv := &Server{Apps: reg, Logs: logs}
-	req := httptest.NewRequest(http.MethodGet, "/api/apps/org.example.ui/settings-ui", nil)
-	req.SetPathValue("appID", "org.example.ui")
-	rec := httptest.NewRecorder()
-	srv.appSettingsUI(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d", rec.Code)
+	env.srv.Apps = reg
+	c := env.client(t)
+	loginSession(t, env, c)
+
+	resp, err := c.Get(env.ts.URL + "/api/apps/org.example.ui/settings-ui")
+	if err != nil {
+		t.Fatal(err)
 	}
-	headers := rec.Header()
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	headers := resp.Header
 	if !strings.Contains(headers.Get("Content-Security-Policy"), "sandbox allow-scripts") {
 		t.Fatalf("CSP = %q", headers.Get("Content-Security-Policy"))
 	}
@@ -81,7 +86,11 @@ func TestSettingsUIHandlerServesSandboxedDocument(t *testing.T) {
 	if headers.Get("Cache-Control") != "no-store" {
 		t.Fatalf("cache = %q", headers.Get("Cache-Control"))
 	}
-	body := rec.Body.String()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := string(raw)
 	for _, want := range []string{
 		"capsulad-ui-kit", "capsulad-ui-bridge", "id=\"app-marker\"", "default-src 'none'",
 		"[data-theme=capsulad-dark]", "capsulad-theme=",
@@ -154,36 +163,5 @@ func builtinSettingsUIManifest() *manifest.Manifest {
 		Entrypoint: manifest.Entrypoint{Runtime: manifest.RuntimeBuiltin},
 		Settings:   []manifest.Setting{{Key: "alarms", Label: "Alarms", Type: "text"}},
 		SettingsUI: &manifest.SettingsUI{HTML: "clock.html"},
-	}
-}
-
-func TestSettingsUIRequiresAdminSession(t *testing.T) {
-	env := newTestEnv(t)
-	reg, _ := testRegistryWithUI(t)
-	env.srv.Apps = reg
-	target := env.ts.URL + "/api/apps/org.example.ui/settings-ui"
-
-	anon := env.ts.Client()
-	resp, err := anon.Get(target)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("anonymous status = %d", resp.StatusCode)
-	}
-
-	c := env.client(t)
-	loginSession(t, env, c)
-	resp, err = c.Get(target)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("authenticated status = %d", resp.StatusCode)
-	}
-	if !strings.Contains(resp.Header.Get("Content-Security-Policy"), "sandbox allow-scripts") {
-		t.Fatalf("CSP = %q", resp.Header.Get("Content-Security-Policy"))
 	}
 }

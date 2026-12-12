@@ -102,8 +102,15 @@ func TestNetworkStoreIsPrivateAndDoesNotPersistPassphrase(t *testing.T) {
 	if err != nil {
 		t.Fatalf("derive: %v", err)
 	}
-	if _, err := store.upsert(storedNetwork{SSID: "Home", Security: SecurityWPA2, PSK: psk}); err != nil {
+	if err := store.saveLocked([]storedNetwork{{SSID: "Older", Security: SecurityOpen, Priority: 1}}); err != nil {
+		t.Fatalf("seed older: %v", err)
+	}
+	list, err := store.upsert(storedNetwork{SSID: "Home", Security: SecurityWPA2, PSK: psk})
+	if err != nil {
 		t.Fatalf("upsert: %v", err)
+	}
+	if len(list) != 2 || list[0].SSID != "Home" {
+		t.Fatalf("priority order = %+v, want Home first", list)
 	}
 	info, err := os.Stat(store.path)
 	if err != nil {
@@ -239,19 +246,25 @@ func TestStartupNoSavedNetworkBringsUpAPWithoutScanning(t *testing.T) {
 	if err := m.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
+	if status, _ := m.Status(context.Background()); status.APActive {
+		t.Fatalf("AP still active after Close: %+v", status)
+	}
 }
 
-func TestStartupConnectsSavedNetworkBeforeAP(t *testing.T) {
+func TestStartupConnectsSavedNetworkWithoutScanning(t *testing.T) {
 	runner := newFakeRunner()
 	m := testManager(t, runner)
 	seedNetwork(t, m, "Home", "password123", SecurityWPA2)
 	runner.networks = []string{"Home"}
 	runner.connectOnSelect = true
-	runner.started = 0
+	runner.scanRows = []string{"aa:bb:cc:dd:ee:01\t2412\t-40\t[WPA2-PSK-CCMP][ESS]\tNeighbour"}
 	if err := m.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
-	status, _ := m.Status(context.Background())
+	status, err := m.Status(context.Background())
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
 	if status.State != StateConnected || status.SSID != "Home" {
 		t.Fatalf("status = %+v", status)
 	}
@@ -261,9 +274,33 @@ func TestStartupConnectsSavedNetworkBeforeAP(t *testing.T) {
 	if !runContains(runner.snapshotRuns(), "wpa_cli", "select_network") {
 		t.Fatal("saved network was not selected")
 	}
-	known, _ := m.KnownNetworks(context.Background())
+	known, err := m.KnownNetworks(context.Background())
+	if err != nil {
+		t.Fatalf("KnownNetworks: %v", err)
+	}
 	if len(known) != 1 || !known[0].Connected || !known[0].HasPassword {
 		t.Fatalf("known = %+v", known)
+	}
+	for range 3 {
+		if _, err := m.Status(context.Background()); err != nil {
+			t.Fatalf("Status: %v", err)
+		}
+		if _, err := m.KnownNetworks(context.Background()); err != nil {
+			t.Fatalf("KnownNetworks: %v", err)
+		}
+	}
+	if got := runner.scanCallCount(); got != 0 {
+		t.Fatalf("status reads triggered %d scans", got)
+	}
+	results, err := m.Scan(context.Background())
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	if runner.scanCallCount() != 1 {
+		t.Fatalf("explicit Scan made %d scan requests", runner.scanCallCount())
+	}
+	if len(results) != 1 || results[0].SSID != "Neighbour" {
+		t.Fatalf("results = %+v", results)
 	}
 	if err := m.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
@@ -295,40 +332,6 @@ func TestStartupFallsBackWhenSavedNetworkNeverConnects(t *testing.T) {
 	}
 }
 
-func TestStatusAndKnownNetworksNeverScan(t *testing.T) {
-	runner := newFakeRunner()
-	m := testManager(t, runner)
-	seedNetwork(t, m, "Home", "password123", SecurityWPA2)
-	runner.networks = []string{"Home"}
-	runner.connectOnSelect = true
-	runner.scanRows = []string{"aa:bb:cc:dd:ee:01\t2412\t-40\t[WPA2-PSK-CCMP][ESS]\tNeighbour"}
-	if err := m.Start(context.Background()); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	for range 3 {
-		if _, err := m.Status(context.Background()); err != nil {
-			t.Fatalf("Status: %v", err)
-		}
-		if _, err := m.KnownNetworks(context.Background()); err != nil {
-			t.Fatalf("KnownNetworks: %v", err)
-		}
-	}
-	if got := runner.scanCallCount(); got != 0 {
-		t.Fatalf("status reads triggered %d scans", got)
-	}
-	results, err := m.Scan(context.Background())
-	if err != nil {
-		t.Fatalf("Scan: %v", err)
-	}
-	if runner.scanCallCount() != 1 {
-		t.Fatalf("explicit Scan made %d scan requests", runner.scanCallCount())
-	}
-	if len(results) != 1 || results[0].SSID != "Neighbour" {
-		t.Fatalf("results = %+v", results)
-	}
-	_ = m.Close()
-}
-
 func TestConnectFromAPStopsPortalAndJoinsStation(t *testing.T) {
 	runner := newFakeRunner()
 	m := testManager(t, runner)
@@ -349,6 +352,12 @@ func TestConnectFromAPStopsPortalAndJoinsStation(t *testing.T) {
 	}
 	if !runContains(runner.snapshotRuns(), "ip", "addr flush") {
 		t.Fatal("station address was not reset after AP teardown")
+	}
+	m.mu.Lock()
+	station := m.station
+	m.mu.Unlock()
+	if station == nil || !station.running() {
+		t.Fatal("station supplicant died when the Connect operation returned")
 	}
 	_ = m.Close()
 }
@@ -371,6 +380,13 @@ func TestFailedConnectRestoresAPWithError(t *testing.T) {
 	}
 	if status.LastError == "" || !strings.Contains(status.LastError, "Home") {
 		t.Fatalf("last error = %q", status.LastError)
+	}
+	m.mu.Lock()
+	ap := m.ap
+	m.mu.Unlock()
+	if ap == nil || ap.supplicant == nil || !ap.supplicant.running() ||
+		ap.dnsmasq == nil || !ap.dnsmasq.running() {
+		t.Fatal("recovery AP died when the failed Connect operation returned")
 	}
 	_ = m.Close()
 }
@@ -664,47 +680,6 @@ func TestAPScanUnsupportedIsReportedAndDisabled(t *testing.T) {
 	_ = m.Close()
 }
 
-func TestConnectKeepsStationSupplicantAliveAfterOperation(t *testing.T) {
-	runner := newFakeRunner()
-	m := testManager(t, runner)
-	if err := m.Start(context.Background()); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	runner.networks = []string{"Home"}
-	runner.connectOnSelect = true
-	if err := m.Connect(context.Background(), ConnectRequest{SSID: "Home", Passphrase: "password123", Security: SecurityWPA2}); err != nil {
-		t.Fatalf("Connect: %v", err)
-	}
-	m.mu.Lock()
-	station := m.station
-	m.mu.Unlock()
-	if station == nil || !station.running() {
-		t.Fatal("station supplicant died when the Connect operation returned")
-	}
-	_ = m.Close()
-}
-
-func TestFailedConnectKeepsRecoveryAPAliveAfterOperation(t *testing.T) {
-	runner := newFakeRunner()
-	m := testManager(t, runner)
-	if err := m.Start(context.Background()); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	runner.networks = []string{"Home"}
-	runner.connectOnSelect = false
-	if err := m.Connect(context.Background(), ConnectRequest{SSID: "Home", Passphrase: "password123", Security: SecurityWPA2}); err == nil {
-		t.Fatal("failed association reported success")
-	}
-	m.mu.Lock()
-	ap := m.ap
-	m.mu.Unlock()
-	if ap == nil || ap.supplicant == nil || !ap.supplicant.running() ||
-		ap.dnsmasq == nil || !ap.dnsmasq.running() {
-		t.Fatal("recovery AP died when the failed Connect operation returned")
-	}
-	_ = m.Close()
-}
-
 func TestForgetLastNetworkKeepsAPAliveAfterOperation(t *testing.T) {
 	runner := newFakeRunner()
 	m := testManager(t, runner)
@@ -725,18 +700,4 @@ func TestForgetLastNetworkKeepsAPAliveAfterOperation(t *testing.T) {
 		t.Fatal("setup AP died when Forget returned")
 	}
 	_ = m.Close()
-}
-
-func TestCloseStopsAPChildren(t *testing.T) {
-	runner := newFakeRunner()
-	m := testManager(t, runner)
-	if err := m.Start(context.Background()); err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	if err := m.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-	if status, _ := m.Status(context.Background()); status.APActive {
-		t.Fatalf("AP still active after Close: %+v", status)
-	}
 }

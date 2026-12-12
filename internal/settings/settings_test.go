@@ -476,6 +476,9 @@ func TestUserSettingsHostnameValidationAndPersistence(t *testing.T) {
 	if snap.Values.Hostname != DefaultHostname {
 		t.Fatalf("default hostname = %q", snap.Values.Hostname)
 	}
+	if err := discovery.ValidateHostname(DefaultHostname); err != nil {
+		t.Fatalf("default hostname invalid: %v", err)
+	}
 	patch := snap.Values
 	patch.Hostname = "  Living-Room  "
 	next, err := store.Update(snap.Revision, patch, []string{"hostname"})
@@ -536,6 +539,11 @@ func TestMissingSettingsFieldsTakeDefaults(t *testing.T) {
 	if !snap.Values.BluetoothIncomingConnections || snap.Values.BluetoothDiscoverable {
 		t.Fatalf("missing Bluetooth fields = %+v, want documented defaults", snap.Values)
 	}
+	// The muted indication must not disappear on its own by default: it is the
+	// only visible proof that the microphone is gated.
+	if snap.Values.MutedIndicator != MutedUntilUnmute {
+		t.Fatalf("default muted indicator = %v, want MutedUntilUnmute", snap.Values.MutedIndicator)
+	}
 }
 
 func TestBluetoothDependentSettingsStayCoherent(t *testing.T) {
@@ -576,20 +584,6 @@ func TestBluetoothDependentSettingsStayCoherent(t *testing.T) {
 	}
 	if got := reopened.Get().Values; got.BluetoothIncomingConnections || got.BluetoothDiscoverable {
 		t.Fatalf("dependent state did not persist: %+v", got)
-	}
-}
-
-func TestDefaultHostnameIsValid(t *testing.T) {
-	if err := discovery.ValidateHostname(DefaultHostname); err != nil {
-		t.Fatalf("default hostname invalid: %v", err)
-	}
-}
-
-// The muted indication must not disappear on its own by default: it is the
-// only visible proof that the microphone is gated.
-func TestDefaultMutedIndicatorPersistsUntilUnmute(t *testing.T) {
-	if got := DefaultUserSettings().MutedIndicator; got != MutedUntilUnmute {
-		t.Fatalf("default muted indicator = %v, want MutedUntilUnmute", got)
 	}
 }
 

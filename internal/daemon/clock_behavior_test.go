@@ -275,56 +275,6 @@ func TestClockTimerCountdownUsesNearestTimerAndNormalCapture(t *testing.T) {
 	})
 }
 
-func TestClockAlertAudioRepeatsAndStopsOnDismiss(t *testing.T) {
-	d := startEmptyDaemon(t, shortTempDir(t))
-	app, advance := testClockTimes(t, d)
-
-	var calls atomic.Int32
-	started := make(chan struct{}, 1)
-	app.mu.Lock()
-	app.playAudio = func(ctx context.Context, _ backend.AudioFormat, _ []byte) error {
-		n := calls.Add(1)
-		if n == 1 {
-			started <- struct{}{}
-		}
-		<-ctx.Done()
-		return ctx.Err()
-	}
-	app.mu.Unlock()
-
-	app.startTimer(1000, "Tea")
-	advance(time.Second)
-	app.tick()
-	select {
-	case <-started:
-	case <-time.After(5 * time.Second):
-		t.Fatal("alert audio never started")
-	}
-
-	// Repeated ticks must not start another loop or overlap clips.
-	for range 5 {
-		app.tick()
-	}
-	time.Sleep(100 * time.Millisecond)
-	if got := calls.Load(); got != 1 {
-		t.Fatalf("audio calls while ringing = %d, want 1", got)
-	}
-
-	if !app.dismissAlert("") {
-		t.Fatal("alert was not dismissed")
-	}
-	time.Sleep(100 * time.Millisecond)
-	if got := calls.Load(); got != 1 {
-		t.Fatalf("audio restarted after dismiss: %d calls", got)
-	}
-	app.audioMu.Lock()
-	alertID, cancel := app.audioAlertID, app.audioCancel
-	app.audioMu.Unlock()
-	if alertID != "" || cancel != nil {
-		t.Fatalf("audio state after dismiss: alert=%q cancel=%v", alertID, cancel != nil)
-	}
-}
-
 func TestClockOverlappingAlertsHandOffAudio(t *testing.T) {
 	d := startEmptyDaemon(t, shortTempDir(t))
 	app, advance := testClockTimes(t, d)
@@ -343,6 +293,15 @@ func TestClockOverlappingAlertsHandOffAudio(t *testing.T) {
 	advance(time.Second)
 	app.tick()
 	waitFor(t, 5*time.Second, "first alert audio", func() bool { return calls.Load() == 1 })
+
+	// Repeated ticks must not start another loop or overlap clips.
+	for range 5 {
+		app.tick()
+	}
+	time.Sleep(100 * time.Millisecond)
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("audio calls while ringing = %d, want 1", got)
+	}
 
 	advance(time.Second)
 	app.tick()
@@ -369,6 +328,12 @@ func TestClockOverlappingAlertsHandOffAudio(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 	if got := calls.Load(); got != 2 {
 		t.Fatalf("audio restarted after dismissing all alerts: %d calls", got)
+	}
+	app.audioMu.Lock()
+	alertID, cancel := app.audioAlertID, app.audioCancel
+	app.audioMu.Unlock()
+	if alertID != "" || cancel != nil {
+		t.Fatalf("audio state after dismiss: alert=%q cancel=%v", alertID, cancel != nil)
 	}
 }
 

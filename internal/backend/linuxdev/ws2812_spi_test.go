@@ -29,23 +29,6 @@ func TestEncodeSPIWS2812Fixture(t *testing.T) {
 	}
 }
 
-// With 32 bits per word the SPI core clocks the last byte of each group first,
-// so the buffer is the PIO stream with each 4-byte group reversed.
-func TestEncodeSPIWS2812WordOrder(t *testing.T) {
-	linear := BuildGammaTable(1.0)
-	pio := encodeSPIWS2812([]backend.RGB{{R: 0x80}}, 1, 1, linear, 8)
-	wide := encodeSPIWS2812([]backend.RGB{{R: 0x80}}, 1, 1, linear, 32)
-	if len(pio) != len(wide) {
-		t.Fatalf("lengths differ: %d vs %d", len(pio), len(wide))
-	}
-	for base := 128; base < 140; base += 4 {
-		want := []byte{pio[base+3], pio[base+2], pio[base+1], pio[base]}
-		if !bytes.Equal(wide[base:base+4], want) {
-			t.Fatalf("word at %d = %x, want %x", base, wide[base:base+4], want)
-		}
-	}
-}
-
 // wireOrder emulates the SPI core clocking a buffer out MSB-first at a given
 // word size: on a little-endian host the last byte of each word reaches the wire
 // first. The 8-bit buffer is the reference wire sequence.

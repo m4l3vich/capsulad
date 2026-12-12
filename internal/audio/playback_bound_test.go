@@ -267,54 +267,6 @@ func TestHalfCloseDrainsLongChunk(t *testing.T) {
 	}
 }
 
-// A paused stream applies backpressure at the duration bound, and abort
-// unblocks its writer and discards the queue.
-func TestPausedPlaybackBlocksAtBoundAndCloseUnblocksWriter(t *testing.T) {
-	m := newAudioManager(t, &fakeDevice{pace: time.Millisecond})
-	defer m.Close()
-	format := m.PlaybackFormat()
-	p, err := m.OpenPlayback("test.audio", "run", "audio.output.speaker", format, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	p.Control("PAUSE")
-	deadline := time.Now().Add(time.Second)
-	for {
-		p.mu.Lock()
-		paused := p.paused
-		p.mu.Unlock()
-		if paused {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("playback did not pause")
-		}
-		time.Sleep(time.Millisecond)
-	}
-	done := make(chan error, 1)
-	go func() {
-		// One write of a full second: more than the bound.
-		done <- p.Write(make([]byte, format.RateHz*format.BytesPerFrame()))
-	}()
-	select {
-	case err := <-done:
-		t.Fatalf("paused playback absorbed a whole second instead of applying backpressure: %v", err)
-	case <-time.After(200 * time.Millisecond):
-	}
-	if got, bound := queuedBytes(p), playbackQueueBytes(format); got > bound {
-		t.Fatalf("paused queue holds %d bytes, bound %d", got, bound)
-	}
-	p.Close()
-	select {
-	case err := <-done:
-		if err == nil {
-			t.Fatal("closed playback accepted the remaining audio")
-		}
-	case <-time.After(time.Second):
-		t.Fatal("closing playback did not unblock its writer")
-	}
-}
-
 func TestOpenPlaybackRejectsUnboundedFormats(t *testing.T) {
 	m := idleManager(t)
 	for _, f := range []backend.AudioFormat{

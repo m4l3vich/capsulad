@@ -114,6 +114,12 @@ func TestVerifyFirstPartySendsOnlyDigest(t *testing.T) {
 	if res.Status != StatusVerified {
 		t.Fatalf("status = %s", res.Status)
 	}
+	if res.Workflow != ".github/workflows/release-apps.yml" || res.WorkflowRef != "refs/tags/apps-1" {
+		t.Fatalf("workflow=%q workflow_ref=%q", res.Workflow, res.WorkflowRef)
+	}
+	if res.TrustedRootCurrent == nil || !*res.TrustedRootCurrent {
+		t.Fatal("trusted root not decoded")
+	}
 	if len(body) != 2 || body["kind"] != KindFirstPartyApp || body["sha256"] != digest {
 		t.Fatalf("first-party body = %#v, want kind and sha256 only", body)
 	}
@@ -241,26 +247,6 @@ func TestVerifyResponseValidation(t *testing.T) {
 	}
 }
 
-func TestVerifyDecodesWorkflowRef(t *testing.T) {
-	digest := strings.Repeat("a", 64)
-	key := testSigningKey(t)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		writeSignedResult(t, w, r, key, http.StatusOK, verifiedResult(digest))
-	}))
-	defer srv.Close()
-	client := newSignedTestClient(t, srv.URL, key)
-	res, err := client.Verify(context.Background(), Request{Kind: KindFirstPartyApp, SHA256: digest})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res.Workflow != ".github/workflows/release-apps.yml" || res.WorkflowRef != "refs/tags/apps-1" {
-		t.Fatalf("workflow=%q workflow_ref=%q", res.Workflow, res.WorkflowRef)
-	}
-	if res.TrustedRootCurrent == nil || !*res.TrustedRootCurrent {
-		t.Fatal("trusted root not decoded")
-	}
-}
-
 func TestVerifyRejectsOffOriginRedirect(t *testing.T) {
 	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		t.Error("redirect target was followed")
@@ -305,23 +291,32 @@ func TestVerifyDocumentedInvalidRequestOutcome(t *testing.T) {
 		name        string
 		req         Request
 		payload     func(nonce string) string
+		unsigned    bool
 		wantInvalid bool
 	}{
 		{"third-party declaration rejected", github, func(nonce string) string {
 			return `{"nonce":"` + nonce + `","status":"invalid_request","detail":"workflow is not accepted"}`
-		}, true},
+		}, false, true},
 		{"first-party request is our contract drift", Request{Kind: KindFirstPartyApp, SHA256: digest}, func(nonce string) string {
 			return `{"nonce":"` + nonce + `","status":"invalid_request","detail":"workflow is not accepted"}`
-		}, false},
-		{"third-party malformed 400 body", github, func(string) string { return "not json" }, false},
+		}, false, false},
+		{"third-party malformed 400 body", github, func(string) string { return "not json" }, false, false},
 		{"third-party signed error replayed with another nonce", github, func(string) string {
 			return `{"nonce":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","status":"invalid_request","detail":"workflow is not accepted"}`
-		}, false},
+		}, false, false},
+		{"unsigned 400 detail is untrusted", github, func(string) string {
+			return `{"status":"invalid_request","detail":"trusted only if signed"}`
+		}, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			key := testSigningKey(t)
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				body := tc.payload(r.Header.Get(NonceHeader))
+				if tc.unsigned {
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = io.WriteString(w, body)
+					return
+				}
 				if err := provenancetest.WriteSignedBody(w, key, http.StatusBadRequest, []byte(body)); err != nil {
 					t.Errorf("write signed response: %v", err)
 				}
@@ -434,23 +429,6 @@ func TestVerifyRejectsUnauthenticatedResponses(t *testing.T) {
 				t.Fatal("unauthenticated response produced a trusted verdict")
 			}
 		})
-	}
-}
-
-func TestVerifyDoesNotTrustUnsignedInvalidRequestDetail(t *testing.T) {
-	key := testSigningKey(t)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusBadRequest)
-		_, _ = io.WriteString(w, `{"status":"invalid_request","detail":"trusted only if signed"}`)
-	}))
-	defer srv.Close()
-	client := newSignedTestClient(t, srv.URL, key)
-	digest := strings.Repeat("a", 64)
-	_, err := client.Verify(context.Background(), Request{
-		Kind: KindGitHubAttestation, SHA256: digest, Repository: "owner/repo", Bundle: "{}",
-	})
-	if err == nil || errors.Is(err, ErrInvalidRequest) {
-		t.Fatalf("unsigned 400 detail became an authenticated declaration error: %v", err)
 	}
 }
 

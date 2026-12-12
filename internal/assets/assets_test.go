@@ -473,6 +473,9 @@ func TestAssetWriteEnforcesStoreBudget(t *testing.T) {
 	if entry, err := c.Lookup("a.bin"); err != nil || entry.Size != 0 {
 		t.Fatalf("empty replacement did not publish: %+v %v", entry, err)
 	}
+	if staged, _ := filepath.Glob(filepath.Join(root, stagingPrefix+"*")); len(staged) != 0 {
+		t.Fatalf("staging files survived replacements: %v", staged)
+	}
 }
 
 // --- concurrent staging budget and delete/publish ordering -----------------
@@ -575,35 +578,6 @@ func TestAssetWriteReleasesReservationOnFailure(t *testing.T) {
 	waitForPending(t, c, 0)
 	if _, err := c.Write("full.bin", bytes.NewReader(make([]byte, 100))); err != nil {
 		t.Fatalf("write after a released reservation: %v", err)
-	}
-}
-
-// TestAssetWriteReplacementNeedsStagingHeadroom: the atomic rename frees the
-// old file only at publication, so replacing a file needs budget for the new
-// body on top of the still-published target.
-func TestAssetWriteReplacementNeedsStagingHeadroom(t *testing.T) {
-	c, root := newCatalog(t)
-	c.limit = 100
-	c.storeLimit = 100
-	if _, err := c.Write("same.bin", bytes.NewReader(make([]byte, 60))); err != nil {
-		t.Fatal(err)
-	}
-
-	if _, err := c.Write("same.bin", bytes.NewReader(make([]byte, 41))); !errors.Is(err, ErrStoreFull) {
-		t.Fatalf("replacement beyond the staging headroom = %v, want ErrStoreFull", err)
-	}
-	if entry, err := c.Lookup("same.bin"); err != nil || entry.Size != 60 {
-		t.Fatalf("refused replacement disturbed the target: %+v %v", entry, err)
-	}
-	// Exactly the remaining 40 bytes fit and publish atomically.
-	if _, err := c.Write("same.bin", bytes.NewReader(make([]byte, 40))); err != nil {
-		t.Fatalf("replacement within the headroom: %v", err)
-	}
-	if entry, err := c.Lookup("same.bin"); err != nil || entry.Size != 40 {
-		t.Fatalf("replacement result: %+v %v", entry, err)
-	}
-	if staged, _ := filepath.Glob(filepath.Join(root, stagingPrefix+"*")); len(staged) != 0 {
-		t.Fatalf("staging files survived the replacement: %v", staged)
 	}
 }
 

@@ -13,45 +13,25 @@ func sha256Hex(data []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func TestDigestMatchesWrite(t *testing.T) {
-	dir := t.TempDir()
-	writeFile(t, dir, "manifest.toml", "id = \"test.app\"\nname = \"Test\"\nversion = \"1.0.0\"\n\n[entrypoint]\nruntime = \"native\"\npath = \"app\"\narchitecture = \"aarch64\"\nabi = \"linux-gnu\"\n", 0o644)
-	writeFile(t, dir, "app", "#!/bin/sh\n", 0o755)
-	writeFile(t, dir, "data/readme.txt", "hello", 0o644)
-
-	out := filepath.Join(t.TempDir(), "pkg.tar.gz")
-	if err := Write(dir, out); err != nil {
+func TestDigestMatchesWriteAndExtractedTree(t *testing.T) {
+	dir := packageDir(t)
+	archivePath := filepath.Join(t.TempDir(), "pkg.tar.gz")
+	if err := Write(dir, archivePath); err != nil {
 		t.Fatal(err)
 	}
-	data, err := os.ReadFile(out)
+	data, err := os.ReadFile(archivePath)
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := sha256Hex(data)
-	got, err := Digest(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got != want {
-		t.Fatalf("Digest = %s, want the Write output %s", got, want)
-	}
-}
-
-func TestDigestMatchesExtractedTree(t *testing.T) {
-	dir := t.TempDir()
-	writeFile(t, dir, "manifest.toml", "id = \"test.app\"\nname = \"Test\"\nversion = \"1.0.0\"\n\n[entrypoint]\nruntime = \"native\"\npath = \"app\"\narchitecture = \"aarch64\"\nabi = \"linux-gnu\"\n", 0o644)
-	writeFile(t, dir, "app", "#!/bin/sh\nexit 0\n", 0o755)
-	writeFile(t, dir, "nested/asset.bin", "bytes", 0o644)
-
-	archive := filepath.Join(t.TempDir(), "pkg.tar.gz")
-	if err := Write(dir, archive); err != nil {
-		t.Fatal(err)
-	}
 	original, err := Digest(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	pkg, err := Open(archive)
+	if original != want {
+		t.Fatalf("Digest = %s, want the Write output %s", original, want)
+	}
+	pkg, err := Open(archivePath)
 	if err != nil {
 		t.Fatal(err)
 	}

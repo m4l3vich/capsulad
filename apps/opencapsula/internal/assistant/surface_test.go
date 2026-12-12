@@ -336,6 +336,12 @@ func TestTerminalFailureSerializesWithSurfaceCommit(t *testing.T) {
 	if wireCtx.Err() == nil {
 		t.Fatal("failure did not cancel wire context")
 	}
+	if ctx.Err() != nil {
+		t.Fatal("terminal failure cancelled the parent needed for the error cue")
+	}
+	if _, err := tr.pluginContext("local"); err == nil {
+		t.Fatal("failed turn admitted a new plugin command")
+	}
 	if err := s.commitSurface(wireCtx, tr, displayResource, "", nil, 2); err == nil {
 		t.Fatal("surface reset committed after terminal failure")
 	}

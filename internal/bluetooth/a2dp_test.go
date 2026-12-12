@@ -143,122 +143,122 @@ func TestSelectSBCConfigDefaultsOnShortCapabilities(t *testing.T) {
 	}
 }
 
-func TestA2DPSBCPayloadStripsHeaders(t *testing.T) {
-	sbc := []byte{0x9c, 0x21, 0x15, 0x02, 0x35, 0xaa, 0xbb}
-	payload := append([]byte{0x02}, sbc...) // two frames in bits 3-0 (nibble high)
-	packet := make([]byte, 12+len(payload))
-	packet[0] = 0x80 // RTP v2, no CSRC/extension/padding
-	packet[1] = 96
-	binary.BigEndian.PutUint16(packet[2:], 7)
-	binary.BigEndian.PutUint32(packet[4:], 44100)
-	binary.BigEndian.PutUint32(packet[8:], 0x11223344)
-	copy(packet[12:], payload)
-	got := A2DPSBCPayload(packet)
-	if !bytes.Equal(got, sbc) {
-		t.Fatalf("payload = %x, want %x", got, sbc)
+func TestA2DPSBCPayload(t *testing.T) {
+	sbc3 := []byte{0x9c, 0x21, 0x15, 0x02, 0x35, 0xaa, 0xbb}
+	plain := make([]byte, 12+1+len(sbc3))
+	plain[0] = 0x80 // RTP v2, no CSRC/extension/padding
+	plain[1] = 96
+	binary.BigEndian.PutUint16(plain[2:], 7)
+	binary.BigEndian.PutUint32(plain[4:], 44100)
+	binary.BigEndian.PutUint32(plain[8:], 0x11223344)
+	plain[12] = 0x02
+	copy(plain[13:], sbc3)
+
+	sbcCSRC := []byte{0x9c, 0x21, 0x15, 0x02, 0x35}
+	csrc := make([]byte, 12+8+1+len(sbcCSRC)+4)
+	csrc[0] = 0x80 | 0x02 | 0x20 // two CSRC words + padding
+	csrc[1] = 96
+	csrc[12+8] = 0x01
+	copy(csrc[12+8+1:], sbcCSRC)
+	csrc[len(csrc)-1] = 4
+
+	sbcFrames := []byte{0x9c, 0xbd, 0x35, 0x03}
+	framed := make([]byte, 12+1+len(sbcFrames))
+	framed[0] = 0x80
+	framed[12] = 0x03
+	copy(framed[13:], sbcFrames)
+
+	headerOnly := make([]byte, 13)
+	headerOnly[0] = 0x80
+
+	for _, tc := range []struct {
+		name       string
+		packet     []byte
+		want       []byte
+		wantFrames int
+	}{
+		{"plain rtp header", plain, sbc3, 2},
+		{"csrc and padding", csrc, sbcCSRC, 1},
+		{"frame count nibble", framed, sbcFrames, 3},
+		{"nil packet", nil, nil, 0},
+		{"empty payload", make([]byte, 12), nil, 0},
+		{"header-only payload", headerOnly, nil, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := A2DPSBCPayload(tc.packet); !bytes.Equal(got, tc.want) {
+				t.Fatalf("A2DPSBCPayload = %x, want %x", got, tc.want)
+			}
+			got, frames := A2DPSBCPayloadFrames(tc.packet)
+			if frames != tc.wantFrames || !bytes.Equal(got, tc.want) {
+				t.Fatalf("A2DPSBCPayloadFrames = (%x, %d), want (%x, %d)", got, frames, tc.want, tc.wantFrames)
+			}
+		})
 	}
 }
 
-func TestA2DPSBCPayloadHandlesCSRCAndPadding(t *testing.T) {
-	sbc := []byte{0x9c, 0x21, 0x15, 0x02, 0x35}
-	payload := append([]byte{0x01}, sbc...)
-	packet := make([]byte, 12+8+len(payload)+4)
-	packet[0] = 0x80 | 0x02 | 0x20 // two CSRC words + padding
-	packet[1] = 96
-	copy(packet[12+8:], payload)
-	packet[len(packet)-1] = 4
-	got := A2DPSBCPayload(packet)
-	if !bytes.Equal(got, sbc) {
-		t.Fatalf("payload = %x, want %x", got, sbc)
+func TestFindA2DPTransport(t *testing.T) {
+	fd0 := dbus.ObjectPath("/org/bluez/hci0/dev_BC_D0_74_32_51_DC/sep2/fd0")
+	fd1 := dbus.ObjectPath("/org/bluez/hci0/dev_BC_D0_74_32_51_DC/sep2/fd1")
+	transportObj := func(state string, endpoint string) map[string]map[string]dbus.Variant {
+		props := map[string]dbus.Variant{
+			"UUID":  dbus.MakeVariant("0000110b-0000-1000-8000-00805f9b34fb"),
+			"Codec": dbus.MakeVariant(byte(0)),
+			"State": dbus.MakeVariant(state),
+		}
+		if endpoint != "" {
+			props["Endpoint"] = dbus.MakeVariant(endpoint)
+		}
+		return map[string]map[string]dbus.Variant{"org.bluez.MediaTransport1": props}
 	}
-}
 
-func TestA2DPSBCPayloadRejectsEmptyAndGarbage(t *testing.T) {
-	if got := A2DPSBCPayload(nil); got != nil {
-		t.Fatalf("nil packet returned %x", got)
-	}
-	if got := A2DPSBCPayload(make([]byte, 12)); got != nil {
-		t.Fatalf("empty payload returned %x", got)
-	}
-	// Header-only payload: zero frames and no frame data.
-	packet := make([]byte, 13)
-	packet[0] = 0x80
-	packet[12] = 0x00
-	if got := A2DPSBCPayload(packet); got != nil {
-		t.Fatalf("header-only packet returned %x", got)
-	}
-}
-
-func TestFindA2DPTransportUsesConfiguredPathWithoutEndpointProperty(t *testing.T) {
-	path := dbus.ObjectPath("/org/bluez/hci0/dev_BC_D0_74_32_51_DC/sep2/fd1")
-	objs := map[dbus.ObjectPath]map[string]map[string]dbus.Variant{
-		path: {
-			"org.bluez.MediaTransport1": {
-				"UUID":  dbus.MakeVariant("0000110b-0000-1000-8000-00805f9b34fb"),
-				"Codec": dbus.MakeVariant(byte(0)),
-				"State": dbus.MakeVariant("active"),
-			},
+	for _, tc := range []struct {
+		name      string
+		objs      map[dbus.ObjectPath]map[string]map[string]dbus.Variant
+		stored    dbus.ObjectPath
+		want      dbus.ObjectPath
+		wantProps bool
+	}{
+		{
+			name:      "configured path without endpoint property",
+			objs:      map[dbus.ObjectPath]map[string]map[string]dbus.Variant{fd1: transportObj("active", "")},
+			stored:    fd1,
+			want:      fd1,
+			wantProps: true,
 		},
-	}
-	b := &BlueZ{}
-	got, props := b.findA2DPTransport(objs, "/org/capsulad/a2dp/sbc", path)
-	if got != path {
-		t.Fatalf("path = %q, want %q", got, path)
-	}
-	if props == nil {
-		t.Fatal("missing transport properties")
-	}
-}
-
-func TestFindA2DPTransportFallsBackToUUIDAndCodec(t *testing.T) {
-	path := dbus.ObjectPath("/org/bluez/hci0/dev_BC_D0_74_32_51_DC/sep2/fd0")
-	objs := map[dbus.ObjectPath]map[string]map[string]dbus.Variant{
-		path: {
-			"org.bluez.MediaTransport1": {
-				"UUID":  dbus.MakeVariant("0000110b-0000-1000-8000-00805f9b34fb"),
-				"Codec": dbus.MakeVariant(byte(0)),
-				"State": dbus.MakeVariant("pending"),
-			},
+		{
+			name: "falls back to UUID and Codec",
+			objs: map[dbus.ObjectPath]map[string]map[string]dbus.Variant{fd0: transportObj("pending", "")},
+			want: fd0,
 		},
-	}
-	b := &BlueZ{}
-	got, _ := b.findA2DPTransport(objs, "/org/capsulad/a2dp/sbc", "")
-	if got != path {
-		t.Fatalf("path = %q, want %q", got, path)
-	}
-}
-
-func TestFindA2DPTransportSkipsOtherEndpoints(t *testing.T) {
-	path := dbus.ObjectPath("/org/bluez/hci0/dev_BC_D0_74_32_51_DC/sep2/fd0")
-	objs := map[dbus.ObjectPath]map[string]map[string]dbus.Variant{
-		path: {
-			"org.bluez.MediaTransport1": {
-				"UUID":     dbus.MakeVariant("0000110b-0000-1000-8000-00805f9b34fb"),
-				"Codec":    dbus.MakeVariant(byte(0)),
-				"State":    dbus.MakeVariant("active"),
-				"Endpoint": dbus.MakeVariant("/MediaEndpoint/A2DPSink/sbc"),
-			},
+		{
+			name: "skips other endpoints",
+			objs: map[dbus.ObjectPath]map[string]map[string]dbus.Variant{fd0: transportObj("active", "/MediaEndpoint/A2DPSink/sbc")},
 		},
-	}
-	b := &BlueZ{}
-	got, _ := b.findA2DPTransport(objs, "/org/capsulad/a2dp/sbc", "")
-	if got != "" {
-		t.Fatalf("path = %q, want empty", got)
-	}
-}
-
-func TestA2DPSBCPayloadFrames(t *testing.T) {
-	sbc := []byte{0x9c, 0xbd, 0x35, 0x03}
-	payload := append([]byte{0x03}, sbc...) // three frames in bits 3-0
-	packet := make([]byte, 12+len(payload))
-	packet[0] = 0x80
-	copy(packet[12:], payload)
-	data, frames := A2DPSBCPayloadFrames(packet)
-	if frames != 3 {
-		t.Fatalf("frames = %d, want 3", frames)
-	}
-	if !bytes.Equal(data, sbc) {
-		t.Fatalf("data = %x, want %x", data, sbc)
+		{
+			name: "rejects idle stored path when active exists",
+			objs: map[dbus.ObjectPath]map[string]map[string]dbus.Variant{
+				fd0: transportObj("idle", ""),
+				fd1: transportObj("active", ""),
+			},
+			stored: fd0,
+			want:   fd1,
+		},
+		{
+			name:   "returns nothing while idle",
+			objs:   map[dbus.ObjectPath]map[string]map[string]dbus.Variant{fd0: transportObj("idle", "")},
+			stored: fd0,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := &BlueZ{}
+			got, props := b.findA2DPTransport(tc.objs, "/org/capsulad/a2dp/sbc", tc.stored)
+			if got != tc.want {
+				t.Fatalf("path = %q, want %q", got, tc.want)
+			}
+			if tc.wantProps && props == nil {
+				t.Fatal("missing transport properties")
+			}
+		})
 	}
 }
 
@@ -271,49 +271,5 @@ func TestA2DPMediaPayloadKeepsHeaderAndSequence(t *testing.T) {
 	}
 	if _, _, ok := A2DPMediaPayload(packet[:13]); ok {
 		t.Fatal("a payload of only the header octet was accepted")
-	}
-}
-
-func TestFindA2DPTransportRejectsIdleStoredPath(t *testing.T) {
-	stored := dbus.ObjectPath("/org/bluez/hci0/dev_BC_D0_74_32_51_DC/sep2/fd0")
-	active := dbus.ObjectPath("/org/bluez/hci0/dev_BC_D0_74_32_51_DC/sep2/fd1")
-	objs := map[dbus.ObjectPath]map[string]map[string]dbus.Variant{
-		stored: {
-			"org.bluez.MediaTransport1": {
-				"UUID":  dbus.MakeVariant("0000110b-0000-1000-8000-00805f9b34fb"),
-				"Codec": dbus.MakeVariant(byte(0)),
-				"State": dbus.MakeVariant("idle"),
-			},
-		},
-		active: {
-			"org.bluez.MediaTransport1": {
-				"UUID":  dbus.MakeVariant("0000110b-0000-1000-8000-00805f9b34fb"),
-				"Codec": dbus.MakeVariant(byte(0)),
-				"State": dbus.MakeVariant("active"),
-			},
-		},
-	}
-	b := &BlueZ{}
-	got, _ := b.findA2DPTransport(objs, "/org/capsulad/a2dp/sbc", stored)
-	if got != active {
-		t.Fatalf("path = %q, want active %q", got, active)
-	}
-}
-
-func TestFindA2DPTransportReturnsNothingWhileIdle(t *testing.T) {
-	path := dbus.ObjectPath("/org/bluez/hci0/dev_BC_D0_74_32_51_DC/sep2/fd0")
-	objs := map[dbus.ObjectPath]map[string]map[string]dbus.Variant{
-		path: {
-			"org.bluez.MediaTransport1": {
-				"UUID":  dbus.MakeVariant("0000110b-0000-1000-8000-00805f9b34fb"),
-				"Codec": dbus.MakeVariant(byte(0)),
-				"State": dbus.MakeVariant("idle"),
-			},
-		},
-	}
-	b := &BlueZ{}
-	got, _ := b.findA2DPTransport(objs, "/org/capsulad/a2dp/sbc", path)
-	if got != "" {
-		t.Fatalf("path = %q, want empty while idle", got)
 	}
 }

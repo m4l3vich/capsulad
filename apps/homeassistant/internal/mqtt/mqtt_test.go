@@ -50,54 +50,58 @@ func TestRemainingLengthRoundTrip(t *testing.T) {
 }
 
 func TestEncodeConnect(t *testing.T) {
-	packet, err := encodeConnect(connectOptions{
-		clientID:     "capsulad-test",
-		cleanSession: true,
-		keepAlive:    30,
-		username:     "user",
-		hasUsername:  true,
-		password:     "pass",
-		hasPassword:  true,
-		will: &Message{
-			Topic:   "capsulad/status",
-			Payload: []byte("offline"),
-			QoS:     1,
-			Retain:  true,
+	cases := []struct {
+		name string
+		opts connectOptions
+	}{
+		{
+			name: "full",
+			opts: connectOptions{
+				clientID:     "capsulad-test",
+				cleanSession: true,
+				keepAlive:    30,
+				username:     "user",
+				hasUsername:  true,
+				password:     "pass",
+				hasPassword:  true,
+				will: &Message{
+					Topic:   "capsulad/status",
+					Payload: []byte("offline"),
+					QoS:     1,
+					Retain:  true,
+				},
+			},
 		},
-	})
-	if err != nil {
-		t.Fatalf("encodeConnect: %v", err)
+		{
+			name: "without-will-or-credentials",
+			opts: connectOptions{clientID: "c", cleanSession: true, keepAlive: 10},
+		},
+		{
+			name: "empty-password",
+			opts: connectOptions{clientID: "c", hasPassword: true},
+		},
+		{
+			name: "minimal-no-clean-session",
+			opts: connectOptions{clientID: "x", keepAlive: 1},
+		},
 	}
-	opts, err := decodeConnectForTest(packet)
-	if err != nil {
-		t.Fatalf("decode connect: %v", err)
-	}
-	if opts.clientID != "capsulad-test" || !opts.cleanSession || opts.keepAlive != 30 {
-		t.Fatalf("unexpected connect options %+v", opts)
-	}
-	if !opts.hasUsername || opts.username != "user" || !opts.hasPassword || opts.password != "pass" {
-		t.Fatalf("credentials lost: %+v", opts)
-	}
-	if opts.will == nil {
-		t.Fatal("will missing")
-	}
-	if opts.will.Topic != "capsulad/status" || string(opts.will.Payload) != "offline" ||
-		opts.will.QoS != 1 || !opts.will.Retain {
-		t.Fatalf("unexpected will %+v", opts.will)
-	}
-}
-
-func TestEncodeConnectWithoutWillOrCredentials(t *testing.T) {
-	packet, err := encodeConnect(connectOptions{clientID: "c", cleanSession: true, keepAlive: 10})
-	if err != nil {
-		t.Fatalf("encodeConnect: %v", err)
-	}
-	opts, err := decodeConnectForTest(packet)
-	if err != nil {
-		t.Fatalf("decode connect: %v", err)
-	}
-	if opts.will != nil || opts.hasUsername || opts.hasPassword {
-		t.Fatalf("unexpected optional fields: %+v", opts)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			packet, err := encodeConnect(tc.opts)
+			if err != nil {
+				t.Fatalf("encodeConnect: %v", err)
+			}
+			got, err := decodeConnectForTest(packet)
+			if err != nil {
+				t.Fatalf("decodeConnectForTest: %v", err)
+			}
+			if !reflect.DeepEqual(got, tc.opts) {
+				t.Fatalf("decoded %+v, want %+v", got, tc.opts)
+			}
+			if _, err := decodeConnectForTest(packet[:len(packet)-1]); err == nil {
+				t.Fatal("truncated CONNECT accepted")
+			}
+		})
 	}
 }
 
@@ -321,23 +325,4 @@ func readBinary(payload []byte) ([]byte, []byte, error) {
 	out := make([]byte, n)
 	copy(out, payload[2:2+n])
 	return out, payload[2+n:], nil
-}
-
-func TestDecodeConnectForTestMatchesEncoder(t *testing.T) {
-	// Guard the test helper itself: a helper that accepted anything would make
-	// TestEncodeConnect meaningless.
-	raw, err := encodeConnect(connectOptions{clientID: "x", keepAlive: 1})
-	if err != nil {
-		t.Fatalf("encodeConnect: %v", err)
-	}
-	opts, err := decodeConnectForTest(raw)
-	if err != nil {
-		t.Fatalf("decodeConnectForTest: %v", err)
-	}
-	if !reflect.DeepEqual(opts, connectOptions{clientID: "x", keepAlive: 1}) {
-		t.Fatalf("decoded %+v", opts)
-	}
-	if _, err := decodeConnectForTest(raw[:len(raw)-1]); err == nil {
-		t.Fatal("truncated CONNECT accepted")
-	}
 }

@@ -76,19 +76,6 @@ func TestDaemonListeningProvesAbsence(t *testing.T) {
 	}
 }
 
-func TestInstallUsesOfflinePathOnlyWhenNoDaemonListens(t *testing.T) {
-	dataDir := t.TempDir()
-	socket := shortSocketPath(t)
-	archive := writeCLITestPackage(t, "test.cli.offline")
-
-	if err := installAppPackage(archive, dataDir, socket, "", installOptions{allowUnattested: true}); err != nil {
-		t.Fatalf("offline install: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(dataDir, "apps", "test.cli.offline", "manifest.toml")); err != nil {
-		t.Fatalf("offline install did not write the package: %v", err)
-	}
-}
-
 func TestInstallNeverWritesWhileADaemonListens(t *testing.T) {
 	dataDir := t.TempDir()
 	socket := shortSocketPath(t)

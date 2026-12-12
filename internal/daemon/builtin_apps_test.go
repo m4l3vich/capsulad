@@ -38,26 +38,19 @@ func TestOneShotFiresOnceAndStaysDisabled(t *testing.T) {
 }
 
 func TestRingStaticAndGradientFrames(t *testing.T) {
-	d := startEmptyDaemon(t, shortTempDir(t))
-	app := d.builtins.ring
-	waitFor(t, 5*time.Second, "ring app running", func() bool {
-		app.mu.Lock()
-		defer app.mu.Unlock()
-		return app.running
-	})
 	gradient, err := ringpalette.Parse("linear-gradient(90deg, #FF0000 0%, #0000FF 100%)")
 	if err != nil {
 		t.Fatal(err)
 	}
-	app.mu.Lock()
-	app.effect = "static"
-	app.palette = gradient.Format()
-	app.gradient = gradient
-	app.brightness = 0.5
-	app.speed = 1
-	app.active = true
+	app := &builtinRing{
+		effect:     "static",
+		palette:    gradient.Format(),
+		gradient:   gradient,
+		brightness: 0.5,
+		speed:      1,
+		active:     true,
+	}
 	id, params, _ := app.contentLocked()
-	app.mu.Unlock()
 	if id != "system.ring.static" {
 		t.Fatalf("static effect preset = %q", id)
 	}
@@ -76,11 +69,9 @@ func TestRingStaticAndGradientFrames(t *testing.T) {
 	}
 
 	// A gradient palette reaches the animated effects as sampled colours.
-	app.mu.Lock()
 	app.effect = "comet"
 	app.brightness = 1
 	id, params, _ = app.contentLocked()
-	app.mu.Unlock()
 	if id != "system.ring.comet" {
 		t.Fatalf("comet preset = %q", id)
 	}

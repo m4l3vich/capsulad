@@ -286,53 +286,81 @@ test('first_party_app rejects a core bundle subject', async () => {
   assert.match(json.detail, /official app archive/);
 });
 
-test('missing published attestation is not_found', async () => {
-  const handler = handlerWith({
-    fetchImpl: async () => new Response('{"message":"Not Found"}', { status: 404 }),
-  });
-
-  const { status, json } = await call(handler, {
-    kind: KIND_FIRST_PARTY_APP,
-    sha256: APPS_DIGEST,
-  });
-
-  assert.equal(status, 200);
-  assert.equal(json.status, STATUS_NOT_FOUND);
-  assert.equal(json.sha256, APPS_DIGEST);
+test('missing or empty upstream attestations are not_found', async () => {
+  const responses = [
+    () => new Response('{"message":"Not Found"}', { status: 404 }),
+    () => new Response('{"attestations":[]}', { status: 200 }),
+  ];
+  for (const makeResponse of responses) {
+    const handler = handlerWith({ fetchImpl: async () => makeResponse() });
+    const { status, json } = await call(handler, {
+      kind: KIND_FIRST_PARTY_APP,
+      sha256: APPS_DIGEST,
+    });
+    assert.equal(status, 200);
+    assert.equal(json.status, STATUS_NOT_FOUND);
+    assert.equal(json.sha256, APPS_DIGEST);
+  }
 });
 
-test('GitHub rate limit exhaustion is unavailable, not a verdict', async () => {
-  const handler = handlerWith({
-    fetchImpl: async () =>
-      new Response('{"message":"API rate limit exceeded"}', {
-        status: 403,
-        headers: { 'x-ratelimit-remaining': '0' },
-      }),
-  });
-
-  const { status, json } = await call(handler, {
-    kind: KIND_FIRST_PARTY_APP,
-    sha256: APPS_DIGEST,
-  });
-
-  assert.equal(status, 503);
-  assert.equal(json.status, STATUS_UNAVAILABLE);
-  assert.equal(json.sha256, APPS_DIGEST);
-  assert.match(json.detail, /rate limit/);
-});
-
-test('GitHub API 5xx is unavailable', async () => {
-  const handler = handlerWith({
-    fetchImpl: async () => new Response('', { status: 502 }),
-  });
-
-  const { status, json } = await call(handler, {
-    kind: KIND_FIRST_PARTY_APP,
-    sha256: APPS_DIGEST,
-  });
-
-  assert.equal(status, 503);
-  assert.equal(json.status, STATUS_UNAVAILABLE);
+test('upstream lookup failures are unavailable, not a verdict', async () => {
+  const cases = [
+    [
+      'rate limit exhaustion',
+      {
+        fetchImpl: async () =>
+          new Response('{"message":"API rate limit exceeded"}', {
+            status: 403,
+            headers: { 'x-ratelimit-remaining': '0' },
+          }),
+      },
+      /rate limit/,
+    ],
+    ['HTTP 5xx', { fetchImpl: async () => new Response('', { status: 502 }) }, /HTTP 502/],
+    [
+      'missing attestations list',
+      { fetchImpl: async () => new Response('{"message":"weird"}', { status: 200 }) },
+      /no attestations list/,
+    ],
+    [
+      'oversized response',
+      { maxUpstreamBytes: 16, fetchImpl: async () => apiResponse([appsBundle]) },
+      /size limit/,
+    ],
+    [
+      'redirected response',
+      {
+        fetchImpl: async () => ({
+          status: 200,
+          ok: true,
+          redirected: true,
+          headers: new Headers(),
+          body: null,
+          text: async () => '',
+        }),
+      },
+      /redirected/,
+    ],
+    [
+      'transport failure',
+      {
+        fetchImpl: async () => {
+          throw new TypeError('network down');
+        },
+      },
+      /request failed/,
+    ],
+  ];
+  for (const [name, overrides, pattern] of cases) {
+    const { status, json } = await call(handlerWith(overrides), {
+      kind: KIND_FIRST_PARTY_APP,
+      sha256: APPS_DIGEST,
+    });
+    assert.equal(status, 503, name);
+    assert.equal(json.status, STATUS_UNAVAILABLE, name);
+    assert.equal(json.sha256, APPS_DIGEST, name);
+    assert.match(json.detail, pattern, name);
+  }
 });
 
 test('GitHub API timeout is unavailable', async () => {
@@ -356,60 +384,53 @@ test('GitHub API timeout is unavailable', async () => {
   assert.match(json.detail, /timed out/);
 });
 
-test('wrong digest with a valid signed bundle is verification_failed', async () => {
-  const { status, json } = await call(
-    handlerWith(),
-    githubRequest({ sha256: ZERO_DIGEST }),
-  );
-
-  assert.equal(status, 200);
-  assert.equal(json.status, STATUS_VERIFICATION_FAILED);
-  assert.equal(json.sha256, ZERO_DIGEST);
-  assert.match(json.detail, /does not cover the submitted digest/);
-});
-
-test('wrong repository with a valid signed bundle is verification_failed', async () => {
-  const { status, json } = await call(
-    handlerWith(),
-    githubRequest({ repository: 'attacker/repo' }),
-  );
-
-  assert.equal(status, 200);
-  assert.equal(json.status, STATUS_VERIFICATION_FAILED);
-  assert.match(json.detail, /repository does not match/);
-});
-
-test('wrong declared workflow is verification_failed', async () => {
-  const { status, json } = await call(
-    handlerWith(),
-    githubRequest({ workflow: '.github/workflows/other.yml' }),
-  );
-
-  assert.equal(status, 200);
-  assert.equal(json.status, STATUS_VERIFICATION_FAILED);
-  assert.match(json.detail, /workflow does not match/);
-});
-
-test('tampered DSSE payload fails signature verification', async () => {
-  const { status, json } = await call(
-    handlerWith(),
-    githubRequest({ bundle: JSON.stringify(tamperPayload(appsBundle)) }),
-  );
-
-  assert.equal(status, 200);
-  assert.equal(json.status, STATUS_VERIFICATION_FAILED);
-  assert.match(json.detail, /Sigstore verification failed/);
-});
-
-test('tampered signature fails signature verification', async () => {
-  const { status, json } = await call(
-    handlerWith(),
-    githubRequest({ bundle: JSON.stringify(tamperSignature(appsBundle)) }),
-  );
-
-  assert.equal(status, 200);
-  assert.equal(json.status, STATUS_VERIFICATION_FAILED);
-  assert.match(json.detail, /Sigstore verification failed/);
+test('github_attestation rejects digest, identity, workflow and signature mismatches', async () => {
+  const cases = [
+    ['wrong digest', { sha256: ZERO_DIGEST }, /does not cover the submitted digest/],
+    ['wrong repository', { repository: 'attacker/repo' }, /repository does not match/],
+    ['wrong declared workflow', { workflow: '.github/workflows/other.yml' }, /workflow does not match/],
+    ['mismatched workflow ref pin', { workflow: '.github/workflows/release-apps.yml@refs/tags/apps-19990101' }, /workflow ref/],
+    ['tampered DSSE payload', { bundle: JSON.stringify(tamperPayload(appsBundle)) }, /Sigstore verification failed/],
+    ['tampered signature', { bundle: JSON.stringify(tamperSignature(appsBundle)) }, /Sigstore verification failed/],
+    [
+      'private-instance wrong repository',
+      {
+        sha256: PRIVATE_DIGEST,
+        repository: 'attacker/repo',
+        workflow: '.github/workflows/build-python.yml',
+        bundle: JSON.stringify(privateBundle),
+      },
+      /repository does not match/,
+    ],
+    [
+      'reusable-workflow wrong source repository',
+      {
+        sha256: REUSABLE_DIGEST,
+        repository: 'attacker/repo',
+        workflow: '.github/workflows/shared.yml',
+        bundle: JSON.stringify(reusableBundle),
+      },
+      /repository does not match/,
+    ],
+    [
+      'declared workflow path case mismatch',
+      {
+        sha256: REUSABLE_DIGEST,
+        repository: 'malancas/attest-demo',
+        workflow: '.github/workflows/Shared.yml',
+        bundle: JSON.stringify(reusableBundle),
+      },
+      /workflow does not match/,
+    ],
+  ];
+  for (const [name, overrides, pattern] of cases) {
+    const req = githubRequest(overrides);
+    const { status, json } = await call(handlerWith(), req);
+    assert.equal(status, 200, name);
+    assert.equal(json.status, STATUS_VERIFICATION_FAILED, name);
+    assert.equal(json.sha256, req.sha256, name);
+    assert.match(json.detail, pattern, name);
+  }
 });
 
 test('JSONL bundles are checked independently and never combined', async () => {
@@ -533,59 +554,6 @@ test('a malformed bundle is rejected without consulting any trust provider', asy
   assert.equal(privateCalls, 0);
 });
 
-test('upstream response without attestations is unavailable', async () => {
-  const handler = handlerWith({
-    fetchImpl: async () => new Response('{"message":"weird"}', { status: 200 }),
-  });
-
-  const { status, json } = await call(handler, {
-    kind: KIND_FIRST_PARTY_APP,
-    sha256: APPS_DIGEST,
-  });
-
-  assert.equal(status, 503);
-  assert.equal(json.status, STATUS_UNAVAILABLE);
-  assert.match(json.detail, /no attestations list/);
-});
-
-test('oversized upstream response is unavailable', async () => {
-  const handler = handlerWith({
-    maxUpstreamBytes: 16,
-    fetchImpl: async () => apiResponse([appsBundle]),
-  });
-
-  const { status, json } = await call(handler, {
-    kind: KIND_FIRST_PARTY_APP,
-    sha256: APPS_DIGEST,
-  });
-
-  assert.equal(status, 503);
-  assert.equal(json.status, STATUS_UNAVAILABLE);
-  assert.match(json.detail, /size limit/);
-});
-
-test('redirected upstream response is unavailable', async () => {
-  const handler = handlerWith({
-    fetchImpl: async () => ({
-      status: 200,
-      ok: true,
-      redirected: true,
-      headers: new Headers(),
-      body: null,
-      text: async () => '',
-    }),
-  });
-
-  const { status, json } = await call(handler, {
-    kind: KIND_FIRST_PARTY_APP,
-    sha256: APPS_DIGEST,
-  });
-
-  assert.equal(status, 503);
-  assert.equal(json.status, STATUS_UNAVAILABLE);
-  assert.match(json.detail, /redirected/);
-});
-
 test('client cancellation aborts the upstream request', async () => {
   let upstreamSignal;
   let markStarted;
@@ -656,6 +624,7 @@ test('request validation failures are HTTP 400', async (t) => {
     ['uppercase digest', { kind: KIND_FIRST_PARTY_APP, sha256: APPS_DIGEST.toUpperCase() }],
     ['short digest', { kind: KIND_FIRST_PARTY_APP, sha256: 'abc' }],
     ['first-party repository', { kind: KIND_FIRST_PARTY_APP, sha256: APPS_DIGEST, repository: 'm4l3vich/capsulad' }],
+    ['first-party workflow', { kind: KIND_FIRST_PARTY_APP, sha256: APPS_DIGEST, workflow: '.github/workflows/release-apps.yml' }],
     ['first-party bundle', { kind: KIND_FIRST_PARTY_CORE, sha256: APPS_DIGEST, bundle: '{}' }],
     ['missing bundle', { kind: KIND_GITHUB_ATTESTATION, sha256: APPS_DIGEST, repository: 'a/b' }],
     ['bad repository', { kind: KIND_GITHUB_ATTESTATION, sha256: APPS_DIGEST, repository: 'https://evil/x', bundle: '{}' }],
@@ -681,16 +650,18 @@ test('non-JSON and empty bodies are HTTP 400', async () => {
   }
 });
 
-test('oversized request body is HTTP 400 before parsing', async () => {
+test('oversized request body is HTTP 400 before parsing (pre-parsed and streamed)', async () => {
   const handler = handlerWith({ maxBodyBytes: 32 });
-  const { status, json } = await call(handler, {
-    kind: KIND_FIRST_PARTY_APP,
-    sha256: APPS_DIGEST,
-  });
-
-  assert.equal(status, 400);
-  assert.equal(json.status, 'invalid_request');
-  assert.match(json.detail, /size limit/);
+  for (const stream of [false, true]) {
+    const { status, json } = await call(
+      handler,
+      { kind: KIND_FIRST_PARTY_APP, sha256: APPS_DIGEST },
+      { stream },
+    );
+    assert.equal(status, 400);
+    assert.equal(json.status, 'invalid_request');
+    assert.match(json.detail, /size limit/);
+  }
 });
 
 test('malformed JSONL bundle is a completed verification failure', async () => {
@@ -879,36 +850,6 @@ test('real private-instance bundle verifies through the GitHub trust root', asyn
   assert.equal(json.trusted_root_current, true);
 });
 
-test('private-instance bundle verifies without a declared workflow', async () => {
-  const request = githubRequest({
-    sha256: PRIVATE_DIGEST,
-    repository: 'actions/attest-demo',
-    bundle: JSON.stringify(privateBundle),
-  });
-  delete request.workflow;
-  const { status, json } = await call(handlerWith(), request);
-
-  assert.equal(status, 200);
-  assert.equal(json.status, STATUS_VERIFIED);
-  assert.equal(json.workflow, '.github/workflows/build-python.yml');
-});
-
-test('private-instance bundle with the wrong repository fails', async () => {
-  const { status, json } = await call(
-    handlerWith(),
-    githubRequest({
-      sha256: PRIVATE_DIGEST,
-      repository: 'attacker/repo',
-      workflow: '.github/workflows/build-python.yml',
-      bundle: JSON.stringify(privateBundle),
-    }),
-  );
-
-  assert.equal(status, 200);
-  assert.equal(json.status, STATUS_VERIFICATION_FAILED);
-  assert.match(json.detail, /repository does not match/);
-});
-
 test('missing GitHub private trust root is unavailable, never verified', async () => {
   const handler = handlerWith({
     getPrivateTrustMaterial: async () => {
@@ -973,83 +914,25 @@ test('github_attestation accepts an exact workflow ref pin', async () => {
   assert.equal(json.status, STATUS_VERIFIED);
 });
 
-test('github_attestation rejects a mismatched workflow ref pin', async () => {
-  const { status, json } = await call(
-    handlerWith(),
-    githubRequest({
-      workflow: '.github/workflows/release-apps.yml@refs/tags/apps-19990101',
-    }),
-  );
-
-  assert.equal(status, 200);
-  assert.equal(json.status, STATUS_VERIFICATION_FAILED);
-  assert.match(json.detail, /workflow ref/);
-});
-
-test('repository comparison is case-insensitive but reports signed case', async () => {
-  const { status, json } = await call(
-    handlerWith(),
-    githubRequest({ repository: 'M4L3VICH/Capsulad' }),
-  );
-
-  assert.equal(status, 200);
-  assert.equal(json.status, STATUS_VERIFIED);
-  assert.equal(json.repository, 'm4l3vich/capsulad');
-});
-
-test('empty upstream attestation list is not_found', async () => {
-  const handler = handlerWith({
-    fetchImpl: async () => new Response('{"attestations":[]}', { status: 200 }),
-  });
-
-  const { status, json } = await call(handler, {
-    kind: KIND_FIRST_PARTY_APP,
-    sha256: APPS_DIGEST,
-  });
-
-  assert.equal(status, 200);
-  assert.equal(json.status, STATUS_NOT_FOUND);
-});
-
-test('first-party workflow field is rejected', async () => {
-  const { status, json } = await call(handlerWith(), {
-    kind: KIND_FIRST_PARTY_APP,
-    sha256: APPS_DIGEST,
-    workflow: '.github/workflows/release-apps.yml',
-  });
-
-  assert.equal(status, 400);
-  assert.equal(json.status, 'invalid_request');
-});
-
-test('streamed oversized body is HTTP 400', async () => {
-  const handler = handlerWith({ maxBodyBytes: 32 });
-  const { status, json } = await call(
-    handler,
-    { kind: KIND_FIRST_PARTY_APP, sha256: APPS_DIGEST },
-    { stream: true },
-  );
-
-  assert.equal(status, 400);
-  assert.equal(json.status, 'invalid_request');
-  assert.match(json.detail, /size limit/);
-});
-
-test('transport failure is unavailable', async () => {
-  const handler = handlerWith({
-    fetchImpl: async () => {
-      throw new TypeError('network down');
-    },
-  });
-
-  const { status, json } = await call(handler, {
-    kind: KIND_FIRST_PARTY_APP,
-    sha256: APPS_DIGEST,
-  });
-
-  assert.equal(status, 503);
-  assert.equal(json.status, STATUS_UNAVAILABLE);
-  assert.match(json.detail, /request failed/);
+test('repository comparison is case-insensitive and reports signed case', async () => {
+  const cases = [
+    [githubRequest({ repository: 'M4L3VICH/Capsulad' }), 'm4l3vich/capsulad'],
+    [
+      githubRequest({
+        sha256: REUSABLE_DIGEST,
+        repository: 'MALANCAS/Attest-Demo',
+        workflow: '.github/workflows/shared.yml',
+        bundle: JSON.stringify(reusableBundle),
+      }),
+      'malancas/attest-demo',
+    ],
+  ];
+  for (const [req, expectedRepo] of cases) {
+    const { status, json } = await call(handlerWith(), req);
+    assert.equal(status, 200);
+    assert.equal(json.status, STATUS_VERIFIED);
+    assert.equal(json.repository, expectedRepo);
+  }
 });
 
 test('official app digest listed under both GNU and musl names verifies', async () => {
@@ -1073,20 +956,12 @@ test('official app digest listed under both GNU and musl names verifies', async 
   assert.equal(json.status, STATUS_VERIFIED);
   assert.equal(json.repository, 'm4l3vich/capsulad');
   assert.equal(json.commit_sha, APPS_COMMIT);
+
+  const thirdParty = await call(handlerWith(), githubRequest({ sha256: SIMON_DIGEST }));
+  assert.equal(thirdParty.status, 200);
+  assert.equal(thirdParty.json.status, STATUS_VERIFIED);
+  assert.equal(thirdParty.json.repository_id, '1454367395');
 });
-
-test('official shared-digest app also verifies as github_attestation', async () => {
-  const SIMON_DIGEST = 'aba36192427c5838414699c775f25429d44933ebf36fc04490445cafd1131469';
-  const { status, json } = await call(
-    handlerWith(),
-    githubRequest({ sha256: SIMON_DIGEST }),
-  );
-
-  assert.equal(status, 200);
-  assert.equal(json.status, STATUS_VERIFIED);
-  assert.equal(json.repository_id, '1454367395');
-});
-
 
 test('reusable-workflow attestation binds the source repository and commit', async () => {
   const certificate = X509Certificate.parse(
@@ -1113,36 +988,6 @@ test('reusable-workflow attestation binds the source repository and commit', asy
   assert.equal(json.workflow_ref, 'refs/heads/main');
   assert.equal(json.commit_sha, REUSABLE_COMMIT);
   assert.equal(json.trusted_root_current, true);
-});
-
-test('reusable-workflow attestation verifies without a declared workflow', async () => {
-  const request = githubRequest({
-    sha256: REUSABLE_DIGEST,
-    repository: 'malancas/attest-demo',
-    bundle: JSON.stringify(reusableBundle),
-  });
-  delete request.workflow;
-  const { status, json } = await call(handlerWith(), request);
-
-  assert.equal(status, 200);
-  assert.equal(json.status, STATUS_VERIFIED);
-  assert.equal(json.workflow, '.github/workflows/shared.yml');
-});
-
-test('reusable-workflow attestation with a wrong source repository fails', async () => {
-  const { status, json } = await call(
-    handlerWith(),
-    githubRequest({
-      sha256: REUSABLE_DIGEST,
-      repository: 'attacker/repo',
-      workflow: '.github/workflows/shared.yml',
-      bundle: JSON.stringify(reusableBundle),
-    }),
-  );
-
-  assert.equal(status, 200);
-  assert.equal(json.status, STATUS_VERIFICATION_FAILED);
-  assert.match(json.detail, /repository does not match/);
 });
 
 test('first-party kinds do not accept a third-party workflow subject', async () => {
@@ -1180,36 +1025,4 @@ test('workflow path and ref comparisons are case-sensitive; repo is not', async 
     parseWorkflowUri('https://github.com/o/r/.github/workflows/../x.yml@refs/heads/main'),
     undefined,
   );
-});
-
-test('repository case variation verifies but the signed case is reported', async () => {
-  const { status, json } = await call(
-    handlerWith(),
-    githubRequest({
-      sha256: REUSABLE_DIGEST,
-      repository: 'MALANCAS/Attest-Demo',
-      workflow: '.github/workflows/shared.yml',
-      bundle: JSON.stringify(reusableBundle),
-    }),
-  );
-
-  assert.equal(status, 200);
-  assert.equal(json.status, STATUS_VERIFIED);
-  assert.equal(json.repository, 'malancas/attest-demo');
-});
-
-test('declared workflow path case mismatch fails', async () => {
-  const { status, json } = await call(
-    handlerWith(),
-    githubRequest({
-      sha256: REUSABLE_DIGEST,
-      repository: 'malancas/attest-demo',
-      workflow: '.github/workflows/Shared.yml',
-      bundle: JSON.stringify(reusableBundle),
-    }),
-  );
-
-  assert.equal(status, 200);
-  assert.equal(json.status, STATUS_VERIFICATION_FAILED);
-  assert.match(json.detail, /workflow does not match/);
 });

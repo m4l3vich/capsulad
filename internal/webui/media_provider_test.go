@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	mediav1 "capsulad/gen/go/capsulad/contracts/media/v1"
@@ -126,27 +128,6 @@ func TestOverviewRendersConnectedBluetoothSource(t *testing.T) {
 	}
 }
 
-// TestOverviewOmitsBluetoothProviderWithoutSource proves the framework provider
-// is not a permanent empty row: with no connected source the overview carries no
-// Bluetooth provider at all.
-func TestOverviewOmitsBluetoothProviderWithoutSource(t *testing.T) {
-	env := newTestEnv(t)
-	conn, _, _ := connectSession(t, env)
-
-	conn.send(&webv1.ClientFrame{RequestId: 71, Body: &webv1.ClientFrame_SnapshotRequest{
-		SnapshotRequest: &webv1.SnapshotRequest{Topic: webv1.Topic_TOPIC_OVERVIEW},
-	}})
-	overview := conn.waitSnapshot(t, 71).GetOverview()
-	for _, provider := range overview.GetProviders() {
-		if provider.GetKind() == webv1.MediaProviderKind_MEDIA_PROVIDER_KIND_FRAMEWORK_BLUETOOTH_MEDIA {
-			t.Fatalf("overview lists a Bluetooth provider without a source: %v", provider)
-		}
-	}
-	if len(overview.GetProviders()) != 1 || overview.GetProviders()[0].GetAppId() != "org.example.player" {
-		t.Fatalf("providers = %v, want only the running application provider", overview.GetProviders())
-	}
-}
-
 // TestFrameworkMediaCommandUsesBluetoothService proves the browser's transport
 // buttons for the framework provider reach BluetoothMediaService.Command rather
 // than routing to an application that does not exist.
@@ -263,68 +244,64 @@ func TestOverviewNowPlayingKeepsOnlyPlayingPlayers(t *testing.T) {
 	}
 }
 
-// TestOverviewNowPlayingOmitsUnreadableProvider proves an errored provider is
-// provider discovery, not a Now Playing row: the summary is empty rather than
-// an error card the user cannot act on.
-func TestOverviewNowPlayingOmitsUnreadableProvider(t *testing.T) {
-	env := newTestEnv(t)
-	env.back.mu.Lock()
-	env.back.mediaErr = map[string]error{"org.example.player": errUnreadable}
-	env.back.mu.Unlock()
-	conn, _, _ := connectSession(t, env)
-
-	conn.send(&webv1.ClientFrame{RequestId: 82, Body: &webv1.ClientFrame_SnapshotRequest{
-		SnapshotRequest: &webv1.SnapshotRequest{Topic: webv1.Topic_TOPIC_OVERVIEW},
-	}})
-	overview := conn.waitSnapshot(t, 82).GetOverview()
-	if len(overview.GetProviders()) != 0 {
-		t.Fatalf("providers = %v, want none when the provider cannot be read", overview.GetProviders())
+// TestOverviewOmitsUnavailableOrNonPlayingProviders pins the strictness rules
+// for Now Playing: an unreadable provider, command-memory-only Bluetooth
+// direction without observed playback, and an unknown run table all yield no
+// providers rather than error cards or unroutable/false rows.
+func TestOverviewOmitsUnavailableOrNonPlayingProviders(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup func(*testEnv)
+		runs  bool
+	}{
+		{
+			name: "unreadable-media-provider",
+			setup: func(env *testEnv) {
+				env.back.mu.Lock()
+				env.back.mediaErr = map[string]error{"org.example.player": errUnreadable}
+				env.back.mu.Unlock()
+			},
+			runs: true,
+		},
+		{
+			name: "bluetooth-command-inference-only",
+			setup: func(env *testEnv) {
+				env.back.setMediaPlayers("org.example.player",
+					mediaPlayer("local.player", mediav1.PlaybackState_PLAYBACK_STOPPED, "Aurora"))
+				env.back.setBluetoothMedia(&frameworkv1.BluetoothMediaState{
+					Present: true, Playing: false, DeviceName: "Phone", Title: "Scarlet Fire",
+					DirectionKnown: true, DirectionPlaying: true, ObservedPlaying: false,
+					Revision: 9,
+				})
+			},
+			runs: true,
+		},
+		{
+			name: "unknown-runs",
+			setup: func(env *testEnv) {
+				env.back.mu.Lock()
+				env.back.runsErr = status.Error(codes.Unavailable, "run table unavailable")
+				env.back.mu.Unlock()
+			},
+			runs: false,
+		},
 	}
-}
-
-// TestOverviewNowPlayingOmitsBluetoothCommandInference is the strictness
-// regression: `direction_playing` can be true from command memory alone, so an
-// acknowledged Play the phone has not acted on must not create a row. Only
-// observed playback (here, not observed) qualifies.
-func TestOverviewNowPlayingOmitsBluetoothCommandInference(t *testing.T) {
-	env := newTestEnv(t)
-	env.back.setMediaPlayers("org.example.player",
-		mediaPlayer("local.player", mediav1.PlaybackState_PLAYBACK_STOPPED, "Aurora"))
-	env.back.setBluetoothMedia(&frameworkv1.BluetoothMediaState{
-		Present: true, Playing: false, DeviceName: "Phone", Title: "Scarlet Fire",
-		DirectionKnown: true, DirectionPlaying: true, ObservedPlaying: false,
-		Revision: 9,
-	})
-	conn, _, _ := connectSession(t, env)
-	conn.send(&webv1.ClientFrame{RequestId: 83, Body: &webv1.ClientFrame_SnapshotRequest{
-		SnapshotRequest: &webv1.SnapshotRequest{Topic: webv1.Topic_TOPIC_OVERVIEW},
-	}})
-	overview := conn.waitSnapshot(t, 83).GetOverview()
-	if len(overview.GetProviders()) != 0 {
-		t.Fatalf("providers = %v, want none for command-memory direction only", overview.GetProviders())
-	}
-}
-
-// TestOverviewNowPlayingShowsObservedBluetoothPlayback keeps the
-// MediaControl1-only phone: it publishes no AVRCP `playing`, but sink receipts
-// make playback observed, so it is Now Playing with its transport actions.
-func TestOverviewNowPlayingShowsObservedBluetoothPlayback(t *testing.T) {
-	env := newTestEnv(t)
-	env.back.setMediaPlayers("org.example.player",
-		mediaPlayer("local.player", mediav1.PlaybackState_PLAYBACK_STOPPED, "Aurora"))
-	env.back.setBluetoothMedia(connectedBluetoothSource())
-	conn, _, _ := connectSession(t, env)
-	conn.send(&webv1.ClientFrame{RequestId: 84, Body: &webv1.ClientFrame_SnapshotRequest{
-		SnapshotRequest: &webv1.SnapshotRequest{Topic: webv1.Topic_TOPIC_OVERVIEW},
-	}})
-	overview := conn.waitSnapshot(t, 84).GetOverview()
-	bluetooth := overviewProvider(overview, webv1.MediaProviderKind_MEDIA_PROVIDER_KIND_FRAMEWORK_BLUETOOTH_MEDIA)
-	if bluetooth == nil || len(bluetooth.GetPlayers()) != 1 {
-		t.Fatalf("Bluetooth provider = %v, want one observed playing player", bluetooth)
-	}
-	player := bluetooth.GetPlayers()[0]
-	if player.GetPlaybackState() != "PLAYBACK_PLAYING" || player.GetTitle() != "Scarlet Fire" {
-		t.Fatalf("Bluetooth player = %v", player)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newTestEnv(t)
+			tc.setup(env)
+			conn, _, _ := connectSession(t, env)
+			conn.send(&webv1.ClientFrame{RequestId: 82, Body: &webv1.ClientFrame_SnapshotRequest{
+				SnapshotRequest: &webv1.SnapshotRequest{Topic: webv1.Topic_TOPIC_OVERVIEW},
+			}})
+			overview := conn.waitSnapshot(t, 82).GetOverview()
+			if len(overview.GetProviders()) != 0 {
+				t.Fatalf("providers = %v, want none", overview.GetProviders())
+			}
+			if !tc.runs && len(overview.GetRuns()) != 0 {
+				t.Fatalf("runs = %v, want none", overview.GetRuns())
+			}
+		})
 	}
 }
 

@@ -690,67 +690,59 @@ test("startup owns ring, score, panel and speaker through documented streams", (
   // The idle score is the first display content and the first valid frame.
   assert.ok(hasScoreFrame(h, 0, true), "idle score 0000 with the turn colon");
   assert.ok(h.logs.some((line) => line.includes("controls: repeat each colour")));
+  assert.deepEqual(
+    h.packageReads,
+    TONE_FILES.map((tone) => tone.path),
+    "startup must load the nine package tones in symbol order",
+  );
+  assert.ok(
+    h.logs.some((line) => line.includes("tones loaded=9 packaged wav 24000Hz mono 16-bit")),
+    "startup must report the packaged tone set",
+  );
   assert.equal(h.started, true);
   assert.equal(h.runCalls, 0, "the game loop replaces the AppBus pump");
 });
 
 // --- ring geometry ---------------------------------------------------------
 
-test("a 12-pixel ring centres north red on pixel 0 with clockwise neighbours", () => {
-  const h = runApp({
-    random: () => 0.01,
-    scenario: [pressKeys(["up"], atRound(1))],
-  });
-  const frame = firstColoredFrame(h);
-  assert.equal(frame.pixels.length, 12);
-  assertQuadrant(frame, [0, 1, 11], RED);
-});
-
-test("a 16-pixel ring still centres each side on its cardinal direction", () => {
-  const h = runApp({
-    random: () => 0.26, // east / yellow
-    resources: defaultResources({ ring: { ring: { pixelCount: 16, supportsRgb: true } } }),
-    scenario: [pressKeys(["right"], atRound(1))],
-  });
-  const frame = firstColoredFrame(h);
-  assert.equal(frame.pixels.length, 16);
-  assertQuadrant(frame, [2, 3, 4, 5], YELLOW);
-});
-
-test("a 10-pixel ring keeps every side non-empty and angularly centred", () => {
-  const h = runApp({
-    random: () => 0.01, // north / red
-    resources: defaultResources({ ring: { ring: { pixelCount: 10, supportsRgb: true } } }),
-    scenario: [pressKeys(["up"], atRound(1))],
-  });
-  const frame = firstColoredFrame(h);
-  assert.equal(frame.pixels.length, 10);
-  assertQuadrant(frame, [0, 1, 9], RED);
+test("non-12 pixel rings centre each side on its cardinal direction", () => {
+  const cases = [
+    [16, 0.26, "right", [2, 3, 4, 5], YELLOW],
+    [10, 0.01, "up", [0, 1, 9], RED],
+  ];
+  for (const [pixelCount, randomValue, key, expectedIndices, color] of cases) {
+    const h = runApp({
+      random: () => randomValue,
+      resources: defaultResources({ ring: { ring: { pixelCount, supportsRgb: true } } }),
+      scenario: [pressKeys([key], atRound(1))],
+    });
+    const frame = firstColoredFrame(h);
+    assert.equal(frame.pixels.length, pixelCount);
+    assertQuadrant(frame, expectedIndices, color);
+  }
 });
 
 // --- colour and tone pairing ----------------------------------------------
 
 const PAIRS = [
-  [0.01, "up", "red", RED, [0, 1, 11], FREQUENCIES[0]],
-  [0.26, "right", "yellow", YELLOW, [2, 3, 4], FREQUENCIES[1]],
-  [0.51, "down", "green", GREEN, [5, 6, 7], FREQUENCIES[2]],
-  [0.76, "left", "blue", BLUE, [8, 9, 10], FREQUENCIES[3]],
+  [0.01, "up", "red", RED, [0, 1, 11]],
+  [0.26, "right", "yellow", YELLOW, [2, 3, 4]],
+  [0.51, "down", "green", GREEN, [5, 6, 7]],
+  [0.76, "left", "blue", BLUE, [8, 9, 10]],
 ];
 
-for (const [randomValue, key, colorName, color, pixels, frequency] of PAIRS) {
-  test(`the ${key} side maps to ${color.join(",")} and ${frequency} Hz`, () => {
+test("each side key maps to its cardinal 12-pixel arc, colour and packaged tones", () => {
+  for (const [randomValue, key, colorName, color, pixels] of PAIRS) {
     const h = runApp({
       random: () => randomValue,
       scenario: [pressKeys([key], atRound(1))],
     });
-    const frame = h.ringFrames.find(
-      (item) => item.pixels.some((pixel) => pixel.red !== pixel.green || pixel.green !== pixel.blue),
-    );
-    assert.ok(frame, "expected the sequence flash");
+    const frame = firstColoredFrame(h);
+    assert.equal(frame.pixels.length, 12);
     assertQuadrant(frame, pixels, color);
 
-    assert.ok(h.audio, "the playback stream was opened");
-    assert.ok(h.audio.chunks.length >= 2, "the sequence and press tones were written");
+    assert.ok(h.audio, `${key}: playback stream was opened`);
+    assert.ok(h.audio.chunks.length >= 2, `${key}: sequence and press tones were written`);
     const longPcm = Buffer.from(
       readWav(join(appDir, "audio", `${colorName}-long.wav`)).pcm,
     );
@@ -759,17 +751,12 @@ for (const [randomValue, key, colorName, color, pixels, frequency] of PAIRS) {
     );
     assert.equal(decodePcm(h.audio.chunks[0]).toString("hex"), longPcm.toString("hex"));
     assert.equal(decodePcm(h.audio.chunks[1]).toString("hex"), shortPcm.toString("hex"));
-    const measured = estimateFrequency(decodePcm(h.audio.chunks[0]));
-    assert.ok(
-      Math.abs(measured - frequency) < 20,
-      `expected about ${frequency} Hz, measured ${measured.toFixed(1)} Hz`,
-    );
     assert.ok(
       h.logs.some((line) => line.includes("round complete score=1")),
       `${key} must be the matching side for this colour`,
     );
-  });
-}
+  }
+});
 
 test("the four colour tones and the error tone are distinct", () => {
   const tones = new Set(FREQUENCIES);
@@ -791,30 +778,6 @@ test("the four colour tones and the error tone are distinct", () => {
       `error tone at ${errorFrequency.toFixed(1)} Hz must not be a colour tone`,
     );
   }
-});
-
-test("the app loads every packaged WAV and sends its PCM verbatim", () => {
-  const h = runApp({
-    random: () => 0.01,
-    scenario: [pressKeys(["up"], atRound(1))],
-  });
-  assert.deepEqual(
-    h.packageReads,
-    TONE_FILES.map((tone) => tone.path),
-    "startup must load the nine package tones in symbol order",
-  );
-  assert.ok(
-    h.logs.some((line) => line.includes("tones loaded=9 packaged wav 24000Hz mono 16-bit")),
-    "startup must report the packaged tone set",
-  );
-
-  // The replay uses the long red cue; the accepted press answers with the
-  // short red cue. Both chunks must be the WAV payload, not generated samples.
-  assert.ok(h.audio && h.audio.chunks.length >= 2);
-  const longPcm = Buffer.from(readWav(join(appDir, "audio", "red-long.wav")).pcm);
-  const shortPcm = Buffer.from(readWav(join(appDir, "audio", "red-short.wav")).pcm);
-  assert.equal(decodePcm(h.audio.chunks[0]).toString("hex"), longPcm.toString("hex"));
-  assert.equal(decodePcm(h.audio.chunks[1]).toString("hex"), shortPcm.toString("hex"));
 });
 
 test("the packaged tones are documented 24 kHz mono 16-bit WAVs", () => {
@@ -911,27 +874,25 @@ test("the app no longer synthesizes samples at runtime", () => {
   assert.doesNotMatch(source, /toneBase64|writeSample|buildTones/);
 });
 
-test("a missing packaged tone stops before any stream is opened", () => {
-  const h = runApp({
+test("missing tone or unavailable package reader stops before opening streams", () => {
+  const missing = runApp({
     scenario: [],
     readPackageFile(path) {
       if (path === "audio/red-long.wav") throw new Error(path + ": no such file");
       return new Uint8Array(readFileSync(join(appDir, path)));
     },
   });
-  assert.equal(h.opened.length, 0, "no presentation, capture or playback stream may open");
-  assert.equal(h.stopped, 1);
+  assert.equal(missing.opened.length, 0, "no presentation, capture or playback stream may open");
+  assert.equal(missing.stopped, 1);
   assert.ok(
-    h.logs.some((line) => line.includes("unsupported:") && line.includes("audio/red-long.wav")),
+    missing.logs.some((line) => line.includes("unsupported:") && line.includes("audio/red-long.wav")),
     "the missing package file must be named in the log",
   );
-});
 
-test("a QuickJS host without readPackageFile stops before opening streams", () => {
-  const h = runApp({ noPackageReader: true });
-  assert.equal(h.opened.length, 0);
-  assert.equal(h.stopped, 1);
-  assert.ok(h.logs.some((line) => line.includes("no readPackageFile")));
+  const noReader = runApp({ noPackageReader: true });
+  assert.equal(noReader.opened.length, 0);
+  assert.equal(noReader.stopped, 1);
+  assert.ok(noReader.logs.some((line) => line.includes("no readPackageFile")));
 });
 
 // --- gameplay --------------------------------------------------------------
@@ -1028,8 +989,10 @@ test("a wrong side key shows error feedback, the final score and retries", () =>
   );
 });
 
-test("holding the centre exits and releases tone, input, captures and output", () => {
+test("holding the centre shows good/bye and releases tone, input, captures and output", () => {
   const h = runApp({ scenario: [holdCenter(whenLog("start"), 900)] });
+  const good = [0x6f, 0x5c, 0x5c, 0x5e];
+  const bye = [0x7c, 0x6e, 0x79, 0x00];
   assert.ok(h.logs.some((line) => line.includes("exit reason=centre held 900ms")));
   assert.equal(h.stopped, 1);
   assert.deepEqual(h.order, [
@@ -1050,6 +1013,14 @@ test("holding the centre exits and releases tone, input, captures and output", (
   assert.ok(
     h.segmentFrames.some((frame) => frame.masks.every((mask) => mask === DASH)),
     "the centre hold is shown on the display",
+  );
+  assert.ok(
+    h.segmentFrames.some((frame) => frame.masks.every((mask, i) => mask === good[i])),
+    "good is displayed",
+  );
+  assert.ok(
+    h.segmentFrames.some((frame) => frame.masks.every((mask, i) => mask === bye[i])),
+    "bye is displayed",
   );
 });
 
@@ -1101,54 +1072,37 @@ test("a centre tap during playback pauses the replay and resumes it", () => {
 
 // --- ownership failures ----------------------------------------------------
 
-test("ring capture preemption ends the run and returns the baseline", () => {
-  const h = runApp({
-    scenario: [
-      {
-        when: atRound(1),
-        events: (ctl) => {
-          ctl.preempt(RING_RESOURCE);
-          return undefined;
-        },
-      },
+test("ownership and speaker failures end the run and clean up", () => {
+  const cases = [
+    [
+      "ring preemption",
+      (ctl) => ctl.preempt(RING_RESOURCE),
+      "exit reason=ring capture preempted",
+      ["release:light.ring.main", "close:light.ring.main"],
     ],
-  });
-  assert.ok(h.logs.some((line) => line.includes("exit reason=ring capture preempted")));
-  assert.ok(h.order.includes("release:light.ring.main"));
-  assert.ok(h.order.includes("close:light.ring.main"));
-  assert.equal(h.order[h.order.length - 1], "stop");
-});
-
-test("a panel capture stream ending ends the run", () => {
-  const h = runApp({
-    scenario: [
-      {
-        when: atRound(1),
-        events: (ctl) => {
-          ctl.endCapture(PANEL_RESOURCE);
-          return undefined;
-        },
-      },
+    [
+      "panel capture ended",
+      (ctl) => ctl.endCapture(PANEL_RESOURCE),
+      "exit reason=panel capture ended",
+      ["release:touch.panel.main"],
     ],
-  });
-  assert.ok(h.logs.some((line) => line.includes("exit reason=panel capture ended")));
-  assert.ok(h.order.includes("release:touch.panel.main"));
-});
-
-test("a speaker failure ends the run instead of playing silently", () => {
-  const h = runApp({
-    scenario: [
-      {
-        when: atRound(1),
-        events: (ctl) => {
-          ctl.audioNotice("APP_EXITED");
-          return undefined;
-        },
-      },
+    [
+      "speaker failure",
+      (ctl) => ctl.audioNotice("APP_EXITED"),
+      "exit reason=speaker stream APP_EXITED",
+      ["speaker-cancel"],
     ],
-  });
-  assert.ok(h.logs.some((line) => line.includes("exit reason=speaker stream APP_EXITED")));
-  assert.ok(h.order.includes("speaker-cancel"));
+  ];
+  for (const [label, trigger, expectedLog, expectedOrder] of cases) {
+    const h = runApp({
+      scenario: [{ when: atRound(1), events: (ctl) => { trigger(ctl); return undefined; } }],
+    });
+    assert.ok(h.logs.some((line) => line.includes(expectedLog)), label);
+    for (const step of expectedOrder) {
+      assert.ok(h.order.includes(step), `${label}: missing ${step}`);
+    }
+    assert.equal(h.order[h.order.length - 1], "stop", label);
+  }
 });
 
 // --- display and degradation ----------------------------------------------
@@ -1226,113 +1180,97 @@ test("omits colon and decimal points when the display lacks them", () => {
 
 // --- unsupported devices and setup failures --------------------------------
 
-test("refuses a device without an LED ring", () => {
-  const h = runApp({
-    resources: defaultResources().filter((r) => r.resourceId !== RING_RESOURCE),
-  });
-  assert.equal(h.opened.length, 0);
-  assert.ok(h.logs.some((line) => line.includes("unsupported: no light.ring.main")));
-  assert.equal(h.stopped, 1);
+test("refuses unsupported hardware capabilities before opening streams", () => {
+  const cases = [
+    [
+      "no LED ring",
+      { resources: defaultResources().filter((r) => r.resourceId !== RING_RESOURCE) },
+      "unsupported: no light.ring.main",
+    ],
+    [
+      "ring < 4 pixels",
+      { resources: defaultResources({ ring: { ring: { pixelCount: 2, supportsRgb: true } } }) },
+      "unsupported: light.ring.main has 2 pixels; Simon needs at least 4",
+    ],
+    [
+      "monochrome ring",
+      { resources: defaultResources({ ring: { ring: { pixelCount: 12, supportsRgb: false } } }) },
+      "unsupported: light.ring.main does not support RGB colour",
+    ],
+    [
+      "no full-panel capture",
+      { resources: defaultResources({ panel: { touch: { fullPanelAvailable: false } } }) },
+      "unsupported: touch.panel.main does not advertise a full-panel capture",
+    ],
+    [
+      "no speaker endpoint",
+      { endpoints: defaultEndpoints().filter((e) => e.endpointId !== SPEAKER_ENDPOINT) },
+      "unsupported: no audio.output.speaker",
+    ],
+  ];
+  for (const [label, opts, expectedLog] of cases) {
+    const h = runApp(opts);
+    assert.equal(h.opened.length, 0, label);
+    assert.equal(h.stopped, 1, label);
+    assert.ok(h.logs.some((line) => line.includes(expectedLog)), label);
+  }
 });
 
-test("refuses a ring with fewer than four pixels", () => {
-  const h = runApp({
-    resources: defaultResources({ ring: { ring: { pixelCount: 2, supportsRgb: true } } }),
-  });
-  assert.equal(h.opened.length, 0);
-  assert.ok(
-    h.logs.some((line) =>
-      line.includes("unsupported: light.ring.main has 2 pixels; Simon needs at least 4"),
-    ),
-  );
-});
-
-test("refuses a monochrome ring", () => {
-  const h = runApp({
-    resources: defaultResources({ ring: { ring: { pixelCount: 12, supportsRgb: false } } }),
-  });
-  assert.equal(h.opened.length, 0);
-  assert.ok(
-    h.logs.some((line) =>
-      line.includes("unsupported: light.ring.main does not support RGB colour"),
-    ),
-  );
-});
-
-test("refuses a panel without a full-panel capture", () => {
-  const h = runApp({
-    resources: defaultResources({ panel: { touch: { fullPanelAvailable: false } } }),
-  });
-  assert.equal(h.opened.length, 0);
-  assert.ok(
-    h.logs.some((line) =>
-      line.includes("unsupported: touch.panel.main does not advertise a full-panel capture"),
-    ),
-  );
-});
-
-test("refuses a device without a speaker endpoint", () => {
-  const h = runApp({
-    endpoints: defaultEndpoints().filter((e) => e.endpointId !== SPEAKER_ENDPOINT),
-  });
-  assert.equal(h.opened.length, 0);
-  assert.ok(h.logs.some((line) => line.includes("unsupported: no audio.output.speaker")));
-});
-
-test("a refused ring capture releases the presentation", () => {
-  const h = runApp({ refusedCaptures: [RING_RESOURCE] });
-  assert.ok(h.logs.some((line) => line.includes("unavailable: the ring capture was refused")));
-  assert.deepEqual(h.order, [
-    "capture-cancel:light.ring.main",
-    "close:light.ring.main",
-    "presentation-cancel:light.ring.main",
-    "stop",
-  ]);
-});
-
-test("a refused ring presentation stops before opening any capture", () => {
-  const h = runApp({ refusedPresentations: [RING_RESOURCE] });
-  assert.ok(h.logs.some((line) => line.includes("unavailable: the ring presentation did not open")));
-  assert.deepEqual(h.order, [
-    "presentation-cancel:light.ring.main",
-    "stop",
-  ]);
-});
-
-test("a failed speaker open releases the panel, display and ring", () => {
-  const h = runApp({ refuseAudio: true });
-  assert.ok(
-    h.logs.some((line) => line.includes("unavailable: the speaker playback stream did not open")),
-  );
-  assert.deepEqual(h.order, [
-    "speaker-cancel",
-    "release:touch.panel.main",
-    "capture-cancel:touch.panel.main",
-    "release:display.segment.front",
-    "capture-cancel:display.segment.front",
-    "release:light.ring.main",
-    "capture-cancel:light.ring.main",
-    "close:display.segment.front",
-    "presentation-cancel:display.segment.front",
-    "close:light.ring.main",
-    "presentation-cancel:light.ring.main",
-    "stop",
-  ]);
-});
-
-test("an older host without Call.tryRecv fails clearly and closes the presentation", () => {
-  const h = runApp({ hostTryRecv: false });
-  assert.ok(
-    h.logs.some((line) =>
-      line.includes("unavailable: this QuickJS host has no Call.tryRecv"),
-    ),
-  );
-  assert.equal(h.stopped, 1);
-  assert.deepEqual(h.order, [
-    "close:light.ring.main",
-    "presentation-cancel:light.ring.main",
-    "stop",
-  ]);
+test("setup failures unwind already-opened resources in order", () => {
+  const cases = [
+    [
+      "refused ring capture",
+      { refusedCaptures: [RING_RESOURCE] },
+      "unavailable: the ring capture was refused",
+      [
+        "capture-cancel:light.ring.main",
+        "close:light.ring.main",
+        "presentation-cancel:light.ring.main",
+        "stop",
+      ],
+    ],
+    [
+      "refused ring presentation",
+      { refusedPresentations: [RING_RESOURCE] },
+      "unavailable: the ring presentation did not open",
+      ["presentation-cancel:light.ring.main", "stop"],
+    ],
+    [
+      "failed speaker open",
+      { refuseAudio: true },
+      "unavailable: the speaker playback stream did not open",
+      [
+        "speaker-cancel",
+        "release:touch.panel.main",
+        "capture-cancel:touch.panel.main",
+        "release:display.segment.front",
+        "capture-cancel:display.segment.front",
+        "release:light.ring.main",
+        "capture-cancel:light.ring.main",
+        "close:display.segment.front",
+        "presentation-cancel:display.segment.front",
+        "close:light.ring.main",
+        "presentation-cancel:light.ring.main",
+        "stop",
+      ],
+    ],
+    [
+      "host without Call.tryRecv",
+      { hostTryRecv: false },
+      "unavailable: this QuickJS host has no Call.tryRecv",
+      [
+        "close:light.ring.main",
+        "presentation-cancel:light.ring.main",
+        "stop",
+      ],
+    ],
+  ];
+  for (const [label, opts, expectedLog, expectedOrder] of cases) {
+    const h = runApp(opts);
+    assert.ok(h.logs.some((line) => line.includes(expectedLog)), label);
+    assert.equal(h.stopped, 1, label);
+    assert.deepEqual(h.order, expectedOrder, label);
+  }
 });
 
 test("the first and later turns wait a full second before playback", () => {
@@ -1378,22 +1316,6 @@ test("side keys during the turn pause are ignored", () => {
     1,
     "a side key during the pause does not start another game",
   );
-});
-
-test("a normal exit shows good then bye before cleanup", () => {
-  const h = runApp({ scenario: [holdCenter(whenLog("start"), 900)] });
-  const good = [0x6f, 0x5c, 0x5c, 0x5e];
-  const bye = [0x7c, 0x6e, 0x79, 0x00];
-  assert.ok(
-    h.segmentFrames.some((frame) => frame.masks.every((mask, i) => mask === good[i])),
-    "good is displayed",
-  );
-  assert.ok(
-    h.segmentFrames.some((frame) => frame.masks.every((mask, i) => mask === bye[i])),
-    "bye is displayed",
-  );
-  assert.equal(h.order[h.order.length - 1], "stop");
-  assert.ok(h.order.includes("speaker-cancel"));
 });
 
 test("preemption during the exit announcement still completes teardown", () => {

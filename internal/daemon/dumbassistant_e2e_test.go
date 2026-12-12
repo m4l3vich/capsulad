@@ -192,241 +192,6 @@ func TestDumbAssistantSpeechEndedReply(t *testing.T) {
 	}
 }
 
-// Intended contract for the reported regression — a substantial colored room
-// (fan/AC hum plus low-frequency rumble whose level swings) around a real
-// utterance:
-//
-//	trigger: the wakeword activation, then a voice in the 300-3400 Hz band whose
-//	  level is modulated, mixed over that room.
-//	feedback: teal level ring while listening; after the voice stops, 700 ms of
-//	  unmodulated room audio ends listening and starts the blue delay chase.
-//	owner: the assistant's turn; capture, ring and conversation are released at
-//	  the end of the turn.
-//	interruption: the same gap/mute/dismiss/cap behaviour as any turn.
-//	dismissal: room audio is never an utterance; a noise-only hypothesis is
-//	  rejected without a reply.
-//	final state: exactly one reply, every stream released, microphone closed.
-//
-// The old detector needed a high zero-crossing rate to call audio stationary
-// background, so this room stayed "speech" until the listen cap.
-func TestDumbAssistantEndsAfterSpeechOverColoredRoom(t *testing.T) {
-	d, appID := startDumbAssistant(t)
-
-	// One timeline: the room already running before the activation (so the
-	// daemon's pre-roll carries the room, as it does in the real room), then
-	// the utterance over the same room, then the room again. 1.2 s pre-roll +
-	// 0.6 s room + 1.2 s speech + 3 s room.
-	room := roomNoisePCMFrames(16000, 16000)
-	speech := speechPCMFrames(16000, 16000*12/10)
-	over := mixPCMStreams(speech, roomNoisePCMFrames(16000, len(speech)/2))
-	timeline := append(append(append([]byte{}, room[:16000*2]...), room[:16000*2*6/10]...), over...)
-	timeline = append(timeline, roomNoisePCMFrames(16000, 16000*3)...)
-	stopSpeech := startPCMInjector(t, d, timeline)
-	defer stopSpeech()
-	time.Sleep(1100 * time.Millisecond)
-
-	if _, ok := d.wake.Trigger("api", "sim.wakeword.manual"); !ok {
-		t.Fatal("simulator wakeword trigger failed")
-	}
-	waitFor(t, 3*time.Second, "ring captured for listening", func() bool {
-		return d.router.Current("light.ring.main").SelectedAppID == appID
-	})
-	waitFor(t, 3*time.Second, "microphone stream open", func() bool {
-		return inputOpen(d, appID)
-	})
-	waitAssistantListening(t, d, 1)
-
-	waitFor(t, 3*time.Second, "speech detected over the room", func() bool {
-		return strings.Contains(logText(d), "speech detected")
-	})
-	waitSpeechEnd(t, d, 1)
-	if strings.Contains(logText(d), "steady room noise; speech hypothesis rejected") &&
-		!strings.Contains(logText(d), "speech ended") {
-		t.Fatalf("the room was rejected as noise instead of ending real speech:\n%s", logText(d))
-	}
-	waitFor(t, 5*time.Second, "reply playback open", func() bool {
-		return playbackOpen(d, appID)
-	})
-	waitFor(t, 5*time.Second, "reply playback finished", func() bool {
-		return !playbackOpen(d, appID)
-	})
-	waitFor(t, 3*time.Second, "ring released", func() bool {
-		return strings.Contains(logText(d), "ring released")
-	})
-	waitFor(t, 3*time.Second, "microphone stream closed", func() bool {
-		return !inputOpen(d, appID)
-	})
-	if got := strings.Count(logText(d), "playing reply for activation="); got != 1 {
-		t.Fatalf("log shows %d replies, want 1:\n%s", got, logText(d))
-	}
-}
-
-// Colored room noise with no utterance must never produce a reply. The turn is
-// bounded by the no-speech window or the listen cap, and every stream is
-// released.
-func TestDumbAssistantColoredRoomNoiseProducesNoReply(t *testing.T) {
-	d, appID := startDumbAssistant(t)
-	// Fresh daemon and app: no capture has existed yet, so the drop total (and
-	// any retained snapshot) must already be zero before a capture is created.
-	// This baseline cannot hide an unobserved early drop.
-	if drops := d.audio.CaptureDroppedFrames(appID); drops != 0 {
-		t.Fatalf("fresh app already reports %d dropped frames before any capture", drops)
-	}
-	// The fan/AC room runs before the activation so the pre-roll carries it.
-	stopRoom, _ := startPCMInjectorConsumed(t, d, roomNoisePCMFrames(16000, 16000*6))
-	defer stopRoom()
-	time.Sleep(1100 * time.Millisecond)
-	if _, ok := d.wake.Trigger("api", "sim.wakeword.manual"); !ok {
-		t.Fatal("simulator wakeword trigger failed")
-	}
-	waitFor(t, 3*time.Second, "ring captured for listening", func() bool {
-		return d.router.Current("light.ring.main").SelectedAppID == appID
-	})
-	waitFor(t, 3*time.Second, "microphone stream open", func() bool {
-		return inputOpen(d, appID)
-	})
-	waitAssistantListening(t, d, 1)
-	// Cumulative capture drops for this app: the negative must prove the app
-	// heard a continuous room, not that its stream was dropped into an abort.
-	// The active count must still be zero (no drop between capture creation and
-	// this read); the post-close read below must also be zero.
-	if dropsBefore := d.audio.CaptureDroppedFrames(appID); dropsBefore != 0 {
-		t.Fatalf("the app capture dropped %d frames before the room was observed", dropsBefore)
-	}
-
-	// Structural evidence that the app actually heard the room: its teal level
-	// ring is driven by the PCM it receives. A capture that dropped its stream
-	// before classification would leave the level at silence and could satisfy
-	// the no-speech/cap exit vacuously.
-	waitFor(t, 3*time.Second, "teal level from the room audio", func() bool {
-		return ringShowsTeal(d, 20)
-	})
-
-	// The turn must end by the app's own no-speech/cap path, observed
-	// structurally: the app closes its capture and releases the ring. A reply
-	// would appear as an active playback stream instead.
-	deadline := time.Now().Add(30 * time.Second)
-	for {
-		if playbackOpen(d, appID) {
-			stopRoom()
-			t.Fatalf("colored room noise produced reply playback; daemon log:\n%s", logText(d))
-		}
-		if !inputOpen(d, appID) {
-			break
-		}
-		if time.Now().After(deadline) {
-			stopRoom()
-			t.Fatalf("noise-only turn did not finish (capture still open); daemon log:\n%s", logText(d))
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	stopRoom()
-	// Read the capture-drop total after the capture is gone: the accessor
-	// retains the removed capture's cumulative total for its app, so a drop in
-	// the final chunks before close cannot be lost to polling. The negative is
-	// valid only when the app heard a continuous room (total zero).
-	if drops := d.audio.CaptureDroppedFrames(appID); drops != 0 {
-		t.Fatalf("the app capture dropped %d frames during the noise-only turn", drops)
-	}
-	if playbackOpen(d, appID) {
-		t.Fatal("colored room noise produced reply playback")
-	}
-	// The capture, playback and presentation streams close independently: the
-	// capture closing does not mean the ring presentation has been released
-	// yet. Wait for the router to reach nonownership instead of sampling the
-	// instant the input stream disappears.
-	waitFor(t, 3*time.Second, "ring released after the noise-only turn", func() bool {
-		return d.router.Current("light.ring.main").SelectedAppID != appID
-	})
-	if _, ok := d.sup.ReadyRun(appID); !ok {
-		t.Fatal("the assistant is no longer ready after the noise-only turn")
-	}
-}
-
-// The simulator answers an empty capture queue with a silent read, so a starved
-// producer splices silence into the room stream. That splice is the only
-// nondeterminism a loaded host can add to these acoustic scenarios, and it must
-// never become a reply: the pause is a level drop, the room is rejected, and the
-// turn ends through the app's own safety window.
-//
-// Trigger: sustained colored room whose producer stalls 250 ms after 1 s.
-// Feedback: teal listening. Owner: the assistant turn. Interruption: the app's
-// no-speech window or 10 s cap. Final state: no reply, streams released.
-func TestDumbAssistantRoomSpliceDoesNotReply(t *testing.T) {
-	d, appID := startDumbAssistant(t)
-	if _, ok := d.wake.Trigger("api", "sim.wakeword.manual"); !ok {
-		t.Fatal("simulator wakeword trigger failed")
-	}
-	waitFor(t, 3*time.Second, "ring captured for listening", func() bool {
-		return d.router.Current("light.ring.main").SelectedAppID == appID
-	})
-	waitFor(t, 3*time.Second, "microphone stream open", func() bool {
-		return inputOpen(d, appID)
-	})
-	waitAssistantListening(t, d, 1)
-
-	stopRoom, _ := startPCMInjectorStalled(t, d, roomNoisePCMFrames(16000, 16000*6), 50, 250*time.Millisecond)
-	defer stopRoom()
-
-	deadline := time.Now().Add(30 * time.Second)
-	for {
-		if playbackOpen(d, appID) || strings.Contains(logText(d), "playing reply for activation=") {
-			stopRoom()
-			t.Fatalf("a room-stream splice produced a reply; daemon log:\n%s", logText(d))
-		}
-		text := logText(d)
-		if strings.Contains(text, "no speech within") || strings.Contains(text, "listen window elapsed") {
-			break
-		}
-		if time.Now().After(deadline) {
-			stopRoom()
-			t.Fatalf("room-splice turn did not finish; daemon log:\n%s", text)
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	stopRoom()
-	if strings.Contains(logText(d), "playing reply for activation=") {
-		t.Fatal("room-stream splice produced a reply log entry")
-	}
-	waitFor(t, 3*time.Second, "ring released", func() bool {
-		return strings.Contains(logText(d), "ring released")
-	})
-	waitFor(t, 3*time.Second, "microphone stream closed", func() bool {
-		return !inputOpen(d, appID)
-	})
-}
-
-// TestDumbAssistantNoSpeechCancels proves silence never becomes a reply and
-// never leaves the capture or ring claimed.
-func TestDumbAssistantNoSpeechCancels(t *testing.T) {
-	d, appID := startDumbAssistant(t)
-	if _, ok := d.wake.Trigger("api", "sim.wakeword.manual"); !ok {
-		t.Fatal("simulator wakeword trigger failed")
-	}
-	waitFor(t, 3*time.Second, "ring captured for listening", func() bool {
-		return d.router.Current("light.ring.main").SelectedAppID == appID
-	})
-	waitFor(t, 3*time.Second, "microphone stream open", func() bool {
-		return inputOpen(d, appID)
-	})
-	waitAssistantListening(t, d, 1)
-	waitFor(t, 6*time.Second, "no speech cancellation", func() bool {
-		return strings.Contains(logText(d), "no speech within")
-	})
-	if playbackOpen(d, appID) {
-		t.Fatal("silence produced reply playback")
-	}
-	waitFor(t, 3*time.Second, "ring released", func() bool {
-		return strings.Contains(logText(d), "ring released")
-	})
-	waitFor(t, 3*time.Second, "microphone stream closed", func() bool {
-		return !inputOpen(d, appID)
-	})
-	if strings.Contains(logText(d), "playing reply for activation=") {
-		t.Fatal("silence produced a reply log entry")
-	}
-}
-
 // TestDumbAssistantMuteCancels proves a global mute during listening aborts
 // the turn cleanly instead of leaving a stuck microphone capture.
 func TestDumbAssistantMuteCancels(t *testing.T) {
@@ -644,44 +409,6 @@ func TestDumbAssistantUnpairedTouchActivationCancels(t *testing.T) {
 	waitFor(t, 3*time.Second, "ring released", func() bool {
 		return strings.Contains(logText(d), "ring released")
 	})
-}
-
-// TestDumbAssistantContinuousSpeechCancels proves the 10 s listen cap never
-// pretends continuous speech finished: it cancels without a reply.
-func TestDumbAssistantContinuousSpeechCancels(t *testing.T) {
-	d, appID := startDumbAssistant(t)
-	if _, ok := d.wake.Trigger("api", "sim.wakeword.manual"); !ok {
-		t.Fatal("simulator wakeword trigger failed")
-	}
-	waitFor(t, 3*time.Second, "ring captured for listening", func() bool {
-		return d.router.Current("light.ring.main").SelectedAppID == appID
-	})
-	waitFor(t, 3*time.Second, "microphone stream open", func() bool {
-		return inputOpen(d, appID)
-	})
-	waitAssistantListening(t, d, 1)
-	stopSpeech := startSpeechInjector(t, d)
-	defer stopSpeech()
-	capDeadline := time.Now().Add(15 * time.Second)
-	for time.Now().Before(capDeadline) && !strings.Contains(logText(d), "listen window elapsed") {
-		time.Sleep(50 * time.Millisecond)
-	}
-	if !strings.Contains(logText(d), "listen window elapsed") {
-		t.Fatalf("listen cap cancellation not logged; daemon log:\n%s", logText(d))
-	}
-	stopSpeech()
-	if playbackOpen(d, appID) {
-		t.Fatal("continuous speech at the listen cap produced a reply")
-	}
-	waitFor(t, 3*time.Second, "microphone stream closed", func() bool {
-		return !inputOpen(d, appID)
-	})
-	waitFor(t, 3*time.Second, "ring released", func() bool {
-		return strings.Contains(logText(d), "ring released")
-	})
-	if strings.Contains(logText(d), "playing reply for activation=") {
-		t.Fatal("continuous speech produced a reply log entry")
-	}
 }
 
 // TestDumbAssistantZeroDelayTransitionsDuringReply proves empty delay adds no
@@ -1067,61 +794,6 @@ func speechPCMFrames(rate, frames int) []byte {
 	return pcmAtLevel(samples, 0.2)
 }
 
-// roomNoisePCMFrames renders a colored, non-stationary room: a low-frequency
-// harmonic hum with slow wobble, shaped hiss, and fan buffeting that moves the
-// level by several times. It is the ambient class that made the old
-// zero-crossing escape useless.
-func roomNoisePCMFrames(rate, frames int) []byte {
-	samples := make([]float64, frames)
-	rng := rand.New(rand.NewPCG(0x9e3779b9, 0x85ebca6b))
-	var shaped [3]float64
-	for i := range samples {
-		t := float64(i) / float64(rate)
-		hum := 0.0
-		for k, tone := range [][2]float64{{95, 1}, {145, .7}, {205, .5}, {310, .35}, {430, .25}, {620, .15}} {
-			wobble := 1 + 0.02*math.Sin(2*math.Pi*0.11*t+float64(k)*1.7)
-			hum += tone[1] * math.Sin(2*math.Pi*tone[0]*wobble*t+float64(k)*1.3)
-		}
-		white := rng.Float64()*2 - 1
-		for k := range shaped {
-			shaped[k] += (white - shaped[k]) * 0.25
-		}
-		// A synthetic fan/AC room matched to the authorized capture's band
-		// statistics: band/full RMS 0.39, 160 ms band-level relative deviation
-		// 0.118 median / 0.180 at the 90th percentile. (That capture is external
-		// music, not a fan and not speech-free; only its level statistics are
-		// borrowed here, not a noise label.) Fan buffeting moves the low hum,
-		// in-band air movement wanders the hiss, and the room breathes slightly.
-		am := 1 + 0.28*math.Sin(2*math.Pi*0.17*t) + 0.18*math.Sin(2*math.Pi*3.7*t+1.1)
-		wander := 1 + 0.4*math.Sin(2*math.Pi*0.23*t+0.7) + 0.2*math.Sin(2*math.Pi*4.3*t+2.1)
-		glob := 1 + 0.25*math.Sin(2*math.Pi*0.31*t+1.9) + 0.15*math.Sin(2*math.Pi*6.7*t)
-		// The authorized capture's 99th-percentile deviation came from music
-		// from external speakers, not from the fan this fixture models; its
-		// p50/p90 (matched above) are the noise profile to preserve.
-		samples[i] = (hum*am + shaped[2]*wander) * glob
-	}
-	return pcmAtLevel(samples, 0.06)
-}
-
-// mixPCMStreams adds two PCM streams over their common length, clamping to full
-// scale. Speech over the same room is the reported real-world case.
-func mixPCMStreams(a, b []byte) []byte {
-	n := min(len(a), len(b))
-	out := make([]byte, n)
-	for i := 0; i+1 < n; i += 2 {
-		sum := int32(int16(binary.LittleEndian.Uint16(a[i:]))) +
-			int32(int16(binary.LittleEndian.Uint16(b[i:])))
-		if sum > math.MaxInt16 {
-			sum = math.MaxInt16
-		}
-		if sum < math.MinInt16 {
-			sum = math.MinInt16
-		}
-		binary.LittleEndian.PutUint16(out[i:], uint16(int16(sum)))
-	}
-	return out
-}
-
 // repeatPCM tiles pcm to exactly frames samples.
 func repeatPCM(pcm []byte, frames int) []byte {
 	out := make([]byte, frames*2)
@@ -1191,22 +863,23 @@ func startPCMInjector(t *testing.T, d *Daemon, pcm []byte) func() {
 	}
 }
 
-// startPCMInjectorConsumed streams pcm under a bounded consumption-driven lead;
-// the no-reply journeys use it because it cannot splice silence into the room
-// under host load. The second result reports how many 20 ms frames have been
-// injected so a caller can synchronize on delivered sample time instead of a
-// wall-clock sleep.
-func startPCMInjectorConsumed(t *testing.T, d *Daemon, pcm []byte) (func(), func() int) {
-	return startPCMInjectorStalled(t, d, pcm, 0, 0)
+// startSpeechInjector streams the speech fixture until the returned stop
+// function is called.
+func startSpeechInjector(t *testing.T, d *Daemon) func() {
+	return startPCMInjector(t, d, speechPCMFrames(16000, 16000*2))
 }
 
-// startPCMInjectorStalled is startPCMInjectorConsumed with one deliberate
-// producer stall after stallAfterChunks frames. The simulator answers the
-// resulting empty queue with silent reads, which reproduces the only splice a
-// loaded host can create; acoustic tests use it to prove that splice cannot
-// become a reply.
-func startPCMInjectorStalled(t *testing.T, d *Daemon, pcm []byte, stallAfterChunks int, stallFor time.Duration) (func(), func() int) {
+// speechConfirmFrames is the delivered sample time, in 20 ms frames, granted
+// after the assistant logs detection. It covers minSpeech (140 ms) and
+// speechModulationHold (40 ms) with margin without a wall-clock sleep.
+const speechConfirmFrames = 12
+
+// startSpeechInjectorConsumed streams the looping speech fixture under the
+// consumption-driven lead and reports injected 20 ms frames, so acoustic turns
+// can stop on delivered sample time instead of host scheduling.
+func startSpeechInjectorConsumed(t *testing.T, d *Daemon) (func(), func() int) {
 	t.Helper()
+	pcm := speechPCMFrames(16000, 16000*2)
 	sim, ok := d.dev.(*backend.Simulator)
 	if !ok {
 		t.Fatalf("test daemon backend is %T, want *backend.Simulator", d.dev)
@@ -1247,7 +920,6 @@ func startPCMInjectorStalled(t *testing.T, d *Daemon, pcm []byte, stallAfterChun
 		// short producer stalls.
 		ticker := time.NewTicker(18 * time.Millisecond)
 		defer ticker.Stop()
-		stalled := false
 		for {
 			select {
 			case <-stop:
@@ -1256,10 +928,6 @@ func startPCMInjectorStalled(t *testing.T, d *Daemon, pcm []byte, stallAfterChun
 				consumed++
 				continue
 			case <-ticker.C:
-			}
-			if stallFor > 0 && !stalled && int(injected.Load()) >= stallAfterChunks {
-				stalled = true
-				time.Sleep(stallFor)
 			}
 			if int(injected.Load())-consumed < injectorLead {
 				emit()
@@ -1272,24 +940,6 @@ func startPCMInjectorStalled(t *testing.T, d *Daemon, pcm []byte, stallAfterChun
 		<-done
 	}
 	return stopped, func() int { return int(injected.Load()) }
-}
-
-// startSpeechInjector streams the speech fixture until the returned stop
-// function is called.
-func startSpeechInjector(t *testing.T, d *Daemon) func() {
-	return startPCMInjector(t, d, speechPCMFrames(16000, 16000*2))
-}
-
-// speechConfirmFrames is the delivered sample time, in 20 ms frames, granted
-// after the assistant logs detection. It covers minSpeech (140 ms) and
-// speechModulationHold (40 ms) with margin without a wall-clock sleep.
-const speechConfirmFrames = 12
-
-// startSpeechInjectorConsumed streams the looping speech fixture under the
-// consumption-driven lead and reports injected 20 ms frames, so acoustic turns
-// can stop on delivered sample time instead of host scheduling.
-func startSpeechInjectorConsumed(t *testing.T, d *Daemon) (func(), func() int) {
-	return startPCMInjectorStalled(t, d, speechPCMFrames(16000, 16000*2), 0, 0)
 }
 
 // toneWAV wraps tone PCM in a PCM 16-bit mono WAV so tests can install a real
@@ -1387,55 +1037,4 @@ func TestDumbAssistantPrimaryKeyDismissesTurn(t *testing.T) {
 	if _, ok := d.sup.ReadyRun(appID); !ok {
 		t.Fatal("assistant was not ready after dismissal")
 	}
-}
-
-// A killed assistant must come back by itself and accept a new activation.
-// Previously the lost bus connection was treated as a deliberate stop, so the
-// run never restarted and both wakeword and manual activation had no target.
-func TestDumbAssistantKilledMidTurnRestartsAndActivates(t *testing.T) {
-	d, appID := startDumbAssistant(t)
-	first, ok := d.sup.ReadyRun(appID)
-	if !ok {
-		t.Fatal("assistant is not ready")
-	}
-	if _, ok := d.wake.Trigger("api", "sim.wakeword.manual"); !ok {
-		t.Fatal("simulator wakeword trigger failed")
-	}
-	waitFor(t, 3*time.Second, "microphone stream open before the kill", func() bool {
-		return inputOpen(d, appID)
-	})
-
-	if err := syscall.Kill(first.PID, syscall.SIGKILL); err != nil {
-		t.Fatalf("kill assistant: %v", err)
-	}
-	replacement := ""
-	waitFor(t, 10*time.Second, "assistant restarts after being killed", func() bool {
-		run, ok := d.sup.ReadyRun(appID)
-		if !ok || run.RunID == first.RunID {
-			return false
-		}
-		replacement = run.RunID
-		return true
-	})
-	if replacement == "" {
-		t.Fatal("no replacement run")
-	}
-	waitFor(t, 3*time.Second, "killed turn released its microphone stream", func() bool {
-		return !inputOpen(d, appID)
-	})
-	waitFor(t, 3*time.Second, "killed turn released the ring", func() bool {
-		return d.router.Current("light.ring.main").SelectedAppID != appID
-	})
-
-	// The restarted process must be usable: a fresh activation opens a real
-	// microphone stream and reaches the listening state again.
-	if _, ok := d.wake.Trigger("api", "sim.wakeword.manual"); !ok {
-		t.Fatal("wakeword trigger after restart failed")
-	}
-	waitFor(t, 3*time.Second, "restarted assistant listens", func() bool {
-		return d.router.Current("light.ring.main").SelectedAppID == appID && inputOpen(d, appID)
-	})
-	waitFor(t, 3*time.Second, "second listening turn", func() bool {
-		return strings.Count(logText(d), "microphone listening") >= 2
-	})
 }

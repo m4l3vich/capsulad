@@ -90,40 +90,49 @@ func waitVolumeWritten(t *testing.T, mem *bluetooth.Memory, want uint16) {
 	})
 }
 
-// TestBluetoothVolumeMirrorsMasterToTheSource pins the display direction: a
-// speaker-side change reaches the source's register, and the local gain stays
-// exactly the level the user asked for. There is no compensation factor and no
-// second gain stage: the write must not change how loud the stream is.
-func TestBluetoothVolumeMirrorsMasterToTheSource(t *testing.T) {
+// TestBluetoothVolumeSyncAndEchoFilter pins the bidirectional volume sync and
+// echo filter through one connected source:
+//   - speaker-side master changes mirror to the source's AVRCP register while
+//     keeping the local gain at the requested level;
+//   - source-side slider changes drive the master and mirror back;
+//   - exact/rounding echoes (+/-1 step) inside the window are suppressed;
+//   - reports outside the rounding allowance (such as a slider drag) are
+//     adopted immediately from the first non-echo step;
+//   - reports after the echo window expires are adopted as genuine changes.
+func TestBluetoothVolumeSyncAndEchoFilter(t *testing.T) {
 	d, mem := volumeTestDaemon(t)
 
-	const level = 0.25
-	if err := d.applyMasterVolume(level); err != nil {
+	// Speaker -> source mirror: local gain matches and master stays put.
+	const initial = 0.25
+	if err := d.applyMasterVolume(initial); err != nil {
 		t.Fatal(err)
 	}
-	waitVolumeWritten(t, mem, bluetoothVolumeStep(level))
-	if have := volumeTestGain(t, d); have != level {
-		t.Fatalf("local gain = %v, want the requested %v", have, level)
+	waitVolumeWritten(t, mem, bluetoothVolumeStep(initial))
+	if have := volumeTestGain(t, d); have != initial {
+		t.Fatalf("local gain = %v, want the requested %v", have, initial)
 	}
 	waitFor(t, 3*time.Second, "the mirror to leave the master alone", func() bool {
-		return math.Abs(volumeTestMaster(d)-level) < 0.001
+		return math.Abs(volumeTestMaster(d)-initial) < 0.001
 	})
-}
 
-// TestBluetoothExactEchoIsSuppressed pins the narrow half of the filter: the
-// source reports exactly the step written, or within one step of it because it
-// rounds to its own grid, and that report is our echo — adopting it would move
-// the master to the peer's neighbour.
-func TestBluetoothExactEchoIsSuppressed(t *testing.T) {
-	d, mem := volumeTestDaemon(t)
+	// Source -> speaker slider: moves master, mirrors back, and sets local gain.
+	mem.SimulateVolume(96)
+	wantSlider := float64(96) / 127
+	waitFor(t, 3*time.Second, "master follows the source slider", func() bool {
+		return math.Abs(volumeTestMaster(d)-wantSlider) < 0.002
+	})
+	waitVolumeWritten(t, mem, bluetoothVolumeStep(wantSlider))
+	if have := volumeTestGain(t, d); math.Abs(have-wantSlider) > 0.002 {
+		t.Fatalf("local gain = %v, want %v", have, wantSlider)
+	}
 
+	// Narrow echo filter: reports within +/-1 step of our write are suppressed.
 	const level = 0.4
 	if err := d.applyMasterVolume(level); err != nil {
 		t.Fatal(err)
 	}
 	step := bluetoothVolumeStep(level)
 	waitVolumeWritten(t, mem, step)
-
 	for _, report := range []uint16{step, step - 1, step + 1} {
 		mem.SimulateVolume(report)
 	}
@@ -136,44 +145,9 @@ func TestBluetoothExactEchoIsSuppressed(t *testing.T) {
 	if have := volumeTestMaster(d); math.Abs(have-level) > 0.001 {
 		t.Fatalf("the source's echo moved the master to %v, want %v", have, level)
 	}
-}
 
-// TestBluetoothNeighbouringReportIsAdoptedAtOnce is the other half: two steps away
-// is outside the rounding allowance, so it is the user's slider and the speaker
-// follows it without waiting for the echo window to expire.
-func TestBluetoothNeighbouringReportIsAdoptedAtOnce(t *testing.T) {
-	d, mem := volumeTestDaemon(t)
-
-	const level = 0.4
-	if err := d.applyMasterVolume(level); err != nil {
-		t.Fatal(err)
-	}
-	step := bluetoothVolumeStep(level)
-	waitVolumeWritten(t, mem, step)
-
-	mem.SimulateVolume(step - 2)
-	want := float64(step-2) / 127
-	waitFor(t, 2*time.Second, "master follows a report two steps away", func() bool {
-		return math.Abs(volumeTestMaster(d)-want) < 0.002
-	})
-}
-
-// TestBluetoothSliderDragIsAdoptedFromItsFirstNonEcho pins the regression the
-// field report named: a phone slider drag is a run of reports, and a wide filter
-// swallowed the whole run so the speaker lagged behind the phone. Every report
-// outside the rounding allowance is adopted as it arrives, so the master reaches
-// the newest level while the drag is still going.
-func TestBluetoothSliderDragIsAdoptedFromItsFirstNonEcho(t *testing.T) {
-	d, mem := volumeTestDaemon(t)
-
-	const level = 0.4
-	if err := d.applyMasterVolume(level); err != nil {
-		t.Fatal(err)
-	}
-	step := bluetoothVolumeStep(level)
-	waitVolumeWritten(t, mem, step)
-
-	// The drag leaves the echo step behind in two-step increments.
+	// Slider drag from first non-echo: two steps away is outside the rounding
+	// allowance, so every step of the drag is adopted immediately.
 	for _, report := range []uint16{step - 2, step - 4, step - 6} {
 		mem.SimulateVolume(report)
 		want := float64(report) / 127
@@ -181,37 +155,29 @@ func TestBluetoothSliderDragIsAdoptedFromItsFirstNonEcho(t *testing.T) {
 			return math.Abs(volumeTestMaster(d)-want) < 0.002
 		})
 	}
-}
 
-// TestBluetoothLateEchoIsAdoptedAfterTheWindow pins the window's bound: the memory
-// is a fraction of a second, not seconds. Once it expires, a report of the level we
-// wrote is just a genuine change and is adopted — the filter can never hold a
-// deliberate change back.
-func TestBluetoothLateEchoIsAdoptedAfterTheWindow(t *testing.T) {
-	d, mem := volumeTestDaemon(t)
-
-	const level = 0.5
-	if err := d.applyMasterVolume(level); err != nil {
+	// Bounded echo window: suppressed while fresh, adopted once the window expires.
+	const lateLevel = 0.5
+	if err := d.applyMasterVolume(lateLevel); err != nil {
 		t.Fatal(err)
 	}
-	step := bluetoothVolumeStep(level)
-	waitVolumeWritten(t, mem, step)
+	lateStep := bluetoothVolumeStep(lateLevel)
+	waitVolumeWritten(t, mem, lateStep)
 
-	// Fresh, the same report is the echo and changes nothing.
-	mem.SimulateVolume(step)
+	mem.SimulateVolume(lateStep)
 	select {
 	case <-time.After(300 * time.Millisecond):
 	}
-	if have := volumeTestMaster(d); math.Abs(have-level) > 0.001 {
-		t.Fatalf("the fresh echo moved the master to %v, want %v", have, level)
+	if have := volumeTestMaster(d); math.Abs(have-lateLevel) > 0.001 {
+		t.Fatalf("the fresh echo moved the master to %v, want %v", have, lateLevel)
 	}
 
 	// The settings watcher may mirror the same level more than once; the window is
 	// measured from the newest write, so wait past it plus room for that duplicate.
 	time.Sleep(bluetoothVolumeEchoWindow + 500*time.Millisecond)
-	mem.SimulateVolume(step)
+	mem.SimulateVolume(lateStep)
 	waitFor(t, 2*time.Second, "the late report is adopted", func() bool {
-		return math.Abs(volumeTestMaster(d)-float64(step)/127) < 1e-9
+		return math.Abs(volumeTestMaster(d)-float64(lateStep)/127) < 1e-9
 	})
 }
 
@@ -298,23 +264,6 @@ func TestBluetoothSourceChangeAdoptedWhileTheMirrorWriteIsInFlight(t *testing.T)
 		return math.Abs(volumeTestMaster(d)-want) < 0.002
 	})
 	mgr.letGo()
-}
-
-// TestBluetoothSourceSliderStillDrivesTheMaster covers the other direction on its
-// own: a change the source made itself moves the framework master, and the mirror
-// then carries that same level back, which is what keeps the two displays in step.
-func TestBluetoothSourceSliderStillDrivesTheMaster(t *testing.T) {
-	d, mem := volumeTestDaemon(t)
-
-	mem.SimulateVolume(96)
-	want := float64(96) / 127
-	waitFor(t, 3*time.Second, "master follows the source slider", func() bool {
-		return math.Abs(volumeTestMaster(d)-want) < 0.002
-	})
-	waitVolumeWritten(t, mem, bluetoothVolumeStep(want))
-	if have := volumeTestGain(t, d); math.Abs(have-want) > 0.002 {
-		t.Fatalf("local gain = %v, want %v", have, want)
-	}
 }
 
 // TestBluetoothEchoMemoryDoesNotOutliveTheConnection pins the session boundary: a

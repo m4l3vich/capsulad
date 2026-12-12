@@ -56,180 +56,143 @@ func unreadableProc(t *testing.T) {
 	t.Cleanup(func() { cpuSerialReader = previous })
 }
 
-func TestIdentityFallsBackToFrameworkDeviceID(t *testing.T) {
-	unreadableProc(t)
-	client := &fakeDeviceService{deviceID: "device-from-framework"}
+func TestIdentityAndSerialPrecedence(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		envSerial      string
+		cpuSerial      string
+		frameworkID    string
+		frameworkSN    string
+		settingSerial  string
+		settingID      string
+		wantSerial     string
+		wantSource     string
+		wantDeviceID   string
+		wantFallbackSN string
+		wantWarnSubstr string
+		checkGenerated bool
+	}{
+		{
+			name:           "fallback to framework device ID",
+			frameworkID:    "device-from-framework",
+			wantDeviceID:   "device-from-framework",
+			wantWarnSubstr: "device serial is missing",
+			checkGenerated: true,
+		},
+		{
+			name:         "explicit settings override framework fallback",
+			frameworkID:  "device-from-framework",
+			settingSerial: "SN-setting",
+			settingID:    "id-setting",
+			wantSerial:   "SN-setting",
+			wantSource:   settings.SerialSourceSettings,
+			wantDeviceID: "id-setting",
+		},
+		{
+			name:         "cpuinfo reaches config",
+			cpuSerial:    "11bfcbc5d63d55fc",
+			frameworkID:  "device-from-framework",
+			wantSerial:   "11bfcbc5d63d55fc",
+			wantSource:   settings.SerialSourceCPUInfo,
+			wantDeviceID: "device-from-framework",
+		},
+		{
+			name:         "framework serial wins over local cpuinfo",
+			cpuSerial:    "local-cpuinfo-serial",
+			frameworkID:  "device-from-framework",
+			frameworkSN:  "11bfcbc5d63d55fc",
+			wantSerial:   "11bfcbc5d63d55fc",
+			wantSource:   settings.SerialSourceFramework,
+			wantDeviceID: "device-from-framework",
+		},
+		{
+			name:          "serial setting wins over framework serial",
+			frameworkID:   "device-from-framework",
+			frameworkSN:   "11bfcbc5d63d55fc",
+			settingSerial: "SN-setting",
+			wantSerial:    "SN-setting",
+			wantSource:    settings.SerialSourceSettings,
+			wantDeviceID:  "device-from-framework",
+		},
+		{
+			name:         "env serial wins over framework and cpuinfo",
+			envSerial:    "env-serial",
+			cpuSerial:    "local-cpuinfo-serial",
+			frameworkID:  "device-from-framework",
+			frameworkSN:  "11bfcbc5d63d55fc",
+			wantSerial:   "env-serial",
+			wantSource:   settings.SerialSourceEnv,
+			wantDeviceID: "device-from-framework",
+		},
+		{
+			name:           "env serial survives empty framework serial",
+			envSerial:      "env-serial",
+			frameworkID:    "device-from-framework",
+			wantSerial:     "env-serial",
+			wantSource:     settings.SerialSourceEnv,
+			wantDeviceID:   "device-from-framework",
+			wantFallbackSN: "env-serial",
+		},
+		{
+			name:           "empty env serial falls through to framework",
+			envSerial:      "  ",
+			frameworkID:    "device-from-framework",
+			frameworkSN:    "11bfcbc5d63d55fc",
+			wantSerial:     "11bfcbc5d63d55fc",
+			wantSource:     settings.SerialSourceFramework,
+			wantDeviceID:   "device-from-framework",
+			wantFallbackSN: "11bfcbc5d63d55fc",
+		},
+		{
+			name:          "serial setting wins over env serial",
+			envSerial:     "env-serial",
+			frameworkID:   "device-from-framework",
+			settingSerial: "SN-setting",
+			wantSerial:    "SN-setting",
+			wantSource:    settings.SerialSourceSettings,
+			wantDeviceID:  "device-from-framework",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(capsulad.DeviceSerialEnv, "")
+			prevEnv, prevCPU := envSerialReader, cpuSerialReader
+			envSerialReader = func() string { return tc.envSerial }
+			cpuSerialReader = func() string { return tc.cpuSerial }
+			t.Cleanup(func() { envSerialReader, cpuSerialReader = prevEnv, prevCPU })
 
-	fallback := loadIdentity(context.Background(), client)
-	if client.calls != 1 {
-		t.Fatalf("GetInfo calls = %d", client.calls)
-	}
-	if fallback.DeviceID != "device-from-framework" {
-		t.Fatalf("fallback = %+v", fallback)
-	}
-	if fallback.Generated == "" {
-		t.Fatal("a process-local id must still be prepared")
-	}
+			client := &fakeDeviceService{deviceID: tc.frameworkID, hardwareSerial: tc.frameworkSN}
+			fallback := loadIdentity(context.Background(), client)
+			if client.calls != 1 {
+				t.Fatalf("GetInfo calls = %d", client.calls)
+			}
+			if tc.checkGenerated && fallback.Generated == "" {
+				t.Fatal("a process-local id must still be prepared")
+			}
+			if tc.wantFallbackSN != "" && (fallback.Serial != tc.wantFallbackSN || fallback.SerialSource != tc.wantSource) {
+				t.Fatalf("fallback = %+v, want serial=%q source=%q", fallback, tc.wantFallbackSN, tc.wantSource)
+			}
 
-	config, warnings, err := settings.Build(settings.Default(), fallback)
-	if err != nil {
-		t.Fatalf("build: %v", err)
-	}
-	if config.DeviceID != "device-from-framework" {
-		t.Fatalf("device id = %q; the framework identity must replace the rotating uuid", config.DeviceID)
-	}
-	if config.Serial != "" || config.SerialSource != "" {
-		t.Fatalf("serial = %q source = %q; a framework device id must never be sent as x-device-sn",
-			config.Serial, config.SerialSource)
-	}
-	if !strings.Contains(strings.Join(warnings, "\n"), "device serial is missing") {
-		t.Fatalf("warnings = %v", warnings)
-	}
-
-	// Explicit settings stay authoritative over the cpuinfo serial and the
-	// framework device identity.
-	values := settings.Default()
-	values.Serial = "SN-setting"
-	values.DeviceID = "id-setting"
-	explicit, _, err := settings.Build(values, fallback)
-	if err != nil {
-		t.Fatalf("build explicit: %v", err)
-	}
-	if explicit.Serial != "SN-setting" || explicit.DeviceID != "id-setting" {
-		t.Fatalf("explicit settings must win: %+v", explicit)
-	}
-}
-
-func TestCPUSerialReachesConfig(t *testing.T) {
-	t.Setenv(capsulad.DeviceSerialEnv, "")
-	previous := cpuSerialReader
-	cpuSerialReader = func() string { return "11bfcbc5d63d55fc" }
-	t.Cleanup(func() { cpuSerialReader = previous })
-
-	fallback := loadIdentity(context.Background(), &fakeDeviceService{deviceID: "device-from-framework"})
-	config, warnings, err := settings.Build(settings.Default(), fallback)
-	if err != nil {
-		t.Fatalf("build: %v", err)
-	}
-	if config.Serial != "11bfcbc5d63d55fc" || config.SerialSource != settings.SerialSourceCPUInfo {
-		t.Fatalf("serial = %q source = %q", config.Serial, config.SerialSource)
-	}
-	if len(warnings) != 0 {
-		t.Fatalf("warnings = %v", warnings)
-	}
-}
-
-func TestFrameworkSerialWinsOverLocalCPUInfo(t *testing.T) {
-	t.Setenv(capsulad.DeviceSerialEnv, "")
-	previous := cpuSerialReader
-	cpuSerialReader = func() string { return "local-cpuinfo-serial" }
-	t.Cleanup(func() { cpuSerialReader = previous })
-
-	// The sandbox cannot read /proc, so the framework's hardware_serial is the
-	// only source that works on the device; it must win over a local read.
-	fallback := loadIdentity(context.Background(), &fakeDeviceService{
-		deviceID: "device-from-framework", hardwareSerial: "11bfcbc5d63d55fc",
-	})
-	config, warnings, err := settings.Build(settings.Default(), fallback)
-	if err != nil {
-		t.Fatalf("build: %v", err)
-	}
-	if config.Serial != "11bfcbc5d63d55fc" || config.SerialSource != settings.SerialSourceFramework {
-		t.Fatalf("serial = %q source = %q", config.Serial, config.SerialSource)
-	}
-	if len(warnings) != 0 {
-		t.Fatalf("warnings = %v", warnings)
-	}
-}
-
-func TestSerialSettingWinsOverFrameworkSerial(t *testing.T) {
-	unreadableProc(t)
-	fallback := loadIdentity(context.Background(), &fakeDeviceService{
-		deviceID: "device-from-framework", hardwareSerial: "11bfcbc5d63d55fc",
-	})
-	values := settings.Default()
-	values.Serial = "SN-setting"
-	config, warnings, err := settings.Build(values, fallback)
-	if err != nil {
-		t.Fatalf("build: %v", err)
-	}
-	if config.Serial != "SN-setting" || config.SerialSource != settings.SerialSourceSettings {
-		t.Fatalf("serial = %q source = %q; the explicit setting is authoritative", config.Serial, config.SerialSource)
-	}
-	if len(warnings) != 0 {
-		t.Fatalf("warnings = %v", warnings)
-	}
-}
-
-func TestEnvSerialWinsOverFrameworkSerial(t *testing.T) {
-	previousEnv, previousCPU := envSerialReader, cpuSerialReader
-	envSerialReader = func() string { return "env-serial" }
-	cpuSerialReader = func() string { return "local-cpuinfo-serial" }
-	t.Cleanup(func() { envSerialReader, cpuSerialReader = previousEnv, previousCPU })
-
-	// The deployed native runtime may predate DeviceInfo.hardware_serial, so a
-	// JSON reply can arrive without the field; the launch environment is the
-	// descriptor-free source and must win.
-	fallback := loadIdentity(context.Background(), &fakeDeviceService{
-		deviceID: "device-from-framework", hardwareSerial: "11bfcbc5d63d55fc",
-	})
-	config, warnings, err := settings.Build(settings.Default(), fallback)
-	if err != nil {
-		t.Fatalf("build: %v", err)
-	}
-	if config.Serial != "env-serial" || config.SerialSource != settings.SerialSourceEnv {
-		t.Fatalf("serial = %q source = %q", config.Serial, config.SerialSource)
-	}
-	if len(warnings) != 0 {
-		t.Fatalf("warnings = %v", warnings)
-	}
-
-	if got := fallback.DeviceID; got != "device-from-framework" {
-		t.Fatalf("device id = %q; the environment serial must not replace the identity", got)
-	}
-}
-
-func TestEnvSerialSurvivesEmptyFrameworkSerial(t *testing.T) {
-	previousEnv, previousCPU := envSerialReader, cpuSerialReader
-	envSerialReader = func() string { return "env-serial" }
-	cpuSerialReader = func() string { return "" }
-	t.Cleanup(func() { envSerialReader, cpuSerialReader = previousEnv, previousCPU })
-
-	fallback := loadIdentity(context.Background(), &fakeDeviceService{deviceID: "device-from-framework"})
-	if fallback.Serial != "env-serial" || fallback.SerialSource != settings.SerialSourceEnv {
-		t.Fatalf("fallback = %+v", fallback)
-	}
-}
-
-func TestEmptyEnvSerialFallsThroughToFramework(t *testing.T) {
-	previousEnv, previousCPU := envSerialReader, cpuSerialReader
-	envSerialReader = func() string { return "  " }
-	cpuSerialReader = func() string { return "" }
-	t.Cleanup(func() { envSerialReader, cpuSerialReader = previousEnv, previousCPU })
-
-	fallback := loadIdentity(context.Background(), &fakeDeviceService{
-		deviceID: "device-from-framework", hardwareSerial: "11bfcbc5d63d55fc",
-	})
-	if fallback.Serial != "11bfcbc5d63d55fc" || fallback.SerialSource != settings.SerialSourceFramework {
-		t.Fatalf("fallback = %+v", fallback)
-	}
-}
-
-func TestSerialSettingWinsOverEnvSerial(t *testing.T) {
-	previousEnv := envSerialReader
-	envSerialReader = func() string { return "env-serial" }
-	t.Cleanup(func() { envSerialReader = previousEnv })
-	unreadableProc(t)
-
-	fallback := loadIdentity(context.Background(), &fakeDeviceService{deviceID: "device-from-framework"})
-	values := settings.Default()
-	values.Serial = "SN-setting"
-	config, _, err := settings.Build(values, fallback)
-	if err != nil {
-		t.Fatalf("build: %v", err)
-	}
-	if config.Serial != "SN-setting" || config.SerialSource != settings.SerialSourceSettings {
-		t.Fatalf("serial = %q source = %q; the explicit setting is authoritative", config.Serial, config.SerialSource)
+			values := settings.Default()
+			values.Serial = tc.settingSerial
+			values.DeviceID = tc.settingID
+			config, warnings, err := settings.Build(values, fallback)
+			if err != nil {
+				t.Fatalf("build: %v", err)
+			}
+			if config.Serial != tc.wantSerial || config.SerialSource != tc.wantSource {
+				t.Fatalf("serial = %q source = %q, want %q / %q", config.Serial, config.SerialSource, tc.wantSerial, tc.wantSource)
+			}
+			if config.DeviceID != tc.wantDeviceID {
+				t.Fatalf("device id = %q, want %q", config.DeviceID, tc.wantDeviceID)
+			}
+			if tc.wantWarnSubstr != "" {
+				if !strings.Contains(strings.Join(warnings, "\n"), tc.wantWarnSubstr) {
+					t.Fatalf("warnings = %v, want %q", warnings, tc.wantWarnSubstr)
+				}
+			} else if len(warnings) != 0 {
+				t.Fatalf("warnings = %v, want none", warnings)
+			}
+		})
 	}
 }
 

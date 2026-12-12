@@ -90,53 +90,21 @@ func TestHeaderLookupIsCaseInsensitive(t *testing.T) {
 	}
 }
 
-func TestFoldedHeaderIsRejected(t *testing.T) {
-	raw := "SET_PARAMETER rtsp://host/1 RTSP/1.0\r\n" +
-		"X-Folded: one\r\n" +
-		" two\r\n" +
-		"\r\n"
-	_, err := ReadRequest(bufio.NewReader(strings.NewReader(raw)))
-	if err == nil {
-		t.Fatal("folded header accepted, want error")
+func TestKeys(t *testing.T) {
+	transport := Keys("RTP/AVP/TCP;unicast;interleaved=0-1;mode=record")
+	if transport["interleaved"] != "0-1" || transport["mode"] != "record" {
+		t.Fatalf("transport keys = %v", transport)
 	}
-}
-
-func TestRequestLineMustHaveThreeTokens(t *testing.T) {
-	for _, raw := range []string{
-		"OPTIONS\r\n\r\n",
-		"OPTIONS *\r\n\r\n",
-		"OPTIONS * RTSP/1.0 extra\r\n\r\n",
-	} {
-		if _, err := ReadRequest(bufio.NewReader(strings.NewReader(raw))); err == nil {
-			t.Fatalf("request line %q accepted, want error", raw)
-		}
-	}
-}
-
-func TestKeysTransport(t *testing.T) {
-	keys := Keys("RTP/AVP/TCP;unicast;interleaved=0-1;mode=record")
-	if keys["interleaved"] != "0-1" {
-		t.Fatalf("interleaved = %q", keys["interleaved"])
-	}
-	if keys["mode"] != "record" {
-		t.Fatalf("mode = %q", keys["mode"])
-	}
-	if value, ok := keys["unicast"]; !ok || value != "" {
+	if value, ok := transport["unicast"]; !ok || value != "" {
 		t.Fatalf("unicast = %q, present = %v", value, ok)
 	}
-}
-
-func TestKeysRTPInfo(t *testing.T) {
-	keys := Keys("seq=1234;rtptime=5678")
-	if keys["seq"] != "1234" || keys["rtptime"] != "5678" {
-		t.Fatalf("keys = %v", keys)
+	rtpInfo := Keys("seq=1234;rtptime=5678")
+	if rtpInfo["seq"] != "1234" || rtpInfo["rtptime"] != "5678" {
+		t.Fatalf("rtpInfo keys = %v", rtpInfo)
 	}
 	quoted := Keys(`mode="record";latency: 100`)
-	if quoted["mode"] != "record" {
-		t.Fatalf("quoted mode = %q", quoted["mode"])
-	}
-	if quoted["latency"] != "100" {
-		t.Fatalf("latency = %q", quoted["latency"])
+	if quoted["mode"] != "record" || quoted["latency"] != "100" {
+		t.Fatalf("quoted keys = %v", quoted)
 	}
 }
 
@@ -151,51 +119,38 @@ func TestMissingCSeq(t *testing.T) {
 	}
 }
 
-func TestOversizedBodyIsRejected(t *testing.T) {
-	raw := "ANNOUNCE rtsp://host/1 RTSP/1.0\r\n" +
-		"CSeq: 1\r\n" +
-		"Content-Length: " + strconv.Itoa(maxBody+1) + "\r\n" +
-		"\r\n"
-	if _, err := ReadRequest(bufio.NewReader(strings.NewReader(raw))); err == nil {
-		t.Fatal("oversized body accepted, want error")
-	}
-}
-
-func TestInvalidContentLengthIsRejected(t *testing.T) {
-	for _, value := range []string{"-1", "abc", "1.5"} {
-		raw := "ANNOUNCE rtsp://host/1 RTSP/1.0\r\nCSeq: 1\r\nContent-Length: " + value + "\r\n\r\n"
-		if _, err := ReadRequest(bufio.NewReader(strings.NewReader(raw))); err == nil {
-			t.Fatalf("Content-Length %q accepted, want error", value)
-		}
-	}
-}
-
-func TestOversizedHeaderLineIsRejected(t *testing.T) {
-	raw := "SET_PARAMETER rtsp://host/1 RTSP/1.0\r\n" +
-		"X-Big: " + strings.Repeat("a", maxHeaderLine) + "\r\n\r\n"
-	if _, err := ReadRequest(bufio.NewReader(strings.NewReader(raw))); err == nil {
-		t.Fatal("oversized header line accepted, want error")
-	}
-}
-
-func TestTooManyHeadersIsRejected(t *testing.T) {
-	var b strings.Builder
-	b.WriteString("SET_PARAMETER rtsp://host/1 RTSP/1.0\r\n")
+func TestReadRequestRejectsInvalid(t *testing.T) {
+	var tooMany strings.Builder
+	tooMany.WriteString("SET_PARAMETER rtsp://host/1 RTSP/1.0\r\n")
 	for i := range maxHeaders + 1 {
-		b.WriteString("X-Header-")
-		b.WriteString(strconv.Itoa(i))
-		b.WriteString(": value\r\n")
+		tooMany.WriteString("X-Header-")
+		tooMany.WriteString(strconv.Itoa(i))
+		tooMany.WriteString(": value\r\n")
 	}
-	b.WriteString("\r\n")
-	if _, err := ReadRequest(bufio.NewReader(strings.NewReader(b.String()))); err == nil {
-		t.Fatal("more than 64 headers accepted, want error")
-	}
-}
+	tooMany.WriteString("\r\n")
 
-func TestMalformedHeaderIsRejected(t *testing.T) {
-	raw := "SET_PARAMETER rtsp://host/1 RTSP/1.0\r\nNoColonHere\r\n\r\n"
-	if _, err := ReadRequest(bufio.NewReader(strings.NewReader(raw))); err == nil {
-		t.Fatal("malformed header accepted, want error")
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{"folded header", "SET_PARAMETER rtsp://host/1 RTSP/1.0\r\nX-Folded: one\r\n two\r\n\r\n"},
+		{"one-token request line", "OPTIONS\r\n\r\n"},
+		{"two-token request line", "OPTIONS *\r\n\r\n"},
+		{"four-token request line", "OPTIONS * RTSP/1.0 extra\r\n\r\n"},
+		{"oversized body", "ANNOUNCE rtsp://host/1 RTSP/1.0\r\nCSeq: 1\r\nContent-Length: " + strconv.Itoa(maxBody+1) + "\r\n\r\n"},
+		{"negative content-length", "ANNOUNCE rtsp://host/1 RTSP/1.0\r\nCSeq: 1\r\nContent-Length: -1\r\n\r\n"},
+		{"alpha content-length", "ANNOUNCE rtsp://host/1 RTSP/1.0\r\nCSeq: 1\r\nContent-Length: abc\r\n\r\n"},
+		{"float content-length", "ANNOUNCE rtsp://host/1 RTSP/1.0\r\nCSeq: 1\r\nContent-Length: 1.5\r\n\r\n"},
+		{"oversized header line", "SET_PARAMETER rtsp://host/1 RTSP/1.0\r\nX-Big: " + strings.Repeat("a", maxHeaderLine) + "\r\n\r\n"},
+		{"too many headers", tooMany.String()},
+		{"header without colon", "SET_PARAMETER rtsp://host/1 RTSP/1.0\r\nNoColonHere\r\n\r\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := ReadRequest(bufio.NewReader(strings.NewReader(tc.raw))); err == nil {
+				t.Fatalf("%s accepted, want error", tc.name)
+			}
+		})
 	}
 }
 
@@ -294,35 +249,12 @@ func TestResponseRoundTrip(t *testing.T) {
 	}
 }
 
-// TestResponseEmptyBodyCarriesZeroContentLength pins the reference-wire
-// framing: a reply with no body still states Content-Length: 0, as Apple
-// receivers and shairport-sync do.
-func TestResponseEmptyBodyCarriesZeroContentLength(t *testing.T) {
-	resp := NewResponse("8", 200, "")
-	var buf bytes.Buffer
-	if err := resp.Write(&buf); err != nil {
-		t.Fatalf("WriteTo: %v", err)
-	}
-	parsed, err := ReadRequest(bufio.NewReader(&buf))
-	if err != nil {
-		t.Fatalf("parsing serialised response: %v", err)
-	}
-	if got := parsed.Get("Content-Length"); got != "0" {
-		t.Fatalf("Content-Length = %q, want 0", got)
-	}
-	if len(parsed.Body) != 0 {
-		t.Fatalf("body = %q, want empty", parsed.Body)
-	}
-	if parsed.ContentLength() != 0 {
-		t.Fatalf("ContentLength = %d, want 0", parsed.ContentLength())
-	}
-}
-
 // TestResponsePipelinesHeaderOnlyReplies parses two consecutive header-only
 // replies from one stream, the shape a sender sees when it pipelines requests
 // on the control connection. A stale supplied Content-Length must be
-// normalised to the real body length, so the second reply still starts where
-// the first one ends.
+// normalised to the real body length (0), and an empty reply with no supplied
+// header still states Content-Length: 0, so the second reply starts where the
+// first one ends.
 func TestResponsePipelinesHeaderOnlyReplies(t *testing.T) {
 	first := NewResponse("1", 200, "")
 	first.Add("Content-Length", "999") // stale value for an empty body
@@ -347,6 +279,9 @@ func TestResponsePipelinesHeaderOnlyReplies(t *testing.T) {
 		}
 		if got := parsed.Get("Content-Length"); got != "0" {
 			t.Fatalf("CSeq %s: Content-Length = %q, want 0", want, got)
+		}
+		if parsed.ContentLength() != 0 {
+			t.Fatalf("CSeq %s: ContentLength = %d, want 0", want, parsed.ContentLength())
 		}
 		if len(parsed.Body) != 0 {
 			t.Fatalf("CSeq %s: body = %q, want empty", want, parsed.Body)

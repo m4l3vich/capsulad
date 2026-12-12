@@ -83,33 +83,26 @@ async function commandResult(start, wifiResult) {
   }
 }
 
-test('scanWifi resolves to the WifiView so scan results reach the page', async () => {
-  const view = await commandResult(() => scanWifi(), {
+test('Wi-Fi commands unwrap the nested WifiView', async () => {
+  const scanned = await commandResult(() => scanWifi(), {
     message: 'scan complete',
     wifi: wifiView
   })
+  assert.equal(scanned.revision, wifiView.revision)
+  assert.equal(scanned.ssid, 'home-net')
+  assert.equal(scanned.scanResults?.length, 2, 'scan results survived unwrapping')
+  assert.equal(scanned.scanResults[1].ssid, 'neighbour')
 
-  assert.equal(view.revision, wifiView.revision)
-  assert.equal(view.ssid, 'home-net')
-  assert.equal(view.scanResults?.length, 2, 'scan results survived unwrapping')
-  assert.equal(view.scanResults[1].ssid, 'neighbour')
-})
-
-test('connectWifi resolves to the WifiView', async () => {
-  const view = await commandResult(() =>
+  const connected = await commandResult(() =>
     connectWifi({ ssid: 'home-net', passphrase: 'secret', security: 'wpa2' })
   )
+  assert.equal(connected.revision, wifiView.revision)
+  assert.equal(connected.state, 'connected')
+  assert.equal(connected.knownNetworks?.[0].ssid, 'home-net')
 
-  assert.equal(view.revision, wifiView.revision)
-  assert.equal(view.state, 'connected')
-  assert.equal(view.knownNetworks?.[0].ssid, 'home-net')
-})
-
-test('forgetWifi resolves to the WifiView', async () => {
-  const view = await commandResult(() => forgetWifi('home-net'))
-
-  assert.equal(view.revision, wifiView.revision)
-  assert.equal(view.knownNetworks?.[0].ssid, 'home-net')
+  const forgotten = await commandResult(() => forgetWifi('home-net'))
+  assert.equal(forgotten.revision, wifiView.revision)
+  assert.equal(forgotten.knownNetworks?.[0].ssid, 'home-net')
 })
 
 test('a command result without a WifiView is a protocol violation', async () => {

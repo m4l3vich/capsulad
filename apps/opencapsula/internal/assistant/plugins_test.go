@@ -380,29 +380,6 @@ func TestTakeCancelImmediatelyFencesPlugin(t *testing.T) {
 	}
 }
 
-func TestTerminalFailureImmediatelyFencesPlugin(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	tr := &turn{
-		ctx: ctx, id: "local", started: true,
-		session: &session{log: log.New(io.Discard, "", 0)},
-	}
-	wireCtx, err := tr.pluginContext("local")
-	if err != nil {
-		t.Fatal(err)
-	}
-	tr.fail("microphone stream ended")
-	if wireCtx.Err() == nil {
-		t.Fatal("terminal failure did not cancel the plugin context immediately")
-	}
-	if ctx.Err() != nil {
-		t.Fatal("terminal failure cancelled the parent needed for the error cue")
-	}
-	if _, err := tr.pluginContext("local"); err == nil {
-		t.Fatal("failed turn admitted a new plugin command")
-	}
-}
-
 type fakeAppCallClient struct {
 	descriptors [][]byte
 	targetApp   string
@@ -472,8 +449,9 @@ func TestAppsCallBindsObservedRunAndUsesFreshDescriptorPool(t *testing.T) {
 
 	s := &session{a: &Assistant{env: capsulad.Env{RunID: "self", AppID: "self.app"}}}
 	caller := appsCallFake("run_a")
+	const rawArgs = `{"query":"x","value":9007199254740993}`
 	for i := 0; i < 2; i++ {
-		data, err := s.callApplication(context.Background(), caller, appsCallCommand("run_a", "Get", `{"query":"x"}`))
+		data, err := s.callApplication(context.Background(), caller, appsCallCommand("run_a", "Get", rawArgs))
 		if err != nil {
 			t.Fatalf("call %d: %v", i, err)
 		}
@@ -498,24 +476,9 @@ func TestAppsCallBindsObservedRunAndUsesFreshDescriptorPool(t *testing.T) {
 		if client.targetApp != "a" || client.targetRun != "run_a" || client.service != "org.example.v1.Service" || client.method != "Get" {
 			t.Fatalf("call %d target = %+v", i, client)
 		}
-		if request, ok := client.request.(json.RawMessage); !ok || string(request) != `{"query":"x"}` {
-			t.Fatalf("call %d request = %+v", i, client.request)
+		if request, ok := client.request.(json.RawMessage); !ok || string(request) != rawArgs {
+			t.Fatalf("call %d request = %+v, want %s", i, client.request, rawArgs)
 		}
-	}
-}
-
-func TestAppsCallPreservesIntegerPrecision(t *testing.T) {
-	client := &fakeAppCallClient{}
-	old := dialAppCall
-	dialAppCall = func(context.Context, capsulad.Env) (appCallClient, error) { return client, nil }
-	defer func() { dialAppCall = old }()
-	s := &session{a: &Assistant{}}
-	const args = `{"value":9007199254740993}`
-	if _, err := s.callApplication(context.Background(), appsCallFake("run_a"), appsCallCommand("run_a", "Get", args)); err != nil {
-		t.Fatal(err)
-	}
-	if got, ok := client.request.(json.RawMessage); !ok || string(got) != args {
-		t.Fatalf("request = %s, want %s", got, args)
 	}
 }
 

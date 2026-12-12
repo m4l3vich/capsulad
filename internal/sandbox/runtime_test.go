@@ -254,40 +254,19 @@ func TestCommandCarriesDeviceSerialInNamespaceAndHostModes(t *testing.T) {
 			}
 		})
 	}
-}
-
-// The in-namespace helper receives its environment through the spec payload,
-// not the helper's own process environment; verify the serial is in it so the
-// pid-1 exec inherits the same launch environment.
-func TestSpecJSONCarriesDeviceSerial(t *testing.T) {
-	l, m := nativeApp(t)
-	l.cfg.DeviceSerial = "11bfcbc5d63d55fc"
-	l.cfg.SandboxRoot = t.TempDir()
-	l.setMode("namespaces", "test")
-
-	raw, err := l.specJSON(m.Dir, "/app/app", nil, "run1", m.ID, "namespaces", l.env(), "")
-	if err != nil {
-		t.Fatalf("spec: %v", err)
-	}
-	var spec execSpec
-	if err := json.Unmarshal([]byte(raw), &spec); err != nil {
-		t.Fatalf("decode spec: %v", err)
-	}
-	if !containsEnv(spec.Env, "CAPSULAD_DEVICE_SERIAL=11bfcbc5d63d55fc") {
-		t.Fatalf("helper spec env lacks the device serial: %v", spec.Env)
-	}
-}
-
-func TestCommandOmitsUnknownDeviceSerial(t *testing.T) {
-	l, m := nativeApp(t)
-	l.cfg.DeviceSerial = " \t "
-	cmd, err := l.Command(m, m.Dir, "run1", m.ID)
-	if err != nil {
-		t.Fatalf("command: %v", err)
-	}
-	if containsEnv(cmd.Env, "CAPSULAD_DEVICE_SERIAL=") {
-		t.Fatalf("unknown device serial must be omitted: %v", cmd.Env)
-	}
+	t.Run("omits blank", func(t *testing.T) {
+		l, m := nativeApp(t)
+		l.cfg.DeviceSerial = " \t "
+		cmd, err := l.Command(m, m.Dir, "run1", m.ID)
+		if err != nil {
+			t.Fatalf("command: %v", err)
+		}
+		for _, entry := range cmd.Env {
+			if strings.HasPrefix(entry, "CAPSULAD_DEVICE_SERIAL=") {
+				t.Fatalf("unknown device serial must be omitted: %v", cmd.Env)
+			}
+		}
+	})
 }
 
 func containsEnv(env []string, want string) bool {

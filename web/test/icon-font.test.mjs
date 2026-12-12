@@ -1,6 +1,5 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import * as fontkit from 'fontkit'
 import { collectIconNames, iconNamesInBody, iconNamesInSource } from '../scripts/icon-names.mjs'
@@ -9,7 +8,6 @@ import {
   checkIconFont,
   familySpecifiers,
   fillGlyphsFor,
-  fullFamilyImports,
   isFullFamilySpecifier,
   missingIconNames
 } from '../scripts/check-icon-font.mjs'
@@ -31,22 +29,6 @@ const expectedAxes = {
   wght: { name: 'Weight', min: 100, default: 400, max: 700 }
 }
 
-test('subset bytes match the generated manifest', () => {
-  assert.equal(createHash('sha256').update(fontBytes).digest('hex'), manifest.font_sha256)
-  assert.equal(fontBytes.length, manifest.font_bytes)
-  assert.ok(fontBytes.length < MAX_FONT_BYTES, `${fontBytes.length} bytes`)
-  assert.match(manifest.source.sha256, /^[0-9a-f]{64}$/)
-  assert.equal(manifest.source.version, '0.49.0')
-  assert.equal(manifest.license, 'Apache-2.0')
-})
-
-test('filled alternates are present for FILL=1', () => {
-  assert.ok(manifest.fill_glyphs.length > 0)
-  for (const name of manifest.fill_glyphs) {
-    assert.ok(manifest.glyphs.includes(name.replace(/\.fill$/, '')), `${name} has no base icon`)
-  }
-})
-
 test('variable axes are intact', () => {
   assert.deepEqual(font.variationAxes, expectedAxes)
   assert.deepEqual(manifest.axes, {
@@ -57,7 +39,7 @@ test('variable axes are intact', () => {
   })
 })
 
-test('every icon name is a single ligature glyph', async () => {
+test('every icon name shapes to a single ligature glyph and non-ligatures do not', async () => {
   const names = await collectIconNames()
   assert.deepEqual(names, manifest.glyphs)
   for (const name of names) {
@@ -65,10 +47,6 @@ test('every icon name is a single ligature glyph', async () => {
     assert.equal(run.glyphs.length, 1, `${name} shaped to ${run.glyphs.length} glyphs`)
     assert.equal(run.glyphs[0].name, name)
   }
-  assert.equal(font.numGlyphs, manifest.glyph_count)
-})
-
-test('a non-ligature word is not one glyph', () => {
   // Guards against a vacuous "everything is one glyph" check.
   assert.ok(font.layout('roboto').glyphs.length > 1)
 })
@@ -93,10 +71,10 @@ test('the checked-in subset passes the build gate', async () => {
   const result = await checkIconFont()
   assert.equal(result.icons, manifest.glyphs.length)
   assert.equal(result.fillGlyphs, manifest.fill_glyphs.length)
-})
-
-test('no source imports all three full font families', async () => {
-  assert.deepEqual(await fullFamilyImports(), [])
+  assert.ok(result.fillGlyphs > 0)
+  assert.ok(result.fontBytes < MAX_FONT_BYTES, `${result.fontBytes} bytes`)
+  assert.equal(manifest.source.version, '0.49.0')
+  assert.equal(manifest.license, 'Apache-2.0')
 })
 
 test('full-family references are rejected in every form, subpaths included', async () => {

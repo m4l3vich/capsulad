@@ -80,6 +80,26 @@ func TestClockAddAndDeleteAlarmThroughSettings(t *testing.T) {
 		t.Fatalf("stale add code = %v", status.Code(err))
 	}
 
+	// Stop/start reloads unchanged settings, and older queued revisions are ignored.
+	app.stop()
+	app.start()
+	waitFor(t, 5*time.Second, "clock restarted with settings", func() bool {
+		app.mu.Lock()
+		defer app.mu.Unlock()
+		return app.running && app.settingsLoaded
+	})
+	reloaded := app.listAlarms().GetAlarms()
+	if len(reloaded) != 1 || reloaded[0].GetSchedule() != "0 7 * * 1,3,5" || reloaded[0].GetNextTriggerUnixMs() == 0 {
+		t.Fatalf("alarms after restart = %+v", reloaded)
+	}
+	app.mu.Lock()
+	curRev := app.settingsRevision
+	app.mu.Unlock()
+	app.applySettings(curRev-1, []settings.AppSettingView{{Key: "alarms", Value: `"0 9 * * *"`}})
+	if got := app.listAlarms().GetAlarms(); len(got) != 1 || got[0].GetSchedule() != "0 7 * * 1,3,5" {
+		t.Fatalf("older clock snapshot was applied: %+v", got)
+	}
+
 	if _, err := app.deleteAlarm(context.Background(), "0 7 * * 1,3,5", 0); err != nil {
 		t.Fatalf("delete alarm: %v", err)
 	}
@@ -168,53 +188,12 @@ func TestRingUpdateSettingsValidatesAndPreservesUnrelatedFields(t *testing.T) {
 	if got := app.settingsSnapshot().GetValues().GetPalette(); got != "#FF0000" {
 		t.Fatalf("palette after rejected updates = %q", got)
 	}
-}
 
-func TestClockStopStartReloadsUnchangedSettings(t *testing.T) {
-	d := startEmptyDaemon(t, shortTempDir(t))
-	app := d.builtins.clock
-	waitFor(t, 5*time.Second, "clock running", func() bool {
-		app.mu.Lock()
-		defer app.mu.Unlock()
-		return app.running && app.settingsLoaded
-	})
-	if _, err := app.addAlarm(context.Background(), "0 7 * * *", "", "", false, false, 0); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, 2*time.Second, "alarm visible", func() bool {
-		return len(app.listAlarms().GetAlarms()) == 1
-	})
-	app.stop()
-	app.start()
-	waitFor(t, 5*time.Second, "clock restarted with settings", func() bool {
-		app.mu.Lock()
-		defer app.mu.Unlock()
-		return app.running && app.settingsLoaded
-	})
-	alarms := app.listAlarms().GetAlarms()
-	if len(alarms) != 1 || alarms[0].GetSchedule() != "0 7 * * *" || alarms[0].GetNextTriggerUnixMs() == 0 {
-		t.Fatalf("alarms after restart = %+v", alarms)
-	}
-}
-
-func TestRingStopStartReloadsUnchangedSettings(t *testing.T) {
-	d := startEmptyDaemon(t, shortTempDir(t))
-	app := d.builtins.ring
-	waitFor(t, 5*time.Second, "ring running", func() bool {
-		app.mu.Lock()
-		defer app.mu.Unlock()
-		return app.running && app.settingsLoaded
-	})
-	rev, err := d.appCfg.Revision(ringAppID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := app.updateSettings(context.Background(), &ringv1.UpdateSettingsRequest{
-		ExpectedRevision: rev,
-		Values:           &ringv1.RingSettings{Effect: "static"},
-		UpdateFields:     []string{"effect"},
-	}); err != nil {
-		t.Fatal(err)
+	// An older queued watcher snapshot must not undo the update, and stop/start
+	// reloads the persisted static effect cleanly.
+	app.applySettings(storeRev, []settings.AppSettingView{{Key: "effect", Value: `"breathe"`}})
+	if got := app.stateSnapshot().GetEffect(); got != "static" {
+		t.Fatalf("older queued snapshot overwrote the newer revision: %q", got)
 	}
 	app.stop()
 	app.start()
@@ -332,55 +311,6 @@ func TestClockWatchIsQuietWhenNothingChanged(t *testing.T) {
 	case <-ch:
 		t.Fatal("unchanged state emitted a redundant snapshot")
 	case <-time.After(50 * time.Millisecond):
-	}
-}
-
-func TestRingIgnoresOlderQueuedSettingsSnapshot(t *testing.T) {
-	d := startEmptyDaemon(t, shortTempDir(t))
-	app := d.builtins.ring
-	waitFor(t, 5*time.Second, "ring running", func() bool {
-		app.mu.Lock()
-		defer app.mu.Unlock()
-		return app.running && app.settingsLoaded
-	})
-	rev, err := d.appCfg.Revision(ringAppID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := app.updateSettings(context.Background(), &ringv1.UpdateSettingsRequest{
-		ExpectedRevision: rev,
-		Values:           &ringv1.RingSettings{Effect: "static"},
-		UpdateFields:     []string{"effect"},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if got := app.stateSnapshot().GetEffect(); got != "static" {
-		t.Fatalf("effect after synchronous update = %q", got)
-	}
-	// A watcher snapshot from before the update must not undo it.
-	app.applySettings(rev, []settings.AppSettingView{{Key: "effect", Value: `"breathe"`}})
-	if got := app.stateSnapshot().GetEffect(); got != "static" {
-		t.Fatalf("older queued snapshot overwrote the newer revision: %q", got)
-	}
-}
-
-func TestClockIgnoresOlderQueuedSettingsSnapshot(t *testing.T) {
-	d := startEmptyDaemon(t, shortTempDir(t))
-	app := d.builtins.clock
-	waitFor(t, 5*time.Second, "clock running", func() bool {
-		app.mu.Lock()
-		defer app.mu.Unlock()
-		return app.running && app.settingsLoaded
-	})
-	newer := []settings.AppSettingView{{Key: "alarms", Value: `"0 7 * * *"`}}
-	app.mu.Lock()
-	rev := app.settingsRevision
-	app.mu.Unlock()
-	app.applySettings(rev+1, newer)
-	app.applySettings(rev, []settings.AppSettingView{{Key: "alarms", Value: `"0 9 * * *"`}})
-	got := app.listAlarms().GetAlarms()
-	if len(got) != 1 || got[0].GetSchedule() != "0 7 * * *" {
-		t.Fatalf("older clock snapshot was applied: %+v", got)
 	}
 }
 
