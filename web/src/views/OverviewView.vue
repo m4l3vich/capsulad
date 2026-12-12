@@ -24,6 +24,9 @@ const { data, error, loading, refresh } = useTopic('overview')
 // const loading = true
 // const refresh = () => { }
 const busy = ref('')
+// Transport commands and app lifecycle operations have independent pending
+// gates so neither one disables or rejects the other's controls.
+const mediaBusy = ref('')
 const selectedApp = ref('')
 const discoverable = ref(false)
 const incoming = ref(false)
@@ -100,13 +103,13 @@ watch(busy, (value) => {
   if (!value) syncBluetoothPolicy()
 })
 
-async function run(key, command, message) {
-  if (busy.value) return false
+async function run(key, command, message, pending = busy) {
+  if (pending.value) return false
   if (liveState.value !== 'open') {
     notify.error(t('overview.speakerNotConnected'))
     return false
   }
-  busy.value = key
+  pending.value = key
   try {
     await socket.request(command)
     if (message) notify.success(message)
@@ -115,7 +118,7 @@ async function run(key, command, message) {
     notify.error(err?.message || t('overview.deviceRejected'))
     return false
   } finally {
-    busy.value = ''
+    pending.value = ''
   }
 }
 
@@ -503,7 +506,7 @@ async function mediaAction(provider, player, action) {
     media: {
       kind: provider.kind, appId: provider.appId, playerId: player.playerId, action: media[action]
     }
-  })
+  }, undefined, mediaBusy)
   // Media transitions are asynchronous on the provider; one explicit resync
   // shows the accepted state without polling.
   if (ok) await refresh()
@@ -618,7 +621,7 @@ function trackTime(ms) {
                     v-if="showPlay(player) && !showPause(player)"
                     type="button"
                     class="btn btn-primary btn-xs"
-                    :disabled="!!busy || liveState !== 'open'"
+                    :disabled="!!mediaBusy || liveState !== 'open'"
                     @click="mediaAction(activeProvider, player, 'play')"
                   >
                     <Icon size="20px">play_arrow</Icon>
@@ -627,7 +630,7 @@ function trackTime(ms) {
                     v-if="showPause(player)"
                     type="button"
                     class="btn btn-primary btn-xs"
-                    :disabled="!!busy || liveState !== 'open'"
+                    :disabled="!!mediaBusy || liveState !== 'open'"
                     @click="mediaAction(activeProvider, player, 'pause')"
                   >
                     <Icon size="20px">pause</Icon>
@@ -640,7 +643,7 @@ function trackTime(ms) {
                   <button
                     type="button"
                     class="btn btn-ghost btn-xs"
-                    :disabled="!!busy || liveState !== 'open' || !supports(player, 'SKIP_PREVIOUS')"
+                    :disabled="!!mediaBusy || liveState !== 'open' || !supports(player, 'SKIP_PREVIOUS')"
                     @click="mediaAction(activeProvider, player, 'previous')"
                   >
                     <Icon size="20px">skip_previous</Icon>
@@ -648,7 +651,7 @@ function trackTime(ms) {
                   <button
                     type="button"
                     class="btn btn-ghost btn-xs"
-                    :disabled="!!busy || liveState !== 'open' || !supports(player, 'SKIP_NEXT')"
+                    :disabled="!!mediaBusy || liveState !== 'open' || !supports(player, 'SKIP_NEXT')"
                     @click="mediaAction(activeProvider, player, 'next')"
                   >
                     <Icon size="20px">skip_next</Icon>

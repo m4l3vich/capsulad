@@ -494,6 +494,10 @@ feedback.
   exist only for READY providers, and a failed listing keeps the existing feeds rather than
   tearing down a working projection; position ticks and a hidden player's metadata change are not
   overview changes, so no timer polls a stopped app.
+  Sending Play, Pause, Previous or Next disables the media controls while the command is
+  pending. Launch and other app operations remain available and have their own pending state.
+  Each command clears its pending state when it succeeds or fails. A rejected command shows an
+  error, and disconnected controls become available again after reconnecting.
 - **Brightness.** Global brightness affects static frames too. Automatic mode retains the visible 5 %
   floor and discards stale cache entries when its mode changes; manual zero is explicit off. Ring
   frame deduplication keys on pixels **and** brightness, so a brightness-only change is still written.
