@@ -674,13 +674,13 @@ func (f *fakeSinkBluetooth) requestCount() int {
 // not wait on the production deadlines.
 func shortSessionWindows(t *testing.T) {
 	t.Helper()
-	verify, request, window, avrcp := btSessionVerifyDeadline, btSessionRequestDeadline, btRequestWindow, btAVRCPWindow
+	verify, request, sdp, avrcp := btSessionVerifyDeadline, btSessionRequestDeadline, btSDPDeadline, btAVRCPWindow
 	btSessionVerifyDeadline = 40 * time.Millisecond
 	btSessionRequestDeadline = 2 * time.Second
-	btRequestWindow = time.Minute
+	btSDPDeadline = 40 * time.Millisecond
 	btAVRCPWindow = 40 * time.Millisecond
 	t.Cleanup(func() {
-		btSessionVerifyDeadline, btSessionRequestDeadline, btRequestWindow, btAVRCPWindow = verify, request, window, avrcp
+		btSessionVerifyDeadline, btSessionRequestDeadline, btSDPDeadline, btAVRCPWindow = verify, request, sdp, avrcp
 	})
 }
 
@@ -892,6 +892,11 @@ func TestBTSessionGuardAllowsOneRequestPerConnection(t *testing.T) {
 	if guard.claimRequest(address, 1, now.Add(time.Second)) {
 		t.Fatal("a second request was admitted in the same connection")
 	}
+	// The budget is per actual connection, not per time window: a resync or
+	// any later verdict in the same generation must never renew it.
+	if guard.claimRequest(address, 1, now.Add(3*time.Hour)) {
+		t.Fatal("elapsed time renewed the same connection's request budget")
+	}
 	// A new connection is a new negotiation and may ask again immediately.
 	if !guard.claimRequest(address, 2, now.Add(2*time.Second)) {
 		t.Fatal("a new connection was refused its own request")
@@ -1070,6 +1075,7 @@ func TestBluetoothDaemonRequestedA2DPIsFollowedByOneAVRCPRequest(t *testing.T) {
 	bt := newFakeSinkBluetooth()
 	d := newBluetoothOrderingDaemon(t, bt)
 	shortSessionWindows(t)
+	d.setBluetoothNative(true)
 	bt.setSession(bluetooth.AudioLink{Address: sessionTestAddress, Connected: true, AudioSource: true})
 	var afterA2DP bool
 	bt.mu.Lock()
@@ -1115,6 +1121,7 @@ func TestBluetoothAVRCPAlreadyUpIsNotRequested(t *testing.T) {
 			bt := newFakeSinkBluetooth()
 			d := newBluetoothOrderingDaemon(t, bt)
 			shortSessionWindows(t)
+			d.setBluetoothNative(true)
 			link := a2dpOnly()
 			link.AVRCP, link.AVRCPControl = avrcp.AVRCP, avrcp.AVRCPControl
 			bt.setSession(link)
@@ -1134,6 +1141,7 @@ func TestBluetoothSourceA2DPWithoutAVRCPGetsOneDeferredRequest(t *testing.T) {
 	bt := newFakeSinkBluetooth()
 	d := newBluetoothOrderingDaemon(t, bt)
 	shortSessionWindows(t)
+	d.setBluetoothNative(true)
 	bt.setSession(a2dpOnly())
 	d.verifyBluetoothSession(context.Background(), sessionTestAddress, closedChannel(), newBTSessionGuard(), 2,
 		func() bool { return false })
@@ -1153,6 +1161,7 @@ func TestBluetoothAVRCPBusyWaitsForTheConnectInFlight(t *testing.T) {
 	bt := newFakeSinkBluetooth()
 	d := newBluetoothOrderingDaemon(t, bt)
 	shortSessionWindows(t)
+	d.setBluetoothNative(true)
 	bt.setSession(a2dpOnly())
 	bt.mu.Lock()
 	bt.avrcpHook = func(context.Context) error {
@@ -1180,6 +1189,7 @@ func TestBluetoothAVRCPFailureKeepsTheLinkAndAudio(t *testing.T) {
 	bt := newFakeSinkBluetooth()
 	d := newBluetoothOrderingDaemon(t, bt)
 	shortSessionWindows(t)
+	d.setBluetoothNative(true)
 	bt.setSession(a2dpOnly())
 	bt.mu.Lock()
 	bt.avrcpErr = errors.New("Connection refused")
@@ -1212,4 +1222,398 @@ func assertNoLog(t *testing.T, d *Daemon, fragment string) {
 			t.Fatalf("unexpected log line %q", e.Message)
 		}
 	}
+}
+
+// --- SDP and idle-transport wake-ups -----------------------------------------
+
+// A connected peer whose SDP has not completed is not an ACL-only verdict:
+// its empty UUID list means "not read yet". The verdict must wait and be woken
+// by the link event BlueZ publishes when ServicesResolved flips, even though
+// the projected media state does not change. An idle A2DP transport that then
+// appears is sufficient; playback need not start.
+func TestBluetoothSessionWaitsOutPendingSDPAndObservesIdleTransport(t *testing.T) {
+	bt := newFakeSinkBluetooth()
+	d := newBluetoothOrderingDaemon(t, bt)
+	shortSessionWindows(t)
+	bt.setSession(bluetooth.AudioLink{
+		Address: sessionTestAddress, Connected: true, ServicesPending: true,
+	})
+	bt.mu.Lock()
+	bt.sessionHook = func(call int) {
+		if call != 1 {
+			return
+		}
+		// SDP resolves without changing MediaState; the manager publishes only
+		// the link wake-up. The transport is configured idle.
+		go func() {
+			bt.setSession(bluetooth.AudioLink{
+				Address: sessionTestAddress, Connected: true, AudioSource: true,
+				A2DPState: "idle",
+			})
+			bt.Memory.SimulateLink(sessionTestAddress)
+		}()
+	}
+	bt.mu.Unlock()
+
+	d.verifyBluetoothSession(context.Background(), sessionTestAddress, closedChannel(),
+		newBTSessionGuard(), 1, func() bool { return true })
+	if got := bt.requestCount(); got != 0 {
+		t.Fatalf("A2DP requests = %d after the peer resolved its own idle transport, want none", got)
+	}
+	assertLog(t, d, "audio link for "+sessionTestAddress+" is A2DP")
+	assertNoLog(t, d, "without an A2DP transport")
+}
+
+// A peer that never resolves its SDP inside the window is not asked for
+// A2DP: an empty UUID list is not a non-audio verdict, and the profile request
+// would be made before the peer told BlueZ what it supports.
+func TestBluetoothSessionPendingSDPDoesNotRequestA2DP(t *testing.T) {
+	bt := newFakeSinkBluetooth()
+	d := newBluetoothOrderingDaemon(t, bt)
+	shortSessionWindows(t)
+	bt.setSession(bluetooth.AudioLink{
+		Address: sessionTestAddress, Connected: true, ServicesPending: true,
+	})
+	d.verifyBluetoothSession(context.Background(), sessionTestAddress, closedChannel(),
+		newBTSessionGuard(), 1, func() bool { return true })
+	if got := bt.requestCount(); got != 0 {
+		t.Fatalf("A2DP requests = %d while SDP was unresolved, want none", got)
+	}
+	assertLog(t, d, "still resolving its services")
+}
+
+// A first bond can finish SDP after the peer-first media window. Pending
+// services get their own budget; if discovery completes only after that, the
+// same connection's verdict is re-entered (rather than the source being
+// treated as non-audio or asked for A2DP while unresolved).
+func TestBluetoothSessionLateSDPBeyondPeerFirstWindow(t *testing.T) {
+	bt := newFakeSinkBluetooth()
+	d := newBluetoothOrderingDaemon(t, bt)
+	shortSessionWindows(t)
+	bt.setSession(bluetooth.AudioLink{
+		Address: sessionTestAddress, Connected: true, ServicesPending: true,
+	})
+
+	registry := newBTSessionRegistry()
+	generation, _ := registry.connect(sessionTestAddress)
+	run := &btSessionRun{}
+	registry.begin(sessionTestAddress, run)
+	guard := newBTSessionGuard()
+	// Discovery outlives the SDP budget: no verdict and no profile request.
+	awaitingDiscovery := d.verifyBluetoothSession(context.Background(), sessionTestAddress, closedChannel(),
+		guard, generation, func() bool { return registry.current(sessionTestAddress, generation) })
+	if !awaitingDiscovery {
+		t.Fatal("an unresolved link did not leave the verdict waiting for discovery")
+	}
+	if got := bt.requestCount() + bt.avrcpRequestCount(); got != 0 {
+		t.Fatalf("profile requests = %d while SDP exceeded its budget, want none", got)
+	}
+	assertLog(t, d, "discovery completion will re-enter this connection")
+
+	// Discovery completes between the verdict returning and its run being
+	// retired. Hand that event to the still-installed run instead of losing
+	// its only wakeup. An idle transport must count without any request.
+	bt.setSession(bluetooth.AudioLink{
+		Address: sessionTestAddress, Connected: true, AudioSource: true, A2DPState: "idle",
+	})
+	if !registry.noteServicesResolved(sessionTestAddress) || !registry.finish(sessionTestAddress, run, awaitingDiscovery) {
+		t.Fatal("discovery completing at the deadline did not resume the verdict")
+	}
+	awaitingDiscovery = d.verifyBluetoothSession(context.Background(), sessionTestAddress, closedChannel(),
+		guard, generation, func() bool { return registry.current(sessionTestAddress, generation) })
+	if registry.finish(sessionTestAddress, run, awaitingDiscovery) || registry.hasActive(sessionTestAddress) {
+		t.Fatal("the completed verdict kept discovery work active")
+	}
+	if got := bt.requestCount() + bt.avrcpRequestCount(); got != 0 {
+		t.Fatalf("profile requests = %d after late discovery with A2DP up, want none", got)
+	}
+	assertLog(t, d, "audio link for "+sessionTestAddress+" is A2DP")
+}
+
+// A watch resync must judge the live connection without granting another
+// attempt. The registry keeps the generation, and the guard refuses a second
+// request for it.
+func TestBluetoothResyncKeepsTheConnectionRequestBudget(t *testing.T) {
+	registry := newBTSessionRegistry()
+	generation, fresh := registry.connect(sessionTestAddress)
+	if !fresh || generation == 0 {
+		t.Fatalf("first connect = (%d, %v), want a fresh generation", generation, fresh)
+	}
+	guard := newBTSessionGuard()
+	now := time.Now()
+	if !guard.claimRequest(sessionTestAddress, generation, now) {
+		t.Fatal("the connection's first request was refused")
+	}
+	guard.finishRequest(sessionTestAddress, generation, now)
+
+	// A resync observes the same live connection; it must not advance it.
+	resynced, ok := registry.ensureConnected(sessionTestAddress)
+	if !ok || resynced != generation {
+		t.Fatalf("resync generation = (%d, %v), want (%d, true)", resynced, ok, generation)
+	}
+	if guard.claimRequest(sessionTestAddress, resynced, now.Add(time.Second)) {
+		t.Fatal("a resync renewed a peer's request budget")
+	}
+	// A duplicate connect event for the same live link is not a new connection
+	// either.
+	if duplicate, fresh := registry.connect(sessionTestAddress); fresh || duplicate != generation {
+		t.Fatalf("duplicate connect = (%d, %v), want (%d, false)", duplicate, fresh, generation)
+	}
+}
+
+// Only the discovery-completion link event may start a new verdict after the
+// SDP budget; player, transport and control link changes wake an existing one
+// and must not restart a full verdict.
+func TestBluetoothLinkEventReentryIsOnlyDiscoveryCompletion(t *testing.T) {
+	cases := []struct {
+		name string
+		ev   bluetooth.Event
+		want bool
+	}{
+		{"services-resolved", bluetooth.Event{Kind: bluetooth.EventLink, DeviceAddress: sessionTestAddress, Detail: bluetooth.LinkReasonServicesResolved}, true},
+		{"unrelated-link", bluetooth.Event{Kind: bluetooth.EventLink, DeviceAddress: sessionTestAddress}, false},
+		{"media", bluetooth.Event{Kind: bluetooth.EventMedia, DeviceAddress: sessionTestAddress, Detail: bluetooth.LinkReasonServicesResolved}, false},
+		{"no-address", bluetooth.Event{Kind: bluetooth.EventLink, Detail: bluetooth.LinkReasonServicesResolved}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := servicesResolvedLinkEvent(tc.ev); got != tc.want {
+				t.Fatalf("servicesResolvedLinkEvent(%+v) = %v, want %v", tc.ev, got, tc.want)
+			}
+		})
+	}
+}
+
+// An authoritative resync reconciles every current address, not just the
+// selected media source, and ends generations the manager no longer reports
+// connected even when their disconnect event was lost.
+func TestBluetoothResyncDropsMissingAddressesAndKeepsAllCurrent(t *testing.T) {
+	const otherAddress = "AA:BB:CC:DD:EE:02"
+	registry := newBTSessionRegistry()
+	generationA, _ := registry.connect(sessionTestAddress)
+	generationB, _ := registry.connect(otherAddress)
+
+	ctxB, cancelB := context.WithCancel(context.Background())
+	defer cancelB()
+	registry.begin(otherAddress, &btSessionRun{cancel: cancelB})
+
+	// B's disconnect was coalesced away; A is still connected. The resync's
+	// connected set, not the selected media snapshot, is authoritative.
+	cancels := registry.dropMissing(map[string]bool{sessionTestAddress: true})
+	if len(cancels) != 1 {
+		t.Fatalf("canceled runs = %d, want the missing address's one run", len(cancels))
+	}
+	for _, cancel := range cancels {
+		cancel()
+	}
+	if ctxB.Err() == nil {
+		t.Fatal("a missing address's verification was not canceled")
+	}
+	if registry.current(otherAddress, generationB) {
+		t.Fatal("a missing address kept a live generation")
+	}
+	if got, ok := registry.ensureConnected(sessionTestAddress); !ok || got != generationA {
+		t.Fatalf("current address generation = (%d, %v), want (%d, true)", got, ok, generationA)
+	}
+	// The current address was not present as an active run only because none
+	// was installed; the companion ownership test covers cancellation of an
+	// active verdict. Dropping the missing address must not require the
+	// selected media address to be the only one reconciled.
+}
+
+// Verification is owned per address and per actual connection: another
+// device's disconnect cancels only its own verdict, and a real reconnect of
+// the first peer advances its generation.
+func TestBluetoothVerificationOwnershipIsPerAddressAndConnection(t *testing.T) {
+	const otherAddress = "AA:BB:CC:DD:EE:02"
+	registry := newBTSessionRegistry()
+	generationA, _ := registry.connect(sessionTestAddress)
+	generationB, _ := registry.connect(otherAddress)
+
+	ctxA, cancelA := context.WithCancel(context.Background())
+	ctxB, cancelB := context.WithCancel(context.Background())
+	defer cancelA()
+	defer cancelB()
+	registry.begin(sessionTestAddress, &btSessionRun{cancel: cancelA})
+	registry.begin(otherAddress, &btSessionRun{cancel: cancelB})
+
+	// Another device leaving must not cancel this peer's pending verdict.
+	registry.disconnect(otherAddress)()
+	if ctxA.Err() != nil {
+		t.Fatal("another source's disconnect canceled this source's verification")
+	}
+	if ctxB.Err() == nil {
+		t.Fatal("the disconnected source's verification was not canceled")
+	}
+	if !registry.current(sessionTestAddress, generationA) {
+		t.Fatal("another source's disconnect invalidated this source's verdict")
+	}
+	if registry.current(otherAddress, generationB) {
+		t.Fatal("a disconnected source still had a live generation")
+	}
+
+	// A real disconnect then reconnect of the same peer advances its
+	// generation and cancels the old verdict; the old generation is no longer
+	// current.
+	if cancel := registry.disconnect(sessionTestAddress); cancel == nil {
+		t.Fatal("the disconnected source's verification was not canceled")
+	}
+	reconnected, fresh := registry.connect(sessionTestAddress)
+	if !fresh || reconnected <= generationA {
+		t.Fatalf("reconnect generation = (%d, %v), want a newer generation", reconnected, fresh)
+	}
+	if registry.current(sessionTestAddress, generationA) {
+		t.Fatal("the superseded connection generation is still current")
+	}
+	registry.cancelAll()
+}
+
+// --- AVRCP provisional state and fallback ownership --------------------------
+
+// MediaControl1.Connected means an AVCTP connect started, not that AVRCP is
+// up. A provisional control session that fails without producing a
+// MediaPlayer1 gets one deferred request; the request is never made while the
+// connect is still in flight.
+func TestBluetoothAVRCPProvisionalFailureGetsOneDeferredRequest(t *testing.T) {
+	bt := newFakeSinkBluetooth()
+	d := newBluetoothOrderingDaemon(t, bt)
+	shortSessionWindows(t)
+	d.setBluetoothNative(true)
+	provisional := a2dpOnly()
+	provisional.AVRCPControl = true
+	bt.setSession(provisional)
+	bt.mu.Lock()
+	bt.sessionHook = func(call int) {
+		if call != 4 {
+			return
+		}
+		go func() {
+			failed := a2dpOnly()
+			bt.setSession(failed)
+			bt.Memory.SimulateLink(sessionTestAddress)
+		}()
+	}
+	bt.mu.Unlock()
+
+	d.verifyBluetoothSession(context.Background(), sessionTestAddress, closedChannel(),
+		newBTSessionGuard(), 1, func() bool { return true })
+	if got := bt.avrcpRequestCount(); got != 1 {
+		t.Fatalf("AVRCP requests = %d after the provisional connect failed, want exactly one", got)
+	}
+	assertLog(t, d, "requesting its AVRCP profile")
+}
+
+func TestBluetoothAVRCPProvisionalStillConnectingIsNotRaced(t *testing.T) {
+	bt := newFakeSinkBluetooth()
+	d := newBluetoothOrderingDaemon(t, bt)
+	shortSessionWindows(t)
+	btSessionRequestDeadline = 80 * time.Millisecond
+	d.setBluetoothNative(true)
+	provisional := a2dpOnly()
+	provisional.AVRCPControl = true
+	bt.setSession(provisional)
+
+	d.verifyBluetoothSession(context.Background(), sessionTestAddress, closedChannel(),
+		newBTSessionGuard(), 1, func() bool { return true })
+	if got := bt.avrcpRequestCount(); got != 0 {
+		t.Fatalf("AVRCP requests = %d while the source still connects AVRCP, want none", got)
+	}
+	assertLog(t, d, "still connecting at the bound")
+}
+
+func TestBluetoothAVRCPProvisionalPlayerEndsTheWait(t *testing.T) {
+	bt := newFakeSinkBluetooth()
+	d := newBluetoothOrderingDaemon(t, bt)
+	shortSessionWindows(t)
+	d.setBluetoothNative(true)
+	provisional := a2dpOnly()
+	provisional.AVRCPControl = true
+	bt.setSession(provisional)
+	bt.mu.Lock()
+	bt.sessionHook = func(call int) {
+		if call != 4 {
+			return
+		}
+		go func() {
+			up := a2dpOnly()
+			up.AVRCP, up.AVRCPControl = true, true
+			bt.setSession(up)
+			bt.Memory.SimulateLink(sessionTestAddress)
+		}()
+	}
+	bt.mu.Unlock()
+
+	d.verifyBluetoothSession(context.Background(), sessionTestAddress, closedChannel(),
+		newBTSessionGuard(), 1, func() bool { return true })
+	if got := bt.avrcpRequestCount(); got != 0 {
+		t.Fatalf("AVRCP requests = %d after the source completed AVRCP itself, want none", got)
+	}
+	assertLog(t, d, "came up on the source's own connect")
+}
+
+// A locally timed-out A2DP ConnectProfile is not a failure verdict: bluetoothd
+// still owns the connect. The daemon observes the transport without issuing a
+// duplicate request.
+func TestBluetoothSessionLocalA2DPTimeoutIsOutcomeUnknown(t *testing.T) {
+	bt := newFakeSinkBluetooth()
+	d := newBluetoothOrderingDaemon(t, bt)
+	shortSessionWindows(t)
+	bt.setSession(bluetooth.AudioLink{Address: sessionTestAddress, Connected: true, AudioSource: true})
+	bt.mu.Lock()
+	bt.requestHook = func(context.Context) error {
+		go publishSession(bt, a2dpOnly(), "Phone")
+		return context.DeadlineExceeded
+	}
+	bt.mu.Unlock()
+
+	d.verifyBluetoothSession(context.Background(), sessionTestAddress, closedChannel(),
+		newBTSessionGuard(), 1, func() bool { return true })
+	if got := bt.requestCount(); got != 1 {
+		t.Fatalf("A2DP requests = %d after a local timeout, want exactly one (no duplicate)", got)
+	}
+	assertLog(t, d, "timed out locally, so its outcome is unknown")
+	assertLog(t, d, "audio link for "+sessionTestAddress+" is A2DP")
+	assertNoLog(t, d, "A2DP profile request for "+sessionTestAddress+" failed")
+}
+
+// A locally timed-out AVRCP request is likewise not a refusal: the daemon
+// waits for the connect's outcome and does not issue a duplicate.
+func TestBluetoothAVRCPLocalTimeoutIsOutcomeUnknown(t *testing.T) {
+	bt := newFakeSinkBluetooth()
+	d := newBluetoothOrderingDaemon(t, bt)
+	shortSessionWindows(t)
+	d.setBluetoothNative(true)
+	bt.setSession(a2dpOnly())
+	bt.mu.Lock()
+	bt.avrcpHook = func(context.Context) error {
+		up := a2dpOnly()
+		up.AVRCP, up.AVRCPControl = true, true
+		go publishSession(bt, up, "Phone (AVRCP)")
+		return context.DeadlineExceeded
+	}
+	bt.mu.Unlock()
+	d.verifyBluetoothSession(context.Background(), sessionTestAddress, closedChannel(),
+		newBTSessionGuard(), 1, func() bool { return true })
+	if got := bt.avrcpRequestCount(); got != 1 {
+		t.Fatalf("AVRCP requests = %d after a local timeout, want exactly one", got)
+	}
+	assertLog(t, d, "AVRCP for "+sessionTestAddress+": the request timed out locally")
+	assertNoLog(t, d, "AVRCP profile request for "+sessionTestAddress+" failed")
+}
+
+// In the PulseAudio owner mode ConnectAudio owns A2DP and AVRCP. Native AVRCP
+// recovery must not fire a second request behind it.
+func TestBluetoothNativeAVRCPRecoveryDoesNotRepeatPulseAudioConnectAudio(t *testing.T) {
+	bt := newFakeSinkBluetooth()
+	d := newBluetoothOrderingDaemon(t, bt)
+	shortSessionWindows(t)
+	d.setBluetoothNative(false)
+	bt.setSession(a2dpOnly())
+
+	d.verifyBluetoothSession(context.Background(), sessionTestAddress, closedChannel(),
+		newBTSessionGuard(), 1, func() bool { return true })
+	if got := bt.avrcpRequestCount(); got != 0 {
+		t.Fatalf("AVRCP requests = %d while PulseAudio owns the route, want none", got)
+	}
+	assertNoLog(t, d, "requesting its AVRCP profile")
 }

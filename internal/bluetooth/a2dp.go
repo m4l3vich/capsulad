@@ -506,6 +506,12 @@ type AudioLink struct {
 	// Advertised names the audio-relevant services the peer advertises, so a
 	// log names what the source could have brought up instead.
 	Advertised []string
+	// ServicesPending reports that BlueZ still reports Device1.ServicesResolved
+	// false: the peer's SDP has not completed, so an empty UUID list is not yet
+	// evidence that it is not an audio source. It is not a verdict; a session
+	// waiter must keep observing until BlueZ resolves the services or the peer
+	// leaves.
+	ServicesPending bool
 }
 
 // A2DP reports whether the source actually has an A2DP transport. It is the
@@ -515,6 +521,9 @@ func (l AudioLink) A2DP() bool { return l.A2DPState != "" }
 
 // ProfilesUp names the audio profiles this link observably has up.
 func (l AudioLink) ProfilesUp() []string {
+	if l.ServicesPending {
+		return []string{"services-unresolved"}
+	}
 	up := make([]string, 0, 2)
 	if l.A2DP() {
 		up = append(up, "a2dp")
@@ -534,9 +543,9 @@ func (l AudioLink) ProfilesUp() []string {
 }
 
 // Detail is the bounded status sentence for a connected source without an A2DP
-// transport, empty when the link is fine.
+// transport, empty when the link is fine or still being discovered.
 func (l AudioLink) Detail() string {
-	if !l.Connected || !l.AudioSource || l.A2DP() {
+	if !l.Connected || l.ServicesPending || !l.AudioSource || l.A2DP() {
 		return ""
 	}
 	return "audio link is not A2DP"
@@ -639,6 +648,13 @@ func audioLinkFrom(objs map[dbus.ObjectPath]map[string]map[string]dbus.Variant, 
 	}
 	props := objs[dev]["org.bluez.Device1"]
 	link.Connected = boolProp(props, "Connected")
+	// BlueZ sets ServicesResolved only after its SDP client has read the
+	// peer's service records. Until then the empty UUID list means "not read
+	// yet", not "no audio source"; treating it as one abandons the session
+	// verdict before the peer can advertise anything.
+	if _, ok := props["ServicesResolved"]; ok {
+		link.ServicesPending = !boolProp(props, "ServicesResolved")
+	}
 	link.AudioSource = audioSourceDevice(props)
 	link.Advertised = advertisedAudioServices(props)
 	if control, ok := objs[dev]["org.bluez.MediaControl1"]; ok && boolProp(control, "Connected") {
@@ -654,6 +670,100 @@ func audioLinkFrom(objs map[dbus.ObjectPath]map[string]map[string]dbus.Variant, 
 		link.AVRCP = true
 	}
 	return link
+}
+
+// connectedLinkSignatures is the observable link identity of every connected
+// device: SDP resolution, advertised UUIDs, the A2DP transport object (idle
+// included), MediaControl1 and the source's MediaPlayer1. Refresh compares it
+// with the previous read and publishes EventLink for a source whose signature
+// changed even when the projected MediaState did not, so a session waiter is
+// woken by SDP completion and by an idle transport appearing rather than only
+// by a usable-transport transition.
+func connectedLinkSignatures(objs map[dbus.ObjectPath]map[string]map[string]dbus.Variant) map[string]string {
+	out := map[string]string{}
+	for _, path := range devicePaths(objs) {
+		props := objs[path]["org.bluez.Device1"]
+		if !boolProp(props, "Connected") {
+			continue
+		}
+		address := strings.ToUpper(strings.TrimSpace(strProp(props, "Address")))
+		if address == "" {
+			continue
+		}
+		out[address] = linkSignature(objs, path, props)
+	}
+	return out
+}
+
+func linkSignature(objs map[dbus.ObjectPath]map[string]map[string]dbus.Variant, dev dbus.ObjectPath, props map[string]dbus.Variant) string {
+	resolved := "unknown"
+	if _, ok := props["ServicesResolved"]; ok {
+		if boolProp(props, "ServicesResolved") {
+			resolved = "1"
+		} else {
+			resolved = "0"
+		}
+	}
+	uuids := append([]string(nil), advertisedAudioServices(props)...)
+	sort.Strings(uuids)
+	control := "0"
+	if c, ok := objs[dev]["org.bluez.MediaControl1"]; ok && boolProp(c, "Connected") {
+		control = "1"
+	}
+	transport := ""
+	if path, _ := a2dpTransportFor(objs, dev); path != "" {
+		transport = string(path) + "|" + strProp(objs[path]["org.bluez.MediaTransport1"], "State")
+	}
+	player := findPlayerPath(objs, strProp(props, "Address"))
+	return fmt.Sprintf("resolved=%s uuids=%s control=%s transport=%s player=%s",
+		resolved, strings.Join(uuids, ","), control, transport, player)
+}
+
+// connectedServicesResolved maps each connected device that reports
+// Device1.ServicesResolved to its value. Absence from the map means BlueZ did
+// not publish the property, so no discovery transition can be inferred.
+func connectedServicesResolved(objs map[dbus.ObjectPath]map[string]map[string]dbus.Variant) map[string]bool {
+	out := map[string]bool{}
+	for _, path := range devicePaths(objs) {
+		props := objs[path]["org.bluez.Device1"]
+		if !boolProp(props, "Connected") {
+			continue
+		}
+		address := strings.ToUpper(strings.TrimSpace(strProp(props, "Address")))
+		if address == "" {
+			continue
+		}
+		if _, ok := props["ServicesResolved"]; ok {
+			out[address] = boolProp(props, "ServicesResolved")
+		}
+	}
+	return out
+}
+
+// servicesJustResolved reports the false-to-true discovery transition for one
+// address. A first observation of an already-resolved peer is not a transition;
+// only an observed unresolved state followed by resolved one is.
+func servicesJustResolved(prev, next map[string]bool, address string) bool {
+	resolved, ok := next[address]
+	if !ok || !resolved {
+		return false
+	}
+	was, known := prev[address]
+	return known && !was
+}
+
+// changedLinkSignatures names the connected sources whose signature differs
+// from the previous read. A source that disappeared is left to its disconnect
+// event; it is not a link wake-up.
+func changedLinkSignatures(prev, next map[string]string) []string {
+	changed := make([]string, 0, len(next))
+	for address, signature := range next {
+		if previous, ok := prev[address]; !ok || previous != signature {
+			changed = append(changed, address)
+		}
+	}
+	sort.Strings(changed)
+	return changed
 }
 
 // Session reports the audio link BlueZ currently has for one connected source.
@@ -700,15 +810,39 @@ func (b *BlueZ) requestProfile(ctx context.Context, address, profile, uuid strin
 	if err != nil {
 		return err
 	}
-	path := findDevicePath(objs, address)
-	if path == "" {
-		return fmt.Errorf("%w: unknown device %s", ErrNoSource, address)
+	path, err := profileRequestTarget(objs, address, uuid)
+	if err != nil {
+		return err
 	}
 	callCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	err = b.conn.Object(bluezService, path).CallWithContext(callCtx,
 		"org.bluez.Device1.ConnectProfile", 0, uuid).Err
 	return profileRequestError(profile, address, err)
+}
+
+// profileRequestTarget validates a profile request against the same fresh
+// object tree the request will use. A verdict may have been built from an
+// earlier read; a source that disconnected since then must not receive a
+// ConnectProfile on a stale target. AVRCP is requested only while that exact
+// peer still has an A2DP transport: the AVDTP channel is what keeps a refused
+// AVCTP connect from leaving the link with nothing open, so a transport that
+// vanished between the read and the request cancels the AVRCP request instead
+// of competing for the link.
+func profileRequestTarget(objs map[dbus.ObjectPath]map[string]map[string]dbus.Variant, address, uuid string) (dbus.ObjectPath, error) {
+	path := findDevicePath(objs, address)
+	if path == "" {
+		return "", fmt.Errorf("%w: unknown device %s", ErrNoSource, address)
+	}
+	if !boolProp(objs[path]["org.bluez.Device1"], "Connected") {
+		return "", fmt.Errorf("%w: %s is not connected", ErrNoSource, address)
+	}
+	if uuid == avrcpProfile {
+		if transport, _ := a2dpTransportFor(objs, path); transport == "" {
+			return "", fmt.Errorf("request the AVRCP profile of %s: %w: the A2DP transport is gone", address, ErrNoTransport)
+		}
+	}
+	return path, nil
 }
 
 // profileRequestError names the source in a failed profile request and marks

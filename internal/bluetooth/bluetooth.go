@@ -286,9 +286,8 @@ const (
 	EventConnected EventKind = iota + 1
 	EventDisconnected
 	EventMedia
-	// EventVolume reports an AVRCP absolute-volume change made on the source.
-	// It is emitted only when the level actually changes, so the framework
-	// mirroring it cannot loop back into another change.
+	// EventVolume wakes watchers to read the selected transport's latest
+	// VolumeState, either its initial baseline or a subsequent change.
 	EventVolume
 	// EventTransport reports a change of the usable A2DP transport: one that
 	// became usable (pending or active), or none usable any more (the source
@@ -316,11 +315,28 @@ const (
 	// the current snapshot so a watcher that only sees this event (under queue
 	// overflow) cannot read it as "no source".
 	EventVolumeUnavailable
+	// EventLink reports that a connected source's observable link objects
+	// changed without necessarily changing the projected media state: its SDP
+	// services resolved, its advertised audio services changed, or its A2DP
+	// transport object appeared, disappeared or changed state (idle included).
+	// It carries the address so a session verdict can re-read that source's
+	// AudioLink; it is a wake-up, not playback state, and it must not start a
+	// stream or count as a media transition. Detail is
+	// LinkReasonServicesResolved for the transition that completed discovery,
+	// so a consumer can re-enter a verdict only for that completion and not
+	// for unrelated link changes.
+	EventLink
 )
 
+// LinkReasonServicesResolved is EventLink.Detail for the transition in which a
+// connected peer's SDP services became resolved. It is the only link change
+// that may start a new session verdict after the discovery budget expired;
+// player, transport and control changes are wake-ups for an existing verdict.
+const LinkReasonServicesResolved = "services-resolved"
+
 // Event carries the state after a change. Media is set for EventMedia, on
-// connect/disconnect when a state is available, and on a volume or diagnostic
-// event for the displayed source. DeviceAddress/DeviceName identify the source
+// connect/disconnect when a state is available, and on a volume, link or
+// diagnostic event for the displayed source. DeviceAddress/DeviceName identify the source
 // for connect, disconnect and volume events; a volume event always belongs to
 // the displayed source, never a background phone.
 type Event struct {
@@ -328,8 +344,6 @@ type Event struct {
 	DeviceAddress string
 	DeviceName    string
 	Media         MediaState
-	// Volume is the AVRCP absolute volume (0..127) for EventVolume.
-	Volume uint16
 	// Detail is a short explanation for a diagnostic event
 	// (EventVolumeUnavailable). It is never playback state.
 	Detail string
@@ -340,6 +354,29 @@ type Event struct {
 	// object was removed.
 	TransportPath  string
 	TransportState string
+}
+
+// VolumeState is the last observed volume of the selected transport. An
+// initial value is a register snapshot, not a peer asking to change the master.
+// Revision increases across transports so watchers can recover from overflow
+// without reapplying a previously consumed observation.
+type VolumeState struct {
+	Revision  uint64
+	Baseline  uint64 // revision of the first observation on this transport
+	Level     uint16
+	Available bool
+}
+
+func (v *VolumeState) observe(level uint16) bool {
+	if v.Available && v.Level == level {
+		return false
+	}
+	v.Revision++
+	if !v.Available {
+		v.Baseline = v.Revision
+	}
+	v.Available, v.Level = true, level
+	return true
 }
 
 // watchEventBuffer is the per-subscriber queue depth. A watcher can fall behind
@@ -422,8 +459,9 @@ type Manager interface {
 	// the single gain stage, and the source's report of the write is filtered as
 	// an echo instead of being adopted as a source-side change.
 	SetTransportVolume(ctx context.Context, level float64) error
-	// TransportVolume reads the current AVRCP transport volume (0..127).
-	TransportVolume(ctx context.Context) (uint16, error)
+	// SourceVolume returns the cached volume observation for the selected
+	// source, not a raw register read. It does not perform I/O.
+	SourceVolume() VolumeState
 	// ConnectAudio asks a connected source to bring up its audio profiles
 	// (A2DP source, then AVRCP). Sources do not always do this on their own. A
 	// refusal because another connect is in flight wraps ErrProfileBusy.
@@ -442,8 +480,7 @@ type Memory struct {
 	status        Status
 	devices       []Device
 	media         MediaState
-	volume        uint16
-	hasVolume     bool
+	volume        VolumeState
 	writtenVolume uint16
 	wroteVolume   bool
 	revision      uint64
@@ -570,8 +607,8 @@ func (m *Memory) Unpair(_ context.Context, address string) error {
 			// the bond, so consumers see the same disconnect transition.
 			if m.media.DeviceAddress == address {
 				m.media = MediaState{}
+				m.volume.Available = false
 			}
-			m.hasVolume, m.volume = false, 0
 			m.revision++
 			m.media.Revision = m.revision
 			event = Event{Kind: EventDisconnected, DeviceAddress: address, DeviceName: name, Media: m.media}
@@ -599,19 +636,14 @@ func (m *Memory) SetTransportVolume(_ context.Context, level float64) error {
 	if level > 1 {
 		level = 1
 	}
-	m.volume = uint16(level*127 + 0.5)
-	m.hasVolume = true
-	m.writtenVolume, m.wroteVolume = m.volume, true
+	m.writtenVolume, m.wroteVolume = uint16(level*127+0.5), true
 	return nil
 }
 
-func (m *Memory) TransportVolume(context.Context) (uint16, error) {
+func (m *Memory) SourceVolume() VolumeState {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if !m.hasVolume {
-		return 0, ErrUnsupported
-	}
-	return m.volume, nil
+	return m.volume
 }
 
 func (m *Memory) Media(context.Context) (MediaState, error) {
@@ -753,8 +785,9 @@ func (m *Memory) SimulateConnect(dev Device, media MediaState) {
 	m.media = media
 	m.playlist = nil
 	m.track = 0
-	m.hasVolume = true
-	m.volume = 100
+	m.volume.Available = false
+	m.volume.observe(127)
+	m.wroteVolume = false
 	event := Event{Kind: EventConnected, DeviceAddress: dev.Address, DeviceName: dev.Name, Media: media}
 	m.mu.Unlock()
 	m.broadcast(event)
@@ -775,8 +808,18 @@ func (m *Memory) SimulateVolume(volume uint16) {
 		volume = 127
 	}
 	m.mu.Lock()
-	m.volume, m.hasVolume = volume, true
-	event := Event{Kind: EventVolume, Volume: volume, Media: m.media, DeviceAddress: m.media.DeviceAddress, DeviceName: m.media.DeviceName}
+	if !m.media.Present {
+		m.mu.Unlock()
+		return
+	}
+	// The simulator injects deliberate user moves, not repeated D-Bus
+	// snapshots. Each injected move gets its own revision.
+	m.volume.Revision++
+	if !m.volume.Available {
+		m.volume.Baseline = m.volume.Revision
+	}
+	m.volume.Level, m.volume.Available = volume, true
+	event := Event{Kind: EventVolume, Media: m.media, DeviceAddress: m.media.DeviceAddress, DeviceName: m.media.DeviceName}
 	m.mu.Unlock()
 	m.broadcast(event)
 }
@@ -793,12 +836,23 @@ func (m *Memory) SimulateDisconnect(address string) {
 		m.media = MediaState{}
 		m.playlist = nil
 		m.track = 0
+		m.volume.Available = false
 	}
-	m.hasVolume = false
-	m.volume = 0
 	m.revision++
 	m.media.Revision = m.revision
 	event := Event{Kind: EventDisconnected, DeviceAddress: address, Media: m.media}
+	m.mu.Unlock()
+	m.broadcast(event)
+}
+
+// SimulateLink publishes an EventLink for one connected source without changing
+// the projected media state. It models what the real manager observes when the
+// peer's SDP completes or an idle A2DP transport appears, neither of which
+// necessarily changes playback metadata. The simulator itself owns no link
+// objects; this is for session verdicts layered on top of it.
+func (m *Memory) SimulateLink(address string) {
+	m.mu.Lock()
+	event := Event{Kind: EventLink, DeviceAddress: address, Media: m.media}
 	m.mu.Unlock()
 	m.broadcast(event)
 }
@@ -855,6 +909,9 @@ func (m *Memory) SetMedia(media MediaState) {
 	m.playlist = nil
 	m.track = 0
 	m.revision++
+	if !media.Present || m.media.DeviceAddress != media.DeviceAddress {
+		m.volume.Available = false
+	}
 	media.Revision = m.revision
 	m.media = media
 	event := Event{Kind: EventMedia, Media: media}

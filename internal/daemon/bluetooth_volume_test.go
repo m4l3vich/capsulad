@@ -4,23 +4,25 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
 
 	"capsulad/internal/audio"
 	"capsulad/internal/bluetooth"
+	"capsulad/internal/settings"
 )
 
 // The unit's volume contract, all of it exercised through the simulator:
 //
-//	trigger     any master change (dial, keys, Web UI, an app) or a new source
-//	effect      the master is written to the source's AVRCP register so the
-//	            source's own level display follows the speaker
-//	gain        local only — the write must not change how loud the stream is
-//	echo        the source's report of that write is not a slider move and is
-//	            dropped; a report outside it still drives the master
-//	no register a source without a writable register keeps working silently
+//	trigger     pairing, reconnect, or daemon startup under a connected source
+//	ownership   the speaker's stored master applies from the start; the initial
+//	            transport register is a baseline, never a request to change gain
+//	feedback    the source's register mirrors the master once it is available
+//	interrupt   a replacement transport starts with its own baseline
+//	final state later, genuine slider moves still drive the master and persist;
+//	            mirror echoes and an unavailable register never change it
 
 const volumeTestAddress = "AA:BB:CC:DD:EE:FF"
 
@@ -68,6 +70,7 @@ func volumeTestDaemon(t *testing.T) (*Daemon, *bluetooth.Memory) {
 		state, err := mem.Media(context.Background())
 		return err == nil && state.Present
 	})
+	waitVolumeWritten(t, mem, bluetoothVolumeStep(volumeTestMaster(d)))
 	return d, mem
 }
 
@@ -88,6 +91,61 @@ func waitVolumeWritten(t *testing.T, mem *bluetooth.Memory, want uint16) {
 		level, ok := mem.TransportVolumeWritten()
 		return ok && level == want
 	})
+}
+
+func TestBluetoothInitialVolumeKeepsStoredMaster(t *testing.T) {
+	const master = 0.17
+	for _, restored := range []bool{false, true} {
+		name := "pair"
+		if restored {
+			name = "restart-with-a-connected-source"
+		}
+		t.Run(name, func(t *testing.T) {
+			mem := bluetooth.NewMemory()
+			connect := func() {
+				mem.SimulateConnect(bluetooth.Device{Address: volumeTestAddress, Name: "Mac"},
+					bluetooth.MediaState{Playing: restored})
+			}
+			if restored {
+				connect()
+			}
+			d, cancel, _ := newTestDaemonPrepared(t, func(d *Daemon) {
+				d.bt = mem
+				if _, err := d.user.SetMasterVolume(master, nil); err != nil {
+					t.Fatal(err)
+				}
+				if err := d.user.FlushMasterVolume(); err != nil {
+					t.Fatal(err)
+				}
+			})
+			t.Cleanup(cancel)
+			waitFor(t, 3*time.Second, "Bluetooth watcher", func() bool { return mem.SubscriberCount() > 0 })
+			if !restored {
+				connect()
+			}
+			waitVolumeWritten(t, mem, bluetoothVolumeStep(master))
+			if got := d.audio.MasterVolume(); got != master {
+				t.Fatalf("mixer master = %v, want the stored %v", got, master)
+			}
+			if err := d.user.FlushMasterVolume(); err != nil {
+				t.Fatal(err)
+			}
+			onDisk, err := settings.OpenUser(filepath.Join(d.cfg.DataDir, "settings.json"), d.logs, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := onDisk.Get().Values.MasterVolume; got != master {
+				t.Fatalf("stored master = %v, want %v", got, master)
+			}
+
+			// A later explicit move, even to the same full-scale level the
+			// transport started with, still controls the speaker.
+			mem.SimulateVolume(127)
+			waitFor(t, 3*time.Second, "master follows a genuine source move", func() bool {
+				return d.audio.MasterVolume() == 1
+			})
+		})
+	}
 }
 
 // TestBluetoothVolumeMirrorsMasterToTheSource pins the display direction: a
@@ -319,9 +377,8 @@ func TestBluetoothSourceSliderStillDrivesTheMaster(t *testing.T) {
 
 // TestBluetoothEchoMemoryDoesNotOutliveTheConnection pins the session boundary: a
 // level written before a reconnect must not be mistaken for the new session's
-// echo. The previous session's step is reported right after reconnecting — inside
-// the echo window — and must be adopted, which only happens if the memory was
-// cleared.
+// echo. Once the new transport has taken the speaker's initial mirror, a
+// deliberate move to that old step must be adopted even inside the echo window.
 func TestBluetoothEchoMemoryDoesNotOutliveTheConnection(t *testing.T) {
 	d, mem := volumeTestDaemon(t)
 
@@ -341,17 +398,16 @@ func TestBluetoothEchoMemoryDoesNotOutliveTheConnection(t *testing.T) {
 	if err := d.applyMasterVolume(0.2); err != nil {
 		t.Fatal(err)
 	}
+	// Give the offline mirror a chance to finish before the new transport
+	// appears; it must not be mistaken for the new session's initial mirror.
+	waitVolumeWritten(t, mem, bluetoothVolumeStep(0.2))
 
 	mem.SimulateConnect(bluetooth.Device{Address: volumeTestAddress, Name: "Phone"},
 		bluetooth.MediaState{Present: true, Playing: true, DeviceAddress: volumeTestAddress, DeviceName: "Phone"})
-	waitFor(t, 3*time.Second, "source reconnected", func() bool {
-		state, err := mem.Media(context.Background())
-		return err == nil && state.Present
-	})
+	waitVolumeWritten(t, mem, bluetoothVolumeStep(0.2))
 
-	// The level the previous session had written is a genuine report now. The
-	// connect event precedes this report in the watcher's queue, so the clearing
-	// has already run.
+	// The initial register is not a user move. The report below is sent after
+	// the new connection has established its baseline and cleared old echoes.
 	mem.SimulateVolume(oldStep)
 	want := float64(oldStep) / 127
 	waitFor(t, 2*time.Second, "the new session's report is adopted", func() bool {

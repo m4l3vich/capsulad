@@ -86,17 +86,9 @@ type BlueZ struct {
 	agentExported   atomic.Bool
 	agentRegistered atomic.Bool
 
-	volume       uint16
-	volumeSet    bool
-	volumeWrote  bool
+	volume       VolumeState
+	volumePath   dbus.ObjectPath
 	volumeDevice string
-	// volumePending is the level the framework asked for while the source had
-	// not reported absolute volume yet. BlueZ creates MediaTransport1.Volume
-	// only from a peer report and refuses a write that would create it, so the
-	// request is remembered and re-asserted when the property finally appears
-	// instead of adopting the peer's stale level.
-	volumePending       uint16
-	volumePendingDevice string
 	// volumeAbsent is set when a write was refused for lack of the property; it
 	// feeds the media/status detail and the once-per-session warning. It is
 	// cleared by the first observed level for the same source.
@@ -118,6 +110,15 @@ type BlueZ struct {
 	transportKey   string
 	transportPath  dbus.ObjectPath
 	transportState string
+	// linkSig is the per-connected-source link signature of the last refresh.
+	// A change publishes EventLink even when the projected media state is
+	// unchanged (SDP resolved, an idle transport appeared), so session
+	// verdicts re-read instead of waiting for a media event that never comes.
+	linkSig map[string]string
+	// linkServices is the last observed ServicesResolved value of each
+	// connected peer that publishes it, used to mark only the actual
+	// discovery completion with LinkReasonServicesResolved.
+	linkServices map[string]bool
 
 	// Command direction memory. A source's MediaPlayer1.Status is BlueZ's cache
 	// of the peer's AVRCP notifications and stays stale for a moment after a
@@ -178,6 +179,7 @@ func Open(ctx context.Context) (*BlueZ, error) {
 	}
 	b := &BlueZ{
 		conn: conn, connected: map[string]string{}, subs: map[int]chan Event{},
+		linkSig: map[string]string{}, linkServices: map[string]bool{},
 	}
 	if err := b.refresh(ctx); err != nil {
 		return nil, err
@@ -700,28 +702,14 @@ func (b *BlueZ) SetTransportVolume(ctx context.Context, level float64) error {
 		if !isUnknownProperty(err) {
 			return fmt.Errorf("set transport volume: %w", err)
 		}
-		// BlueZ refused the property: it has not been created yet (or is
-		// read-only). Record the request so it can be re-asserted when the peer
-		// finally reports a level, and only diagnose a source that stays
-		// silent past the grace window.
-		if b.noteAbsoluteVolumeMissing(media.DeviceAddress, value) {
+		// BlueZ refused to create the property. Its first available snapshot
+		// wakes the daemon to mirror the current master again.
+		if b.noteAbsoluteVolumeMissing(media.DeviceAddress) {
 			return fmt.Errorf("%w (source %s): %v", ErrNoAbsoluteVolume, media.DeviceAddress, err)
 		}
 		return fmt.Errorf("%w: source %s has not reported AVRCP absolute volume yet",
 			ErrNoAbsoluteVolume, media.DeviceAddress)
 	}
-	// Record the level we just wrote so the PropertiesChanged echo of our own
-	// write is not republished as a source-side change, even when no snapshot
-	// of the source's level existed before the write. The device identity keeps
-	// a source switch from treating the old level as this source's echo.
-	b.mu.Lock()
-	b.volume, b.volumeSet, b.volumeWrote = value, true, true
-	b.volumeDevice = media.DeviceAddress
-	b.volumePending, b.volumePendingDevice = 0, ""
-	b.volumeAbsent, b.volumeAbsentDevice = false, ""
-	b.volumeAbsentNotified = ""
-	b.volumeMissingDevice, b.volumeMissingSince = "", time.Time{}
-	b.mu.Unlock()
 	return nil
 }
 
@@ -772,17 +760,12 @@ func (b *BlueZ) volumeTarget(objs map[dbus.ObjectPath]map[string]map[string]dbus
 // the user the source "does not expose" volume while it was about to.
 const volumeGraceWindow = 3 * time.Second
 
-// noteAbsoluteVolumeMissing records a refused volume write for the source and
-// remembers the level to reach once it reports one. It reports whether the
-// source is now diagnosed as having no writable absolute volume: only then does
-// the first such record in a source session publish EventVolumeUnavailable, so
-// the user and the log learn why the host volume did not move. Inside the grace
-// window the refusal is "not reported yet" and stays quiet.
-func (b *BlueZ) noteAbsoluteVolumeMissing(device string, level uint16) bool {
+// noteAbsoluteVolumeMissing records a refused write. It reports whether the
+// grace period expired, and publishes the absence at most once per source.
+func (b *BlueZ) noteAbsoluteVolumeMissing(device string) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	now := b.clockNow()
-	b.volumePending, b.volumePendingDevice = level, device
 	if !strings.EqualFold(b.volumeMissingDevice, device) {
 		b.volumeMissingDevice, b.volumeMissingSince = device, now
 		return false
@@ -810,18 +793,6 @@ func (b *BlueZ) noteAbsoluteVolumeMissing(device string, level uint16) bool {
 	return true
 }
 
-// pendingVolumeLocked consumes the level requested before the source reported
-// absolute volume. It reports false when that level already equals what the peer
-// reported, in which case there is nothing to re-assert.
-func (b *BlueZ) pendingVolumeLocked(device string, observed uint16) (uint16, bool) {
-	if b.volumePendingDevice == "" || !strings.EqualFold(b.volumePendingDevice, device) {
-		return 0, false
-	}
-	level := b.volumePending
-	b.volumePending, b.volumePendingDevice = 0, ""
-	return level, level != observed
-}
-
 // volumeAbsentDetailLocked is the bounded sentence the media state carries when
 // the displayed source has no writable absolute volume. hasVolume is the current
 // observation: the sentence disappears the moment the peer reports a level.
@@ -840,27 +811,10 @@ func (b *BlueZ) volumeAbsentDetailLocked(device string, hasVolume bool) string {
 	return ""
 }
 
-// TransportVolume reads the displayed source's AVRCP transport volume.
-func (b *BlueZ) TransportVolume(ctx context.Context) (uint16, error) {
-	objs, err := b.objects(ctx)
-	if err != nil {
-		return 0, err
-	}
-	media := mediaFrom(objs)
-	path, props, hasVolume := b.volumeTarget(objs, media.DeviceAddress)
-	if path == "" {
-		return 0, ErrNoTransport
-	}
-	if !hasVolume {
-		return 0, ErrNoAbsoluteVolume
-	}
-	switch v := props["Volume"].Value().(type) {
-	case uint16:
-		return v, nil
-	case uint32:
-		return uint16(v), nil
-	}
-	return 0, ErrNoAbsoluteVolume
+func (b *BlueZ) SourceVolume() VolumeState {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.volume
 }
 
 // isUnknownProperty recognizes the D-Bus answers for a property that does not
@@ -1240,7 +1194,7 @@ func transportPlaying(objs map[dbus.ObjectPath]map[string]map[string]dbus.Varian
 	return false
 }
 
-// Watch subscribes to connect/disconnect and media changes.
+// Watch subscribes to connect/disconnect, media, transport and link changes.
 func (b *BlueZ) Watch(ctx context.Context) <-chan Event {
 	ch := make(chan Event, watchEventBuffer)
 	b.mu.Lock()
@@ -1348,6 +1302,8 @@ func (b *BlueZ) refresh(ctx context.Context) error {
 	}
 	devices := devicesFrom(objs)
 	media := mediaFrom(objs)
+	linkSignatures := connectedLinkSignatures(objs)
+	servicesResolved := connectedServicesResolved(objs)
 	// The session assertion is part of the adapter status: a source that is
 	// connected without an A2DP transport is the state that produced
 	// "telephone quality" while every ConnectProfile call had succeeded.
@@ -1388,7 +1344,7 @@ func (b *BlueZ) refresh(ctx context.Context) error {
 	// AVRCP absolute volume, scoped to the same connected source the framework
 	// displays. A background phone's transport must not move the master.
 	if media.DeviceAddress != b.volumeDevice {
-		b.volume, b.volumeSet, b.volumeWrote = 0, false, false
+		b.volume.Available = false
 		b.volumeDevice = media.DeviceAddress
 		if !strings.EqualFold(b.volumeAbsentDevice, media.DeviceAddress) {
 			b.volumeAbsent, b.volumeAbsentDevice = false, ""
@@ -1400,41 +1356,17 @@ func (b *BlueZ) refresh(ctx context.Context) error {
 		b.volumeAbsentNotified = ""
 	}
 	volumePath, volumeProps, hasVolume := b.volumeTarget(objs, media.DeviceAddress)
-	var reassert bool
-	var reassertValue uint16
-	if hasVolume {
-		volume := transportVolumeValue(volumeProps)
+	if b.observeTransportVolumeLocked(volumePath, hasVolume && link.Connected, transportVolumeValue(volumeProps)) {
 		if strings.EqualFold(b.volumeAbsentDevice, media.DeviceAddress) {
 			b.volumeAbsent, b.volumeAbsentDevice = false, ""
 		}
-		publish, echo := volumeObservation(b.volume, b.volumeSet, b.volumeWrote, volume)
-		switch {
-		case echo:
-			b.volumeSet = true
-		case publish:
-			if level, ok := b.pendingVolumeLocked(media.DeviceAddress, volume); ok {
-				// The peer's first report created Volume after our write was
-				// refused for lack of it. Reach the level the framework asked
-				// for instead of adopting the peer's stale one; recording it as
-				// the observed level suppresses the echo of the write below.
-				b.volume, b.volumeSet = level, true
-				reassert, reassertValue = true, level
-			} else {
-				b.volume, b.volumeSet = volume, true
-				events = append(events, Event{
-					Kind: EventVolume, Volume: volume, Media: media,
-					DeviceAddress: media.DeviceAddress, DeviceName: media.DeviceName,
-				})
-			}
+		if strings.EqualFold(b.volumeMissingDevice, media.DeviceAddress) {
+			b.volumeMissingDevice, b.volumeMissingSince = "", time.Time{}
+			b.volumeAbsentNotified = ""
 		}
-		b.volumeWrote = false
-	} else {
-		// No transport volume: the next source's first level is initial state
-		// again. A remembered request survives, so a source that only reports
-		// volume later still converges on the configured level.
-		b.volumeSet = false
-		b.volumeWrote = false
-		b.volume = 0
+		events = append(events, Event{
+			Kind: EventVolume, Media: media, DeviceAddress: media.DeviceAddress, DeviceName: media.DeviceName,
+		})
 	}
 
 	// The source-scoped part of the bounded detail: a source that refuses
@@ -1458,18 +1390,28 @@ func (b *BlueZ) refresh(ctx context.Context) error {
 	if event, ok := b.transportTransitionLocked(objs, media); ok {
 		events = append(events, event)
 	}
+	// SDP completion and an idle transport appearance change the link a
+	// session verdict must judge, but not necessarily the projected media.
+	// Publish them as their own wake-up so a waiter re-reads instead of
+	// waiting out its deadline.
+	if b.linkSig == nil {
+		b.linkSig = map[string]string{}
+	}
+	for _, address := range changedLinkSignatures(b.linkSig, linkSignatures) {
+		detail := ""
+		if servicesJustResolved(b.linkServices, servicesResolved, address) {
+			detail = LinkReasonServicesResolved
+		}
+		events = append(events, Event{Kind: EventLink, DeviceAddress: address, Detail: detail, Media: media})
+	}
+	b.linkSig = linkSignatures
+	if b.linkServices == nil {
+		b.linkServices = map[string]bool{}
+	}
+	b.linkServices = servicesResolved
 
 	b.media = media
 	b.mu.Unlock()
-
-	// The peer's first report materialised Volume: assert the configured level
-	// once. The write happens outside the state lock; the level recorded above
-	// keeps its PropertiesChanged echo from being published as a source change.
-	if reassert && volumePath != "" {
-		wctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		_ = b.writeTransportVolume(wctx, volumePath, reassertValue)
-		cancel()
-	}
 
 	if endpointRegistrationInvalidated(prevAdapter, adapterPath, prevStatus, status) {
 		// BlueZ drops endpoint registrations when the adapter is power-cycled
@@ -1597,6 +1539,9 @@ func (b *BlueZ) watchOnce(ctx context.Context) error {
 				// BlueZ forgets endpoint registrations and transports when
 				// the service restarts; advertise the sink profile again.
 				b.forgetTransport()
+				b.mu.Lock()
+				b.volume.Available = false
+				b.mu.Unlock()
 				b.markA2DPUnarmed()
 				_ = b.refresh(ctx)
 				b.reconcilePower(ctx)
@@ -2007,20 +1952,15 @@ func joinDetail(detail, sentence string) string {
 	return detail + "; " + sentence
 }
 
-// volumeObservation decides what an observed transport level means.
-//
-//	publish: the level is a source-side change (or the first observation, which
-//	         must still reach the framework even without a prior snapshot).
-//	echo:    the level is exactly what this manager wrote before any snapshot,
-//	         so publishing it would loop the framework's own write back.
-func volumeObservation(last uint16, haveLast, wrote bool, observed uint16) (publish, echo bool) {
-	if !haveLast {
-		if wrote && last == observed {
-			return false, true
-		}
-		return true, false
+// observeTransportVolumeLocked records a transport snapshot before applying
+// any outbound mirror. A new transport may start at arbitrary volume even for
+// the same connected peer, so its first observation is never a slider move.
+func (b *BlueZ) observeTransportVolumeLocked(path dbus.ObjectPath, available bool, level uint16) bool {
+	if b.volumePath != path || !available {
+		b.volumePath = path
+		b.volume.Available = false
 	}
-	return last != observed, false
+	return available && b.volume.observe(level)
 }
 
 // usableTransport identifies the A2DP transport a stream can be acquired from

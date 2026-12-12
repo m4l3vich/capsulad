@@ -338,30 +338,31 @@ only a source `MediaPlayer1` as `avrcp`. The stock `bluetoothd` runs with `--plu
 only, so no BlueZ policy plugin connects AVRCP after A2DP, and a source does not always open it
 itself (a connected iPhone did not after a daemon restart, which left every media command failing
 with "the connected source does not support this operation"). AVRCP therefore follows the A2DP
-transport: once the transport exists, by whichever path, the source gets about two seconds to open
-AVRCP (its `MediaPlayer1` appearing ends the wait); if neither a player nor
-`MediaControl1.Connected` is then observed, the daemon requests AVRCP (`Device1.ConnectProfile`,
-UUID `0000110e`) **once per connection**, never alongside the A2DP request. A busy refusal is waited
-out (bounded at 15 s); a failed request is logged and costs media commands only, because the AVDTP
-channel keeps the link and the audio. The PulseAudio fallback still asks for A2DP and then AVRCP
-(one at a time, AVRCP only once A2DP is up) before loading its route.
+transport on the native path: once the transport exists, the source gets about two seconds to
+open AVRCP. A `MediaPlayer1` ends that wait. If only `MediaControl1.Connected` is present,
+the daemon gives the in-flight connect time to finish or fail before deciding whether to
+make its one AVRCP request (`Device1.ConnectProfile`, UUID `0000110e`). It does not compete
+with A2DP or another connect already in progress. A refused AVRCP request leaves the AVDTP
+link and audio alone. The PulseAudio fallback owns its separate sequence: it asks for A2DP
+and then AVRCP before loading its route; the native AVRCP recovery does not repeat it.
 
-After every connection the daemon asserts the session, not a profile reply: within about two
-seconds of the sink being ready it requires a `MediaTransport1` carrying the A2DP sink
+The daemon verifies the session, not a profile reply. Unresolved Bluetooth services are not a
+non-audio verdict. Discovery has a separate bounded wait; if it completes later, the daemon
+continues verification on the same connection. Once the sink is ready and the peer is known to
+advertise audio, it gets about two seconds to set up A2DP. The daemon looks for a `MediaTransport1` carrying the A2DP sink
 UUID (0x110B) and the SBC codec for that device (`internal/bluetooth.AudioLink`). While the link is
 not A2DP, `BluetoothStatus.Detail` and the media detail both carry the bounded sentence "audio link
 is not A2DP", and a Warn names the profiles that are observably up plus the audio services the
 peer advertises. If no transport appears, the daemon **requests** the peer's A2DP source profile
 (`Device1.ConnectProfile` with the Audio Source UUID `0000110a`, bounded at 15 s) **once per
-connection**. A busy refusal is not a failed request: a connect is already deciding the link, so
-the daemon waits (bounded at 15 s) for the transport that connect produces and does not ask again.
+connection**. A busy reply or a local D-Bus deadline does not prove that the profile
+failed: the daemon waits for the outcome without asking again. An idle configured A2DP
+transport is sufficient; playback need not have started.
 It never disconnects the source to renegotiate: dropping a user's phone off the
 adapter stops their audio mid-sentence and cannot be undone by the daemon, and a reconnect can land
-on an even worse profile. The bound is per connection, not per source: a fresh connection is a fresh
-negotiation and may ask again immediately, while a second verdict inside one connection is refused,
-so a source that keeps landing on a non-A2DP profile is not asked in a loop. A newer connection, a
-disconnect and daemon shutdown cancel a pending
-verdict, and a source that stays without a transport keeps its link and its `audio link is not
+on an even worse profile. Each connected peer gets its own attempt budget, which a watcher resync
+does not renew. A disconnect ends that peer's verification; daemon shutdown ends all pending
+verification. A source that stays without a transport keeps its link and its `audio link is not
 A2DP` verdict instead of being cycled. A successful `ConnectProfile` is never logged as a profile
 that is up: the log states the observed transport instead.
 
@@ -424,11 +425,12 @@ negotiated configuration. Malformed packets are dropped and reported at most onc
 count. A panic in the decode path is recovered: it is logged and the stream stops through the
 normal path, releasing the transport only while the stream's generation is current.
 
-**Volume.** The framework master is the listening level and the AVRCP absolute-volume register mirrors
-it in both directions. A volume the source reports (BlueZ `PropertiesChanged`, or the coalesced
-transport read on resync) becomes the framework master through the canonical master path, which
-persists it and applies the local gain, so moving the phone's slider moves the speaker. A change made
-on the speaker (dial, keys, Web UI, an app) is written back to the source's register so the source's
+**Volume.** The framework master is the listening level. Pairing, daemon restart and transport
+replacement keep the stored master even if the first absolute-volume register reads full scale.
+Once the register appears, the framework mirrors its current master to that source. Subsequent
+source slider changes go through the canonical master path, which persists them and applies local
+gain. Watcher resynchronization uses the last classified observation, not an unqualified register
+read. A change made on the speaker (dial, keys, Web UI, an app) is written back to the source's register so the source's
 own level display can follow it; the write is a display mirror, applied asynchronously and never on
 the key or render path, coalesced over about 100 ms so the intermediate levels of one gesture produce
 one write. The native sink's only gain stage is the framework mixer's canonical 60 dB
