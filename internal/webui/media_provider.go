@@ -17,8 +17,8 @@ import (
 // BluetoothMediaService on this same socket, and its commands are that service's
 // Commands — exactly the path the physical circle key uses when no provider is
 // playing or paused. An installed media provider keeps its app identity and is
-// commanded exactly as before; the overview lists it only for its playing
-// players.
+// commanded exactly as before; the overview lists it only for its playing,
+// buffering and resumable paused players.
 const (
 	// frameworkBluetoothPlayerID is the single player a connected source
 	// exposes. It is stable for the life of the source session.
@@ -27,17 +27,23 @@ const (
 )
 
 // frameworkMediaProvider returns the connected Bluetooth source as a media
-// provider only while playback is observed, and nil otherwise. A source that
-// is connected but idle, paused or stopped is provider discovery, not Now
-// Playing, so it adds no row; an unreadable state has no observed playback to
-// claim either. Both are omitted instead of rendering an error or an empty
-// card. `observed_playing` excludes the framework's command-memory direction,
-// so an acknowledged Play that the peer did not act on cannot create a row;
-// receipt and transport evidence keep a MediaControl1-only source visible
-// while it is genuinely playing.
+// provider while it is observed playing or paused-and-resumable, and nil
+// otherwise. The row's playback state comes from the framework's evidence:
+// `observed_playing` excludes the framework's command-memory direction, so an
+// acknowledged Play that the peer did not act on cannot show as playing, and
+// `observed_paused` requires that the source played earlier in this connection
+// and still holds a track, so a phone that merely connected (idle, or already
+// paused with the previous session's metadata), a stopped source and an
+// unreadable state add no row rather than an empty or error card. Receipt and
+// transport evidence keep a MediaControl1-only source visible while it is
+// genuinely playing.
 func (s *Server) frameworkMediaProvider(ctx context.Context, assistant bool) *webv1.MediaProviderView {
 	state, err := frameworkv1.NewBluetoothMediaServiceClient(s.Conn).GetState(ctx, &frameworkv1.GetBluetoothMediaStateRequest{})
-	if err != nil || !state.GetPresent() || !state.GetObservedPlaying() {
+	if err != nil {
+		return nil
+	}
+	playback, ok := bluetoothRowState(state)
+	if !ok {
 		return nil
 	}
 	provider := &webv1.MediaProviderView{
@@ -45,7 +51,7 @@ func (s *Server) frameworkMediaProvider(ctx context.Context, assistant bool) *we
 		Kind: webv1.MediaProviderKind_MEDIA_PROVIDER_KIND_FRAMEWORK_BLUETOOTH_MEDIA,
 		Players: []*webv1.MediaPlayerView{{
 			PlayerId:      frameworkBluetoothPlayerID,
-			PlaybackState: mediav1.PlaybackState_PLAYBACK_PLAYING.String(),
+			PlaybackState: playback.String(),
 			SupportedActions: mediaActions([]mediav1.MediaAction{
 				mediav1.MediaAction_MEDIA_PLAY,
 				mediav1.MediaAction_MEDIA_PAUSE,
@@ -65,6 +71,21 @@ func (s *Server) frameworkMediaProvider(ctx context.Context, assistant bool) *we
 		provider.Players[0].SourceName = state.GetDeviceName()
 	}
 	return provider
+}
+
+// bluetoothRowState is the Now Playing projection of the framework source: a
+// row only for observed playback or a paused source that can be resumed.
+func bluetoothRowState(state *frameworkv1.BluetoothMediaState) (mediav1.PlaybackState, bool) {
+	switch {
+	case !state.GetPresent():
+		return mediav1.PlaybackState_PLAYBACK_STOPPED, false
+	case state.GetObservedPlaying():
+		return mediav1.PlaybackState_PLAYBACK_PLAYING, true
+	case state.GetObservedPaused():
+		return mediav1.PlaybackState_PLAYBACK_PAUSED, true
+	default:
+		return mediav1.PlaybackState_PLAYBACK_STOPPED, false
+	}
 }
 
 // frameworkBluetoothCommand maps one browser transport action onto the public

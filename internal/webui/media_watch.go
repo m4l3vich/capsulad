@@ -16,7 +16,8 @@ import (
 )
 
 // The overview's media field is a now-playing projection, so it has to change
-// when a provider starts or stops playing without the tab polling. The public
+// when a provider starts, pauses, resumes or stops playing without the tab
+// polling. The public
 // WatchPlayers stream is the provider's own change feed, including for a READY
 // provider that currently has no playing player: a fixture or radio tuner that
 // starts from stopped must be visible without first appearing in a snapshot.
@@ -258,12 +259,15 @@ func applyPlayerEvent(players map[string]*mediav1.PlayerStatus, event *mediav1.P
 
 // playingSignature is the part of a provider's state that the Now Playing card
 // renders. Position and revision are deliberately absent: a position tick must
-// not rebuild the whole overview. Paused/stopped players are absent too, so a
-// hidden player's metadata change is not a visible change.
+// not rebuild the whole overview (the card shows the position of the last
+// rebuild, so a paused row's position stays frozen). Players that are not rows
+// (stopped, idle, paused without Play) are absent too, so a hidden player's
+// metadata change is not a visible change; the playback state is present, so
+// playing, paused and playing again on a kept row are visible changes.
 func playingSignature(players map[string]*mediav1.PlayerStatus) string {
 	ids := make([]string, 0, len(players))
 	for id, player := range players {
-		if player.GetPlaybackState() == mediav1.PlaybackState_PLAYBACK_PLAYING {
+		if _, ok := nowPlayingRank(player); ok {
 			ids = append(ids, id)
 		}
 	}
@@ -272,6 +276,8 @@ func playingSignature(players map[string]*mediav1.PlayerStatus) string {
 	for _, id := range ids {
 		player := players[id]
 		b.WriteString(id)
+		b.WriteByte(0x1f)
+		b.WriteString(player.GetPlaybackState().String())
 		b.WriteByte(0x1f)
 		b.WriteString(player.GetAppName())
 		b.WriteByte(0x1f)
@@ -297,8 +303,9 @@ func playingSignature(players map[string]*mediav1.PlayerStatus) string {
 }
 
 // watchBluetooth follows the framework's own source state. Only observed
-// playback is part of the Now Playing projection, so a paused source and a
-// command-memory "playing" direction both produce the absent signature.
+// playback and a resumable pause are part of the Now Playing projection, so an
+// idle or stopped source produces the absent signature and a command-memory
+// "playing" direction does not change a paused row.
 func (w *overviewMediaWatch) watchBluetooth() {
 	lastSignature := ""
 	haveSignature := false
@@ -349,10 +356,13 @@ func (w *overviewMediaWatch) watchBluetooth() {
 // source's address never crosses this boundary, and position/revision changes
 // are not a visible change worth a full overview rebuild.
 func bluetoothPlayingSignature(state *frameworkv1.BluetoothMediaState) string {
-	if !state.GetPresent() || !state.GetObservedPlaying() {
+	playback, ok := bluetoothRowState(state)
+	if !ok {
 		return ""
 	}
 	var b strings.Builder
+	b.WriteString(playback.String())
+	b.WriteByte(0x1f)
 	b.WriteString(state.GetDeviceName())
 	b.WriteByte(0x1f)
 	b.WriteString(state.GetTitle())

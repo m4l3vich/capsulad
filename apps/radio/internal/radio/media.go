@@ -9,7 +9,7 @@ import (
 // ServeMediaContract registers the standard media contract on the app bus.
 // The player is always present, including while stopped or in error, so a
 // consumer can still discover the selected station and call Play; the Web UI's
-// Now Playing panel only lists actively playing entries.
+// Now Playing panel lists it while buffering, playing or paused, not stopped.
 func (a *App) ServeMediaContract(ctx context.Context) {
 	a.client.Handle(mediaService, "ListPlayers", func(callCtx context.Context, call *capsulad.ServerCall) {
 		if err := call.SendJSON(map[string]any{"players": []any{a.mediaStatus()}}); err != nil {

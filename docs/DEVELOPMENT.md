@@ -321,10 +321,11 @@ paths. Without the flag, the simulator continues to report the catalog as unavai
 `sh tools/dev-media.sh build/dev-web` installs the stopped `dev.media` fixture for exercising the
 Overview "Now playing" card: it starts READY and stopped, so the card reads "Nothing is playing"
 until playback actually starts (a simulator tap, the app's `Play` action or an operator media
-command), and the row appears and disappears live without a reload. The card is a strict
-projection — only `PLAYBACK_PLAYING` players, and a provider with none is omitted — so an idle or
-paused provider is deliberately absent there while `capsulad-cli media list`, `ListPlayers` and
-the explicit transport controls still report and reach it.
+command), and the row appears, turns paused and disappears live without a reload. The card is a
+projection — playing, buffering and resumable paused players (paused with `MEDIA_PLAY`), and a
+provider with none is omitted — so a stopped or idle provider is deliberately absent there while
+`capsulad-cli media list`, `ListPlayers` and the explicit transport controls still report and
+reach it.
 
 The same listener also serves the daemon's MCP frontend at `https://HOST:8443/mcp`: an
 API-key surface on the same port and process. Use `assistant` for day-to-day voice control,

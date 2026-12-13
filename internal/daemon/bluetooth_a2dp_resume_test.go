@@ -51,6 +51,10 @@ type fakeA2DPSource struct {
 	gate    chan struct{}
 	entered chan struct{}
 	closers []int
+	// commands records every transport command the daemon sent; holdPlay
+	// defers acting on Play (see bluetooth_now_playing_test.go).
+	commands []bluetooth.Command
+	holdPlay bool
 }
 
 type fakeA2DPObject struct {

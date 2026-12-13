@@ -1014,12 +1014,22 @@ func (f *fakeBluetoothMedia) Command(_ context.Context, req *frameworkv1.Bluetoo
 	if f.b.btMedia == nil || !f.b.btMedia.GetPresent() {
 		return nil, status.Error(codes.FailedPrecondition, "no Bluetooth source is connected")
 	}
+	// The framework's evidence rules: a Play is command memory until the
+	// phone reports playback (a test publishes that with setBluetoothMedia),
+	// so it changes only the direction; a Pause of an observed-playing source
+	// leaves it paused and resumable.
 	switch req.GetCommand() {
 	case frameworkv1.BluetoothMediaCommand_BLUETOOTH_MEDIA_PLAY:
-		f.b.btMedia.Playing, f.b.btMedia.DirectionPlaying = true, true
+		f.b.btMedia.DirectionPlaying = true
 	case frameworkv1.BluetoothMediaCommand_BLUETOOTH_MEDIA_PAUSE:
 		f.b.btMedia.Playing, f.b.btMedia.DirectionPlaying = false, false
+		if f.b.btMedia.ObservedPlaying {
+			f.b.btMedia.ObservedPlaying, f.b.btMedia.ObservedPaused = false, true
+		}
 	}
+	f.b.btMedia.Revision++
+	close(f.b.btWake)
+	f.b.btWake = make(chan struct{})
 	return proto.Clone(f.b.btMedia).(*frameworkv1.BluetoothMediaState), nil
 }
 

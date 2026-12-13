@@ -383,6 +383,12 @@ func (d *Daemon) acquireBluetoothStream(address, path, state string) {
 		replaced := d.btStream
 		d.btStream = stream
 		d.btStreamMu.Unlock()
+		// A packet can arrive as soon as the reader starts, before the stream
+		// is in the slot; its notification was skipped then. Publish the run it
+		// already started now that the identity check can see this stream.
+		if run := stream.receiveRun.Load(); run != 0 {
+			stream.publishReceiveRun(run)
+		}
 		if replaced != nil {
 			// Only this goroutine installs for this generation, so the
 			// replaced stream is ended exactly once here (its own stop paths
@@ -469,9 +475,20 @@ type a2dpStream struct {
 	// paused keeps the transport open but stops sending). It belongs to this
 	// stream and therefore to this connection: a new source gets a new stream
 	// and stop() clears the daemon's current-stream slot, so a stale source's
-	// receipts can never answer for another device. Nothing acts on this value
-	// by itself; only a media toggle consults it.
+	// receipts can never answer for another device. A media toggle and the
+	// receipt-freshness check consult it; it publishes nothing by itself.
 	lastPacketNS atomic.Int64
+	// receiveRun is the daemon-wide number of this stream's current receiving
+	// run (Daemon.btReceiveRuns), renumbered when a packet follows a silence
+	// longer than a2dpReceiptGrace. It lets the Bluetooth manager tell whether
+	// the source's own pause report came during the audio it is still
+	// receiving (a tail or silence: paused) or before audio that started again
+	// (a resume the source did not report: playing). Each new run is also
+	// published to the manager so a receipt-only resume reaches WatchState.
+	receiveRun atomic.Uint64
+	// notifiedRun is the newest receiving run already handed to the manager,
+	// so the reader and the post-install check publish it once.
+	notifiedRun atomic.Uint64
 
 	playbackMu sync.Mutex
 	playback   *audio.Playback
@@ -495,9 +512,51 @@ type a2dpStream struct {
 // physical tap. It is evidence freshness, not a playback timeout.
 const a2dpReceiptGrace = 500 * time.Millisecond
 
-// notePacket records that the transport delivered audio just now.
+// notePacket records that the transport delivered audio just now. A packet
+// after a silence longer than the grace - or the first packet of a stream -
+// starts a new receiving run; that transition, not every packet, is what tells
+// the manager fresh playback evidence arrived.
 func (s *a2dpStream) notePacket() {
-	s.lastPacketNS.Store(int64(s.d.clock.NowNS()))
+	now := int64(s.d.clock.NowNS())
+	last := s.lastPacketNS.Swap(now)
+	if last == 0 || now < last || now-last > int64(a2dpReceiptGrace) {
+		run := s.d.btReceiveRuns.Add(1)
+		s.receiveRun.Store(run)
+		s.publishReceiveRun(run)
+	}
+}
+
+// publishReceiveRun publishes one receiving run to the Bluetooth manager that
+// owns the source, off the reader goroutine and at most once per run (the CAS
+// makes the reader's own call and the post-install check in acquire converge).
+// The identity check scopes it to the stream currently installed: a superseded
+// stream's late packet (its reader draining after a replacement) cannot
+// republish a newer stream's state. A manager that publishes no receipt-backed
+// direction (the simulator) simply does not implement the notifier.
+func (s *a2dpStream) publishReceiveRun(run uint64) {
+	if run == 0 {
+		return
+	}
+	s.d.btStreamMu.Lock()
+	current := s.d.btStream == s
+	s.d.btStreamMu.Unlock()
+	if !current {
+		return
+	}
+	for {
+		prev := s.notifiedRun.Load()
+		if run <= prev {
+			return
+		}
+		if s.notifiedRun.CompareAndSwap(prev, run) {
+			break
+		}
+	}
+	notifier, ok := s.d.bt.(audioRunNotifier)
+	if !ok {
+		return
+	}
+	go notifier.NoteAudioRun(s.address, run)
 }
 
 // receivingWithin reports whether this stream delivered a packet inside grace.
@@ -528,6 +587,28 @@ func (d *Daemon) bluetoothReceivingAudio(address string) bool {
 		return false
 	}
 	return stream.receivingWithin(d.clock.NowNS(), a2dpReceiptGrace)
+}
+
+// bluetoothReceiveRun reports the receiving run of the framework-owned sink's
+// current stream for address: a number that changes whenever audio starts
+// again after a silence or on a new stream, and 0 when there is no stream for
+// that source or it has received nothing. It is read-only evidence for the
+// Bluetooth manager, which records it when the source's AVRCP status changes
+// and uses it to scope the republication of a fresh receiving run.
+func (d *Daemon) bluetoothReceiveRun(address string) uint64 {
+	d.btStreamMu.Lock()
+	stream := d.btStream
+	d.btStreamMu.Unlock()
+	if stream == nil {
+		return 0
+	}
+	if address != "" && !strings.EqualFold(stream.address, address) {
+		return 0
+	}
+	if stream.lastPacketNS.Load() == 0 {
+		return 0
+	}
+	return stream.receiveRun.Load()
 }
 
 func (s *a2dpStream) start() error {

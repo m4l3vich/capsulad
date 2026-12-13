@@ -1,5 +1,5 @@
 <script setup>
-import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onUnmounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { MediaAction, Topic } from '../proto/web_pb.js'
 import { liveState, useTopic } from '../lib/live.js'
@@ -16,6 +16,7 @@ import ApplicationView from './ApplicationView.vue'
 import Icon from '../components/Icon.vue'
 import { notify } from '../lib/toast.js'
 import { connectedBadge } from '../stores/overviewBluetooth.js'
+import { isActive, isBuffering, mediaReply, resumeOutcome, RESUME_PENDING_MS } from '../lib/nowPlaying.js'
 
 const { t } = useI18n()
 const { data, error, loading, refresh } = useTopic('overview')
@@ -24,6 +25,7 @@ const { data, error, loading, refresh } = useTopic('overview')
 // const loading = true
 // const refresh = () => { }
 const busy = ref('')
+let alive = true
 const selectedApp = ref('')
 const discoverable = ref(false)
 const incoming = ref(false)
@@ -38,11 +40,16 @@ const bluetoothReady = computed(() =>
 const bluetoothConnected = computed(() => connectedBadge(data.value?.pairedDevices))
 const apps = computed(() => data.value?.apps || [])
 const runs = computed(() => data.value?.runs || [])
-// The overview snapshot is the Now Playing projection: only players that
-// report PLAYBACK_PLAYING, and only providers that still have one. A connected
-// but paused source, an idle app and a provider whose players cannot be read
-// are absent, so the provider tabs and player list never offer a row the user
-// cannot act on. With none left the card falls back to "Nothing is playing."
+// The overview snapshot is the Now Playing projection: players that are
+// playing or buffering, or paused and resumable (a paused app player that
+// offers Play; a Bluetooth source that played during its current connection
+// and still holds its track), each with its own playbackState. A phone that
+// merely connected, a stopped player, an idle app and a provider whose players
+// cannot be read are absent, so the provider tabs and player list never offer a
+// row the user cannot act on. The first provider is only the card's default
+// display row; it is not a promise that the physical circle key picks the same
+// provider, because the key ranks players independently when it acts.
+// With none left the card falls back to "Nothing is playing."
 const providers = computed(() => data.value?.providers || [])
 const selected = computed(() => data.value?.selectedProviders || {})
 
@@ -100,22 +107,27 @@ watch(busy, (value) => {
   if (!value) syncBluetoothPolicy()
 })
 
+// Returns the daemon result on success and null on failure, so one command's
+// reply can be inspected (media acceptance) while every existing caller still
+// treats it as truthy/falsy. A reply that lands after the view is gone is
+// discarded: it must not toast, refresh or re-arm card state for another page.
 async function run(key, command, message) {
-  if (busy.value) return false
+  if (!alive || busy.value) return null
   if (liveState.value !== 'open') {
     notify.error(t('overview.speakerNotConnected'))
-    return false
+    return null
   }
   busy.value = key
   try {
-    await socket.request(command)
+    const result = await socket.request(command)
+    if (!alive) return null
     if (message) notify.success(message)
-    return true
+    return result
   } catch (err) {
-    notify.error(err?.message || t('overview.deviceRejected'))
-    return false
+    if (alive) notify.error(err?.message || t('overview.deviceRejected'))
+    return null
   } finally {
-    busy.value = ''
+    if (busy.value === key) busy.value = ''
   }
 }
 
@@ -485,28 +497,101 @@ function supports(player, action) {
   return (player.supportedActions || []).includes(action)
 }
 
-function playing(player) {
-  return String(player.playbackState || '').includes('PLAYING')
-}
-
 function showPlay(player) {
-  if (playing(player)) return supports(player, 'PAUSE') && !supports(player, 'PLAY')
+  if (isActive(player)) return supports(player, 'PAUSE') && !supports(player, 'PLAY')
   return supports(player, 'PLAY')
 }
 
 function showPause(player) {
-  return playing(player) && supports(player, 'PAUSE')
+  return isActive(player) && supports(player, 'PAUSE')
 }
 
+function rowKey(provider, player) {
+  return `${providerKey(provider)}:${player.playerId}`
+}
+
+// A Play on a paused row is accepted before the source acts on it, so the row
+// stays paused (the snapshot is authoritative) and its Play control shows a
+// pending spinner. The pending state is owned per row: a Play or Pause on
+// another row never cancels it, which matters when a provider exposes several
+// players. It ends when the live overview shows the row playing or buffering,
+// when the row leaves the card, on Pause of that row, or at the deadline,
+// after which the row is plainly paused again with a toast. The per-row
+// generation guard keeps an old deadline from ending a newer press.
+const resumePending = reactive({})
+const resumeTimers = new Map()
+let resumeGeneration = 0
+
+function resumePendingAt(key) {
+  return !!resumePending[key]
+}
+
+function clearResume(key) {
+  const timer = resumeTimers.get(key)
+  if (timer) clearTimeout(timer)
+  resumeTimers.delete(key)
+  delete resumePending[key]
+}
+
+function clearResumes() {
+  for (const timer of resumeTimers.values()) clearTimeout(timer)
+  resumeTimers.clear()
+  for (const key of Object.keys(resumePending)) delete resumePending[key]
+}
+
+function startResume(key) {
+  clearResume(key)
+  if (!alive) return
+  // The live overview may already show the row playing (its event can arrive
+  // before the command's reply); then there is nothing to wait for.
+  if (resumeOutcome(providers.value, key, rowKey) !== 'pending') return
+  const generation = ++resumeGeneration
+  resumePending[key] = generation
+  const timer = setTimeout(() => {
+    if (!alive || resumePending[key] !== generation) return
+    resumeTimers.delete(key)
+    delete resumePending[key]
+    notify.warning(t('overview.resumeTimedOut'))
+  }, RESUME_PENDING_MS)
+  resumeTimers.set(key, timer)
+}
+
+watch(providers, (list) => {
+  for (const key of Object.keys(resumePending)) {
+    if (resumeOutcome(list, key, rowKey) !== 'pending') clearResume(key)
+  }
+})
+
+// Leaving Overview ends every pending Play and discards any command reply
+// still in flight, so no spinner, deadline toast or refresh leaks to another
+// page.
+onUnmounted(() => {
+  alive = false
+  clearResumes()
+})
+
 async function mediaAction(provider, player, action) {
-  const ok = await run(`media:${providerKey(provider)}:${player.playerId}:${action}`, {
+  const key = rowKey(provider, player)
+  const resume = action === 'play' && !isActive(player)
+  const result = await run(`media:${key}:${action}`, {
     media: {
       kind: provider.kind, appId: provider.appId, playerId: player.playerId, action: media[action]
     }
   })
+  // A reply after navigation has no view to update; a null result is a
+  // transport or daemon error already reported by run().
+  if (!alive || !result) return
+  const reply = mediaReply(result)
+  if (!reply.accepted) {
+    notify.error(reply.detail || t('overview.deviceRejected'))
+    return
+  }
+  if (action === 'pause') clearResume(key)
+  if (resume) startResume(key)
   // Media transitions are asynchronous on the provider; one explicit resync
-  // shows the accepted state without polling.
-  if (ok) await refresh()
+  // shows the accepted state without polling, and the live overview carries
+  // the transition the source makes afterwards.
+  await refresh()
 }
 
 function trackTime(ms) {
@@ -609,7 +694,8 @@ function trackTime(ms) {
                       {{ [player.artist, player.album].filter(Boolean).join(' · ') || player.sourceName || player.playerId }}
                     </p>
                   </div>
-                  <span class="text-[11px] tabular-nums">
+                  <span class="flex items-center gap-1 text-[11px] tabular-nums">
+                    <span v-if="isBuffering(player)" class="loading loading-spinner loading-xs"></span>
                     {{ trackTime(player.positionMs) }} / {{ trackTime(player.durationMs) }}
                   </span>
                 </div>
@@ -618,10 +704,11 @@ function trackTime(ms) {
                     v-if="showPlay(player) && !showPause(player)"
                     type="button"
                     class="btn btn-primary btn-xs"
-                    :disabled="!!busy || liveState !== 'open'"
+                    :disabled="!!busy || liveState !== 'open' || resumePendingAt(rowKey(activeProvider, player))"
                     @click="mediaAction(activeProvider, player, 'play')"
                   >
-                    <Icon size="20px">play_arrow</Icon>
+                    <span v-if="resumePendingAt(rowKey(activeProvider, player))" class="loading loading-spinner loading-xs"></span>
+                    <Icon v-else size="20px">play_arrow</Icon>
                   </button>
                   <button
                     v-if="showPause(player)"
