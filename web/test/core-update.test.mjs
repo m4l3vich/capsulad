@@ -1,5 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import enGB from '../src/locales/en-GB.json'
+import ruRU from '../src/locales/ru-RU.json'
 import { session } from '../src/lib/session.js'
 import { applyCoreUpdate, checkCoreUpdate, coreUpdateStatus } from '../src/lib/coreUpdate.js'
 
@@ -19,6 +21,16 @@ test('core update requests use the session and pin the confirmed version', async
   assert.equal(calls[2].options.credentials, 'same-origin')
   assert.equal(calls[2].options.headers['X-Capsulad-CSRF'], 'token')
   assert.deepEqual(JSON.parse(calls[2].options.body), { version: 'v1.2.3', confirm: true })
+})
+
+test('every core update state is localized, including idle', () => {
+  const states = ['idle', 'starting', 'downloading', 'deploying', 'succeeded', 'failed', 'unknown']
+  for (const state of states) {
+    assert.equal(typeof enGB.coreUpdate.state[state], 'string')
+    assert.equal(typeof ruRU.coreUpdate.state[state], 'string')
+    assert.notEqual(enGB.coreUpdate.state[state], '')
+    assert.notEqual(ruRU.coreUpdate.state[state], '')
+  }
 })
 
 test('refusals retain the daemon error and unmount aborts requests', async (t) => {

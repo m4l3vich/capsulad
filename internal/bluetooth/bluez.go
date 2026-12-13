@@ -50,6 +50,18 @@ const commandMemoryDevices = 8
 type commandRecord struct {
 	method string
 	at     time.Time
+	// seq identifies this record against a newer command for the same device,
+	// so settling a Play never clears a record a later command wrote even when
+	// a test clock gives both the same at.
+	seq uint64
+	// status and run are the evidence observed when the command was accepted:
+	// the source's cached MediaPlayer1.Status ("" when it exposed none) and the
+	// sink's receiving run. A Play is confirmed only by evidence newer than
+	// this baseline, so the stale status or the tail of the run that was
+	// already flowing before the request cannot make an ignored Play look like
+	// observed playback.
+	status string
+	run    uint64
 }
 
 // BlueZ is the real manager. It reads the object manager and subscribes to
@@ -131,6 +143,7 @@ type BlueZ struct {
 	// invert it keeps a second tap from repeating the first.
 	cmdMu       sync.Mutex
 	cmdMemory   map[string]commandRecord
+	cmdSeq      atomic.Uint64
 	cmdObserver func(CommandObservation)
 	// now is the wall clock used for the command-memory window. Tests replace
 	// it; production uses time.Now.
@@ -183,6 +196,9 @@ type BlueZ struct {
 	// registerEndpoint is the org.bluez.Media1.RegisterEndpoint call. Tests
 	// replace it; production always reaches BlueZ.
 	registerEndpoint func(ctx context.Context, adapter, path dbus.ObjectPath) error
+	// objectsFn is the managed-object read. Tests replace it; production
+	// reads the system bus.
+	objectsFn func(ctx context.Context) (map[dbus.ObjectPath]map[string]map[string]dbus.Variant, error)
 }
 
 // Open attaches to the system bus and requires a BlueZ adapter. It returns
@@ -912,12 +928,15 @@ func (b *BlueZ) audioRun(address string) uint64 {
 // peerStatusMark is the source's MediaPlayer1.Status as a refresh last saw it.
 // changed is false for the first sight of a device's status (its order against
 // audio already flowing is unknown); otherwise run and receiving are the sink's
-// receiving run and receipt freshness at the refresh that saw the change.
+// receiving run and receipt freshness at the refresh that saw the change, and
+// at is when that change was observed (so a later Play request can tell a
+// stale status from one reported after it).
 type peerStatusMark struct {
 	status    string
 	changed   bool
 	run       uint64
 	receiving bool
+	at        time.Time
 }
 
 // notePeerStatus records a change of the displayed source's MediaPlayer1.Status
@@ -932,6 +951,7 @@ func (b *BlueZ) notePeerStatus(objs map[dbus.ObjectPath]map[string]map[string]db
 	}
 	var run uint64
 	var receiving bool
+	var at time.Time
 	key := strings.ToUpper(device)
 	b.peerMu.Lock()
 	mark, had := b.peerStatus[key]
@@ -939,6 +959,7 @@ func (b *BlueZ) notePeerStatus(objs map[dbus.ObjectPath]map[string]map[string]db
 	if device != "" && status != "" && had && mark.status != status {
 		// The probes take the sink's own lock; call them outside peerMu.
 		run, receiving = b.audioRun(device), b.audioStreaming(device)
+		at = b.clockNow()
 	}
 
 	b.peerMu.Lock()
@@ -967,7 +988,7 @@ func (b *BlueZ) notePeerStatus(objs map[dbus.ObjectPath]map[string]map[string]db
 		}
 		b.peerStatus[key] = peerStatusMark{status: status}
 	case mark.status != status:
-		b.peerStatus[key] = peerStatusMark{status: status, changed: true, run: run, receiving: receiving}
+		b.peerStatus[key] = peerStatusMark{status: status, changed: true, run: run, receiving: receiving, at: at}
 	}
 }
 
@@ -1039,8 +1060,38 @@ func (b *BlueZ) clockNow() time.Time {
 
 // rememberCommand records the direction this daemon just commanded so the next
 // toggle can invert it instead of trusting a peer status that has not caught up.
-// Only Play/Pause carry a direction; a skip is not a playback state.
+// Only Play/Pause carry a direction; a skip is not a playback state. The
+// evidence baseline is read now; a caller that already took it before the D-Bus
+// round trip uses rememberCommandAt.
 func (b *BlueZ) rememberCommand(device, method string) {
+	status, run := b.requestEvidence(device)
+	b.rememberCommandAt(device, method, status, run)
+}
+
+// requestEvidence is the evidence a command request starts from: the source's
+// last observed MediaPlayer1.Status ("" when it exposes none or has never been
+// seen) and the sink's current receiving run. Capture it before the request is
+// sent, so evidence that predates it cannot later confirm an ignored command.
+func (b *BlueZ) requestEvidence(device string) (status string, run uint64) {
+	if device == "" {
+		return "", 0
+	}
+	key := strings.ToUpper(strings.TrimSpace(device))
+	b.peerMu.Lock()
+	mark, ok := b.peerStatus[key]
+	b.peerMu.Unlock()
+	if ok {
+		status = mark.status
+	}
+	return status, b.audioRun(device)
+}
+
+// rememberCommandAt records one Play/Pause and the evidence baseline it was
+// accepted against. A record outlives the toggle window: the direction memory
+// stops deciding toggles after commandMemoryWindow, but a projection still
+// needs the baseline to tell fresh peer/receiver evidence from the fact the
+// command was meant to replace.
+func (b *BlueZ) rememberCommandAt(device, method, status string, run uint64) {
 	if device == "" || (method != "Play" && method != "Pause") {
 		return
 	}
@@ -1051,12 +1102,9 @@ func (b *BlueZ) rememberCommand(device, method string) {
 	if b.cmdMemory == nil {
 		b.cmdMemory = make(map[string]commandRecord, commandMemoryDevices)
 	}
-	b.cmdMemory[key] = commandRecord{method: method, at: now}
-	for addr, rec := range b.cmdMemory {
-		if now.Sub(rec.at) > commandMemoryWindow {
-			delete(b.cmdMemory, addr)
-		}
-	}
+	b.cmdMemory[key] = commandRecord{method: method, at: now, seq: b.cmdSeq.Add(1), status: status, run: run}
+	// Expired records are kept only while the device stays known: they are
+	// bounded by the connected set (forgetCommands) and by this cap.
 	for len(b.cmdMemory) > commandMemoryDevices {
 		oldest, oldestAt := "", now
 		for addr, rec := range b.cmdMemory {
@@ -1074,8 +1122,49 @@ func (b *BlueZ) rememberCommand(device, method string) {
 	}
 }
 
+// lastCommand returns the most recent Play/Pause recorded for a device,
+// including one whose toggle window has lapsed.
+func (b *BlueZ) lastCommand(device string) (commandRecord, bool) {
+	if device == "" {
+		return commandRecord{}, false
+	}
+	key := strings.ToUpper(strings.TrimSpace(device))
+	b.cmdMu.Lock()
+	defer b.cmdMu.Unlock()
+	rec, ok := b.cmdMemory[key]
+	return rec, ok
+}
+
+// forgetCommands drops direction records for devices that are no longer
+// connected, so a reconnect cannot inherit a previous session's pending Play.
+func (b *BlueZ) forgetCommands(connected map[string]string) {
+	live := make(map[string]bool, len(connected))
+	for addr := range connected {
+		live[strings.ToUpper(addr)] = true
+	}
+	b.cmdMu.Lock()
+	defer b.cmdMu.Unlock()
+	for addr := range b.cmdMemory {
+		if !live[addr] {
+			delete(b.cmdMemory, addr)
+		}
+	}
+}
+
+// forgetCommand drops one record only if it is still the identified record, so
+// a newer command is never discarded.
+func (b *BlueZ) forgetCommand(device string, seq uint64) {
+	key := strings.ToUpper(strings.TrimSpace(device))
+	b.cmdMu.Lock()
+	defer b.cmdMu.Unlock()
+	if rec, ok := b.cmdMemory[key]; ok && rec.seq == seq {
+		delete(b.cmdMemory, key)
+	}
+}
+
 // rememberedCommand reports the direction this daemon last commanded for the
 // device while it is still recent enough to outrank the peer's lagging status.
+// The record itself is retained past the window for the projection baseline.
 func (b *BlueZ) rememberedCommand(device string) (string, bool) {
 	if device == "" {
 		return "", false
@@ -1091,7 +1180,6 @@ func (b *BlueZ) rememberedCommand(device string) (string, bool) {
 	// A clock that went backwards (or a test that reset it) must not keep a
 	// stale direction authoritative.
 	if now.Before(rec.at) || now.Sub(rec.at) > commandMemoryWindow {
-		delete(b.cmdMemory, key)
 		return "", false
 	}
 	return rec.method, true
@@ -1116,6 +1204,14 @@ func (b *BlueZ) Command(ctx context.Context, cmd Command) error {
 		b.observeCommand(CommandObservation{Device: device, Command: cmd, Err: ErrUnsupported})
 		return ErrUnsupported
 	}
+	// The baseline belongs to the request, not the reply: the peer's status and
+	// the sink's run at this moment are the facts a later confirmation must
+	// exceed.
+	requestStatus := ""
+	if path := findPlayerPath(objs, device); path != "" {
+		requestStatus = strProp(objs[path]["org.bluez.MediaPlayer1"], "Status")
+	}
+	requestRun := b.audioRun(device)
 	if err := b.sendCommand(ctx, target, cmd); err != nil {
 		callErr := fmt.Errorf("%s %s: %w", target.iface, target.method, err)
 		b.observeCommand(CommandObservation{
@@ -1123,7 +1219,7 @@ func (b *BlueZ) Command(ctx context.Context, cmd Command) error {
 		})
 		return callErr
 	}
-	b.rememberCommand(device, target.method)
+	b.rememberCommandAt(device, target.method, requestStatus, requestRun)
 	method := target.method
 	if target.iface == "org.bluez.MediaPlayer1" && panelOperation(cmd) != 0 {
 		method = "Press+Release"
@@ -1304,8 +1400,9 @@ func (b *BlueZ) playingFor(objs map[dbus.ObjectPath]map[string]map[string]dbus.V
 }
 
 // observedPlayingFor is playingFor without command memory: the peer's and the
-// sink's own evidence only. PlaybackDirection uses it to tell whether a Play
-// this daemon remembers has already been acted on.
+// sink's own evidence only. It is what a toggle past the memory window trusts,
+// and the raw observation a projection checks for evidence newer than a Play
+// request.
 func (b *BlueZ) observedPlayingFor(objs map[dbus.ObjectPath]map[string]map[string]dbus.Variant, playerProps map[string]dbus.Variant, device string) (bool, string) {
 	if b.ownsA2DPTransportFor(objs, device) {
 		receiving := b.audioStreaming(device)
@@ -1360,12 +1457,105 @@ func (b *BlueZ) directionFrom(objs map[dbus.ObjectPath]map[string]map[string]dbu
 	}
 	playing, evidence := b.playingFor(objs, playerProps, media.DeviceAddress)
 	direction := Direction{Present: true, Playing: playing, Evidence: evidence}
-	if playing && evidence == EvidenceMemory {
+	if evidence == EvidenceMemory && playing {
 		// A remembered Play keeps the next toggle a Pause, but whether the
 		// source has started is the peer's evidence, not the memory.
-		direction.Confirmed, _ = b.observedPlayingFor(objs, playerProps, media.DeviceAddress)
+		if rec, ok := b.lastCommand(media.DeviceAddress); ok && rec.method == "Play" {
+			direction.Confirmed = b.playEvidenceSince(playerProps, media.DeviceAddress, rec)
+		}
+	} else if playing {
+		// A Play whose evidence has not appeared yet is not observed playback
+		// even after the 2 s toggle window: the stale status or the tail of the
+		// pre-request run is the same fact the memory outranked, and sampling it
+		// again later does not make it fresh.
+		if rec, ok := b.lastCommand(media.DeviceAddress); ok && rec.method == "Play" {
+			if b.playEvidenceSince(playerProps, media.DeviceAddress, rec) {
+				// The evidence arrived and the toggle window has lapsed (this
+				// branch is the observed path), so the pending baseline has
+				// served its purpose.
+				b.forgetCommand(media.DeviceAddress, rec.seq)
+			} else {
+				direction.Playing, direction.Evidence = false, EvidenceMemory
+			}
+		}
 	}
 	return direction
+}
+
+// playEvidenceSince reports whether the source has shown playback evidence
+// newer than the Play request recorded in rec. It is the only fact that
+// confirms a remembered Play: its own audio or status reported after the
+// request, never the status or run that was already there when the daemon sent
+// the command (so an ignored quick Pause-to-Play stays paused).
+func (b *BlueZ) playEvidenceSince(playerProps map[string]dbus.Variant, device string, rec commandRecord) bool {
+	if strProp(playerProps, "Status") == "playing" {
+		if rec.status != "playing" {
+			// The source was not playing when the request was accepted, so a
+			// playing status now is new information.
+			return true
+		}
+		// It already said playing at the request; only a transition observed
+		// after the request (away and back) is fresh.
+		b.peerMu.Lock()
+		mark, observed := b.peerStatus[strings.ToUpper(device)]
+		b.peerMu.Unlock()
+		if observed && mark.status == "playing" && mark.changed && mark.at.After(rec.at) {
+			return true
+		}
+	}
+	// A receiving run that started after the request, not the run that was
+	// already flowing. Zero means no receipts at all.
+	run := b.audioRun(device)
+	return run != 0 && run != rec.run && b.audioStreaming(device)
+}
+
+// NoteAudioRun is called by the sink owner when its acquired transport starts
+// a new receiving run for device. Fresh receipts are playback evidence that
+// changes no BlueZ property, so no D-Bus signal publishes them: without this a
+// source that resumed after a pause/gap without an AVRCP report would stay
+// paused in the published state until something else changed. It reads the
+// object tree once per run (never per packet) and republishes the media
+// revision so a watcher - the Web UI's Now Playing card - resolves the
+// direction again and sees the receipt-backed playback.
+//
+// The run number scopes the invalidation: a notification for a superseded run,
+// a stream that has already stopped sending, or another source is ignored, so
+// a late callback cannot move a newer stream's state.
+func (b *BlueZ) NoteAudioRun(device string, run uint64) {
+	if device == "" || run == 0 {
+		return
+	}
+	if b.audioRun(device) != run || !b.audioStreaming(device) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	b.mu.Lock()
+	before := b.revision
+	b.mu.Unlock()
+	if err := b.refresh(ctx); err != nil {
+		return
+	}
+	// Re-check after the read: the run may have lapsed or a newer stream may
+	// have replaced it while BlueZ answered.
+	if b.audioRun(device) != run || !b.audioStreaming(device) {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.revision != before || !b.media.Present ||
+		!strings.EqualFold(b.media.DeviceAddress, device) {
+		// The refresh already published a change, or this source is no longer
+		// the displayed one.
+		return
+	}
+	media := b.media
+	b.revision++
+	media.Revision = b.revision
+	b.media = media
+	for _, ch := range b.subs {
+		deliverEvent(ch, Event{Kind: EventMedia, Media: media})
+	}
 }
 
 // --- A2DP repair -------------------------------------------------------------
@@ -1463,6 +1653,9 @@ func (b *BlueZ) setAdapterProperty(ctx context.Context, name string, value any) 
 }
 
 func (b *BlueZ) objects(ctx context.Context) (map[dbus.ObjectPath]map[string]map[string]dbus.Variant, error) {
+	if b.objectsFn != nil {
+		return b.objectsFn(ctx)
+	}
 	var objs map[dbus.ObjectPath]map[string]map[string]dbus.Variant
 	err := b.conn.Object(bluezService, bluezRoot).CallWithContext(ctx,
 		"org.freedesktop.DBus.ObjectManager.GetManagedObjects", 0).Store(&objs)
@@ -1565,6 +1758,9 @@ func (b *BlueZ) refresh(ctx context.Context) error {
 	}
 	b.connected = nextConnected
 	b.settleResumableLocked(objs, nextConnected, &media)
+	// A pending Play belongs to one connection: a reconnect must not inherit a
+	// previous session's evidence baseline.
+	b.forgetCommands(nextConnected)
 
 	if prevStatus.Present != status.Present || prevStatus.Powered != status.Powered ||
 		prevStatus.Discoverable != status.Discoverable || prevStatus.Name != status.Name ||

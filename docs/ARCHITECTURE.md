@@ -174,8 +174,8 @@ stopped and it still carries its track). A paused row keeps its track and frozen
 offers Play, which resumes the source through the same command path; it goes away when the source
 stops, disconnects or loses its track. A source that is connected but never played in this
 connection, or is stopped, adds no row (and no error card) even though it stays discoverable and
-controllable through the same service. Providers are ordered by the circle key's target priority,
-so the card's default row and the key agree on which player is current.
+controllable through the same service. The card orders visible providers independently of the
+physical key, which can still target a connected source without a row.
 
 The Bluetooth stack is native: BlueZ adapter power, incoming-connections and discoverable policy,
 pairing-agent support, paired-device listing and unpair, AVRCP transport and absolute volume, and

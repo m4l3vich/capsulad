@@ -146,11 +146,11 @@ func TestOverviewOmitsIdleConnectedBluetooth(t *testing.T) {
 	}
 }
 
-// TestOverviewNowPlayingOrdersByMediaKeyPriority: the card shows the first
-// provider, so the order is the circle key's target priority (a playing app
-// player, a paused app player, the Bluetooth source, any other app state) and
-// the card and the key agree on which player is current.
-func TestOverviewNowPlayingOrdersByMediaKeyPriority(t *testing.T) {
+// TestOverviewNowPlayingOrdersForDisplay: the card shows the first provider,
+// ordered for display as a playing app player, a paused app player, the
+// Bluetooth source, then any other app state. This is not a promise that the
+// physical key selects the same provider: the key ranks players independently.
+func TestOverviewNowPlayingOrdersForDisplay(t *testing.T) {
 	env := newTestEnv(t)
 	env.back.mu.Lock()
 	env.back.runs = append(env.back.runs, &frameworkv1.AppRun{

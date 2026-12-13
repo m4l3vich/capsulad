@@ -174,11 +174,13 @@ type Direction struct {
 	Playing  bool
 	Evidence string
 	// Confirmed is set only for a Playing direction that came from command
-	// memory: the source's own evidence (receipts, AVRCP status, transport
-	// state) already agrees that it is playing, so the Play this daemon sent
-	// has been acted on. Memory alone is never observed playback; memory plus
-	// agreeing peer evidence is, without waiting for the memory window to
-	// expire (an expiry publishes no event of its own).
+	// memory: the source's own evidence (a status transition or a receiving
+	// run) observed after the Play request has confirmed that it is playing,
+	// so the Play this daemon sent has been acted on. Memory alone is never
+	// observed playback, and neither is the status or the run that already
+	// existed when the command was sent; only evidence newer than the request
+	// is, without waiting for the memory window to expire (an expiry publishes
+	// no event of its own).
 	Confirmed bool
 }
 

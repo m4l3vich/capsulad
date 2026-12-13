@@ -16,6 +16,12 @@ const applying = ref(false)
 const confirmVersion = ref('')
 const connected = ref(socket.state === 'open')
 const active = computed(() => ['starting', 'downloading', 'deploying'].includes(status.value?.state))
+const stateLabel = computed(() => {
+  const state = status.value?.state
+  return ['idle', 'starting', 'downloading', 'deploying', 'succeeded', 'failed'].includes(state)
+    ? t(`coreUpdate.state.${state}`)
+    : t('coreUpdate.state.unknown')
+})
 const canInstall = computed(() => connected.value && !statusError.value && ['idle', 'succeeded', 'failed'].includes(status.value?.state) && !checking.value && !applying.value && checked.value?.available && checked.value.latest)
 
 let alive = false
@@ -126,11 +132,12 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="flex flex-col gap-3 rounded-box bg-base-200/60 p-3 sm:p-4">
+  <section class="flex flex-col gap-3 rounded-box bg-base-200/60 p-3 sm:p-4" aria-labelledby="core-update-title">
     <h2 id="core-update-title" class="card-title text-base">{{ $t('coreUpdate.title') }}</h2>
     <p class="text-sm">{{ $t('coreUpdate.current', { version: checked?.current || (status?.state === 'succeeded' && status.version) || session.version || '—' }) }}</p>
-    <div v-if="status && status.state !== 'idle'" role="status" aria-live="polite" class="text-sm">
-      <p v-if="!statusError">{{ $t('coreUpdate.loading') }}</p>
+    <div role="status" aria-live="polite" class="text-sm">
+      <p v-if="status">{{ stateLabel }}<template v-if="status.version"> · {{ status.version }}</template></p>
+      <p v-else-if="!statusError">{{ $t('coreUpdate.loading') }}</p>
       <p v-if="status?.error" class="text-error break-words">{{ status.error }}</p>
       <p v-if="statusError" class="text-warning break-words">{{ $t('coreUpdate.statusUnavailable') }} {{ statusError }}</p>
       <p v-if="checked && !checked.available">{{ $t('coreUpdate.upToDate', { version: checked.latest }) }}</p>
@@ -151,5 +158,5 @@ onUnmounted(() => {
         <button type="button" class="btn btn-warning" :disabled="!canInstall" :aria-busy="applying" @click="install">{{ $t('coreUpdate.install') }}</button>
       </template>
     </ModalDialog>
-  </div>
+  </section>
 </template>

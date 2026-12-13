@@ -1,5 +1,5 @@
 <script setup>
-import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onUnmounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { MediaAction, Topic } from '../proto/web_pb.js'
 import { liveState, useTopic } from '../lib/live.js'
@@ -16,7 +16,7 @@ import ApplicationView from './ApplicationView.vue'
 import Icon from '../components/Icon.vue'
 import { notify } from '../lib/toast.js'
 import { connectedBadge } from '../stores/overviewBluetooth.js'
-import { isActive, isBuffering, resumeOutcome, RESUME_PENDING_MS } from '../lib/nowPlaying.js'
+import { isActive, isBuffering, mediaReply, resumeOutcome, RESUME_PENDING_MS } from '../lib/nowPlaying.js'
 
 const { t } = useI18n()
 const { data, error, loading, refresh } = useTopic('overview')
@@ -25,6 +25,7 @@ const { data, error, loading, refresh } = useTopic('overview')
 // const loading = true
 // const refresh = () => { }
 const busy = ref('')
+let alive = true
 const selectedApp = ref('')
 const discoverable = ref(false)
 const incoming = ref(false)
@@ -45,7 +46,9 @@ const runs = computed(() => data.value?.runs || [])
 // and still holds its track), each with its own playbackState. A phone that
 // merely connected, a stopped player, an idle app and a provider whose players
 // cannot be read are absent, so the provider tabs and player list never offer a
-// row the user cannot act on. The first provider is the circle key's target.
+// row the user cannot act on. The first provider is only the card's default
+// display row; it is not a promise that the physical circle key picks the same
+// provider, because the key ranks players independently when it acts.
 // With none left the card falls back to "Nothing is playing."
 const providers = computed(() => data.value?.providers || [])
 const selected = computed(() => data.value?.selectedProviders || {})
@@ -104,22 +107,27 @@ watch(busy, (value) => {
   if (!value) syncBluetoothPolicy()
 })
 
+// Returns the daemon result on success and null on failure, so one command's
+// reply can be inspected (media acceptance) while every existing caller still
+// treats it as truthy/falsy. A reply that lands after the view is gone is
+// discarded: it must not toast, refresh or re-arm card state for another page.
 async function run(key, command, message) {
-  if (busy.value) return false
+  if (!alive || busy.value) return null
   if (liveState.value !== 'open') {
     notify.error(t('overview.speakerNotConnected'))
-    return false
+    return null
   }
   busy.value = key
   try {
-    await socket.request(command)
+    const result = await socket.request(command)
+    if (!alive) return null
     if (message) notify.success(message)
-    return true
+    return result
   } catch (err) {
-    notify.error(err?.message || t('overview.deviceRejected'))
-    return false
+    if (alive) notify.error(err?.message || t('overview.deviceRejected'))
+    return null
   } finally {
-    busy.value = ''
+    if (busy.value === key) busy.value = ''
   }
 }
 
@@ -504,55 +512,86 @@ function rowKey(provider, player) {
 
 // A Play on a paused row is accepted before the source acts on it, so the row
 // stays paused (the snapshot is authoritative) and its Play control shows a
-// pending spinner. The pending state ends when the live overview shows the row
-// playing or buffering, when the row leaves the card, on Pause, or at the
-// deadline, after which the row is plainly paused again with a toast. The
+// pending spinner. The pending state is owned per row: a Play or Pause on
+// another row never cancels it, which matters when a provider exposes several
+// players. It ends when the live overview shows the row playing or buffering,
+// when the row leaves the card, on Pause of that row, or at the deadline,
+// after which the row is plainly paused again with a toast. The per-row
 // generation guard keeps an old deadline from ending a newer press.
-const resumePending = ref('')
+const resumePending = reactive({})
+const resumeTimers = new Map()
 let resumeGeneration = 0
-let resumeTimer = null
 
-function clearResume() {
-  resumeGeneration++
-  if (resumeTimer) clearTimeout(resumeTimer)
-  resumeTimer = null
-  resumePending.value = ''
+function resumePendingAt(key) {
+  return !!resumePending[key]
+}
+
+function clearResume(key) {
+  const timer = resumeTimers.get(key)
+  if (timer) clearTimeout(timer)
+  resumeTimers.delete(key)
+  delete resumePending[key]
+}
+
+function clearResumes() {
+  for (const timer of resumeTimers.values()) clearTimeout(timer)
+  resumeTimers.clear()
+  for (const key of Object.keys(resumePending)) delete resumePending[key]
 }
 
 function startResume(key) {
-  clearResume()
+  clearResume(key)
+  if (!alive) return
   // The live overview may already show the row playing (its event can arrive
   // before the command's reply); then there is nothing to wait for.
   if (resumeOutcome(providers.value, key, rowKey) !== 'pending') return
-  const generation = resumeGeneration
-  resumePending.value = key
-  resumeTimer = setTimeout(() => {
-    if (generation !== resumeGeneration) return
-    resumeTimer = null
-    resumePending.value = ''
+  const generation = ++resumeGeneration
+  resumePending[key] = generation
+  const timer = setTimeout(() => {
+    if (!alive || resumePending[key] !== generation) return
+    resumeTimers.delete(key)
+    delete resumePending[key]
     notify.warning(t('overview.resumeTimedOut'))
   }, RESUME_PENDING_MS)
+  resumeTimers.set(key, timer)
 }
 
 watch(providers, (list) => {
-  if (resumePending.value && resumeOutcome(list, resumePending.value, rowKey) !== 'pending') clearResume()
+  for (const key of Object.keys(resumePending)) {
+    if (resumeOutcome(list, key, rowKey) !== 'pending') clearResume(key)
+  }
 })
 
-onUnmounted(clearResume)
+// Leaving Overview ends every pending Play and discards any command reply
+// still in flight, so no spinner, deadline toast or refresh leaks to another
+// page.
+onUnmounted(() => {
+  alive = false
+  clearResumes()
+})
 
 async function mediaAction(provider, player, action) {
+  const key = rowKey(provider, player)
   const resume = action === 'play' && !isActive(player)
-  if (action === 'pause') clearResume()
-  const ok = await run(`media:${rowKey(provider, player)}:${action}`, {
+  const result = await run(`media:${key}:${action}`, {
     media: {
       kind: provider.kind, appId: provider.appId, playerId: player.playerId, action: media[action]
     }
   })
-  if (ok && resume) startResume(rowKey(provider, player))
+  // A reply after navigation has no view to update; a null result is a
+  // transport or daemon error already reported by run().
+  if (!alive || !result) return
+  const reply = mediaReply(result)
+  if (!reply.accepted) {
+    notify.error(reply.detail || t('overview.deviceRejected'))
+    return
+  }
+  if (action === 'pause') clearResume(key)
+  if (resume) startResume(key)
   // Media transitions are asynchronous on the provider; one explicit resync
   // shows the accepted state without polling, and the live overview carries
   // the transition the source makes afterwards.
-  if (ok) await refresh()
+  await refresh()
 }
 
 function trackTime(ms) {
@@ -665,10 +704,10 @@ function trackTime(ms) {
                     v-if="showPlay(player) && !showPause(player)"
                     type="button"
                     class="btn btn-primary btn-xs"
-                    :disabled="!!busy || liveState !== 'open' || resumePending === rowKey(activeProvider, player)"
+                    :disabled="!!busy || liveState !== 'open' || resumePendingAt(rowKey(activeProvider, player))"
                     @click="mediaAction(activeProvider, player, 'play')"
                   >
-                    <span v-if="resumePending === rowKey(activeProvider, player)" class="loading loading-spinner loading-xs"></span>
+                    <span v-if="resumePendingAt(rowKey(activeProvider, player))" class="loading loading-spinner loading-xs"></span>
                     <Icon v-else size="20px">play_arrow</Icon>
                   </button>
                   <button

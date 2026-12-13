@@ -872,10 +872,11 @@ func (s *Server) mediaProviders(ctx context.Context, apps []*frameworkv1.Install
 	if provider := s.frameworkMediaProvider(ctx, assistant); provider != nil {
 		out = append(out, ranked{view: provider, rank: bluetoothNowPlayingRank})
 	}
-	// The card shows the first provider by default, so the order is the
-	// physical circle key's target priority: a provider with a playing player,
+	// Order visible providers for the card: a provider with a playing player,
 	// then one with a paused player, then the Bluetooth source, then one that is
-	// only buffering. Ties keep application-id order.
+	// only buffering. Ties keep application-id order. This is a display order,
+	// not a promise that the physical circle key picks the same provider: the
+	// key ranks players independently and can still target a source with no row.
 	sort.SliceStable(out, func(i, j int) bool {
 		if out[i].rank != out[j].rank {
 			return out[i].rank > out[j].rank
@@ -889,10 +890,11 @@ func (s *Server) mediaProviders(ctx context.Context, apps []*frameworkv1.Install
 	return views, nil
 }
 
-// Now Playing ranks. They mirror the system media controller's candidate
-// ranks (internal/daemon/media_control.go): an application player that is
-// playing (3) or paused (2) is the circle key's target before the Bluetooth
-// source, and any other application state (1) comes after it.
+// Now Playing display ranks. They use the same playing (3), paused (2) and
+// other (1) ordering as the system media controller's candidate ranks
+// (internal/daemon/media_control.go), so the default row is usually the one the
+// key would prefer. The key still selects among players itself, and can target
+// a connected source that has no card row, so this is not an identity guarantee.
 const (
 	nowPlayingRankPlaying   = 3
 	nowPlayingRankPaused    = 2

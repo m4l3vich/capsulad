@@ -308,10 +308,10 @@ feedback.
   transport state, never this daemon's command memory alone — and, as a paused row with Play, while
   it is `observed_paused`: it was observed playing during its current connection, its AVRCP player
   still reports a status other than stopped, and it still carries its track. A Play this daemon sent
-  becomes observed playback as soon as the peer's own evidence agrees, so a resume from the panel
-  flips the row on the phone's first report rather than after the two-second memory window; a Play
-  the peer ignores leaves the row paused. A source that merely connected (even one that still
-  reports the previous session's track) or is stopped adds no row and no error card, while the
+  becomes observed playback when a new peer status transition or sink receiving run confirms it.
+  Status and packets from before the command do not confirm a resume; a Play the peer ignores
+  leaves the row paused. A source that merely connected (even one that still reports the
+  previous session's track) or is stopped adds no row and no error card, while the
   physical key and the swipes still drive it, and so does `BluetoothMediaService.GetState`/`Command`
   directly — from a framework client on the socket or from the MCP `media_command` tool, neither of
   which needs a panel row.
@@ -491,19 +491,20 @@ feedback.
   advance (the browser does not extrapolate the position; each rebuild shows the source's reported
   position). A pause or resume made on the source itself is such a change: for a Bluetooth phone the
   row turns paused on its `MediaPlayer1.Status` change, not when its transport goes idle seconds
-  later (see the evidence order under **Media control**). *Ownership and interruption:* Play/Pause are the provider's `MediaPlayerService` command
-  or `BluetoothMediaService.Command`; the card is never optimistic. After an accepted Play on a
-  paused row the row stays paused and its Play control shows a pending spinner until the overview
-  shows the row playing or buffering, the row leaves the card, Pause is pressed, or 10 s pass — then
-  the pending state ends with a warning toast and the row is simply paused again (a generation guard
-  keeps an old deadline from ending a newer press). *Dismissal:* a paused row goes away when its
-  source stops, disconnects or exits (for an app, when its run ends — the radio's one-minute pause
-  hold), or loses its track; there is no separate timeout, so a phone that stays connected and
-  paused keeps its card. *Which row is current:* the card shows the first provider, ordered by the
-  circle key's own target priority — an app with a playing player, then an app with a paused
-  player, then the Bluetooth source, then an app that is only buffering — so the card's default row
-  and the key agree; the provider badge still switches to another row. It is a display policy, not
-  a change to discovery or control: the Overview app list still shows a stopped or paused app with
+  later (see the evidence order under **Media control**). Audio restarting on the same transport
+  can also update the card without a new AVRCP status. *Ownership and interruption:* Play/Pause
+  are the provider's `MediaPlayerService` command or `BluetoothMediaService.Command`; the card
+  is never optimistic. A rejected Play reports the provider's error immediately. After an
+  accepted Play on a paused row its control shows a spinner until the row is playing or
+  buffering, leaves the card, is paused again, or the user leaves Overview. Only an accepted
+  Play still pending after 10 s shows a timeout warning.
+  *Dismissal:* a paused row goes away when its source stops, disconnects, exits (for an app,
+  when its run ends — the radio's one-minute pause hold), or loses its track. There is no separate
+  timeout, so a phone that stays connected and paused keeps its card. *Which row is current:* by default the card shows the first visible
+  provider: an app with a playing player, an app with a resumable paused player, Bluetooth,
+  then an app that is only buffering. The provider badge switches rows. The card does not
+  change the circle key's target: the key can still act on a connected Bluetooth source even
+  when it has no card row. The Overview app list still shows a stopped or paused app with
   its launch control and its declared actions; a READY but idle provider is still reported and
   addressable through `capsulad-cli media list`, `AppInterfaceService` and
   `ListPlayers`/`WatchPlayers`; and the Bluetooth source stays readable and commandable through

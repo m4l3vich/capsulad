@@ -244,7 +244,7 @@ func mcpStateTool() mcpTool {
 		"Read one live snapshot the Web UI subscribes to. Topics: overview (device, audio, apps, runs, "+
 			"and the Now Playing media projection: players that are PLAYBACK_PLAYING or PLAYBACK_BUFFERING, "+
 			"or PLAYBACK_PAUSED and resumable with PLAY, each with its playback_state; idle, stopped and "+
-			"never-played providers are omitted, first provider is the circle key's target), settings, "+
+			"never-played providers are omitted, and the list is ordered for display), settings, "+
 			"application (needs app_id), diagnostics "+
 			"(logs and metrics), wakeword, access (the listener/credential status and the API-key list "+
 			"with its scopes) and wifi. Use this to observe state that a mutation streams to the Web UI, "+

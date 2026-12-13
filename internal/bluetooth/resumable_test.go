@@ -1,6 +1,7 @@
 package bluetooth
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -182,28 +183,28 @@ func TestMemoryResumableFollowsTheConnection(t *testing.T) {
 	m := NewMemory()
 	dev := Device{Address: resumableAddr, Name: "Test Phone"}
 	m.SimulateConnect(dev, MediaState{Title: "Scarlet Fire"})
-	if state, _ := m.Media(t.Context()); state.Resumable {
+	if state, _ := m.Media(context.Background()); state.Resumable {
 		t.Fatalf("connected paused source = %+v, want not resumable", state)
 	}
-	if err := m.Command(t.Context(), CommandPlay); err != nil {
+	if err := m.Command(context.Background(), CommandPlay); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.Command(t.Context(), CommandPause); err != nil {
+	if err := m.Command(context.Background(), CommandPause); err != nil {
 		t.Fatal(err)
 	}
-	if state, _ := m.Media(t.Context()); !state.Resumable || state.Playing {
+	if state, _ := m.Media(context.Background()); !state.Resumable || state.Playing {
 		t.Fatalf("paused after playing = %+v, want resumable", state)
 	}
 	m.SimulateStop()
-	if state, _ := m.Media(t.Context()); state.Resumable {
+	if state, _ := m.Media(context.Background()); state.Resumable {
 		t.Fatalf("stopped = %+v, want not resumable", state)
 	}
-	if err := m.Command(t.Context(), CommandPlay); err != nil {
+	if err := m.Command(context.Background(), CommandPlay); err != nil {
 		t.Fatal(err)
 	}
 	m.SimulateDisconnect(resumableAddr)
 	m.SimulateConnect(dev, MediaState{Title: "Scarlet Fire"})
-	if state, _ := m.Media(t.Context()); state.Resumable {
+	if state, _ := m.Media(context.Background()); state.Resumable {
 		t.Fatalf("reconnected paused source = %+v, want not resumable", state)
 	}
 }

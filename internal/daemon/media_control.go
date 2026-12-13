@@ -62,6 +62,14 @@ type audioRunEvidence interface {
 	SetAudioRunProbe(func(address string) uint64)
 }
 
+// audioRunNotifier is implemented by a Bluetooth manager that can republish the
+// source's state when the sink starts receiving again without a BlueZ property
+// change. It is what turns a receipt-driven resume into a WatchState event
+// instead of a poll.
+type audioRunNotifier interface {
+	NoteAudioRun(address string, run uint64)
+}
+
 func newSystemMediaController(d *Daemon) *systemMediaController {
 	// An acquired A2DP transport is absent from BlueZ's object tree and some
 	// sources expose a MediaControl1 without any MediaPlayer1.Status. The sink's

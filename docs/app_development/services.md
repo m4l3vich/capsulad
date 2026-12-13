@@ -656,11 +656,12 @@ is newer than the audio being received: a pause made on the phone is published (
 `observed_paused` when the source is resumable) on the status change itself, even though its last
 packets, or the silence some phones keep sending, arrive and the transport stays `active` for
 seconds; a `playing` the phone reports before its audio arrives is published as playing; audio that
-starts again after the report decides again. It is false when the only evidence is command memory (the daemon sent a command
-the source has not acted on) and whenever `present` is false. A `PLAY` this daemon sent counts as
-soon as the source's own evidence (status, transport or receipts) agrees, without waiting for the
-two-second memory window. In particular, a stale cached `playing=true` after this daemon paused the
-source is not observed playback.
+starts again after the report decides again and can update `WatchState` without a new AVRCP
+status. That update can carry a newer `revision` with unchanged track metadata.
+`observed_playing` is false when only command memory suggests playback or `present` is false.
+A `PLAY` sent by the daemon counts when a new status transition or sink receiving run confirms
+it, without waiting for the two-second toggle-memory window. A status or receiving run that
+predates the command does not confirm the resume, even after the toggle-memory window expires.
 
 `observed_paused` answers "is the source paused with something Play resumes". It is true when
 `present` is true, `observed_playing` is false, and the source was observed playing — its own

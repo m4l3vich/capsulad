@@ -521,6 +521,7 @@
     "applyUncertain": "The request outcome is unknown. Refresh status before trying again.",
     "refreshStatus": "Refresh status",
     "state": {
+      "idle": "No update in progress.",
       "starting": "Starting update…",
       "downloading": "Downloading update…",
       "deploying": "Deploying update; the daemon may restart…",

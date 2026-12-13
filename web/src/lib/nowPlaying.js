@@ -39,3 +39,18 @@ export function resumeOutcome(providers, key, keyOf) {
   }
   return 'gone'
 }
+
+/**
+ * One media command reply. The command settles only when the daemon's
+ * MediaResult says it was accepted; a rejection carries the provider's own
+ * detail, and a reply with no media result is never an acceptance. The caller
+ * uses this before arming the pending Play state, so a rejected command cannot
+ * leave a spinner behind.
+ */
+export function mediaReply(result) {
+  const media = result?.media
+  return {
+    accepted: media?.accepted === true,
+    detail: typeof media?.detail === 'string' ? media.detail : ''
+  }
+}

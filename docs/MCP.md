@@ -194,9 +194,9 @@ For an `assistant` key:
   resumed (an app player in `PLAYBACK_PAUSED` that advertises `PLAY`, the Bluetooth source
   while the framework reports it `observed_paused`). Each player carries its existing
   `playback_state`, so a client tells paused from playing without a new field; a stopped,
-  idle or merely connected source is not listed, and the first provider is the circle
-  key's current target. The operator `overview` is the same list. The
-  projection omits arbitrary source/media names (which can contain a configured radio
+  idle or merely connected source is not listed. The list is ordered for display; the
+  circle key can still target a connected source not shown here. The operator `overview` is
+  the same list. The projection omits arbitrary source/media names (which can contain a configured radio
   URL or Bluetooth peer name), adapter and pairing state, and diagnostic details.
 - `settings` shows the revision, volume, brightness and mode, startup sound, timezone,
   and display/ring resource information. `update_settings` changes only those writable

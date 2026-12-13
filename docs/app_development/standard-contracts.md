@@ -287,9 +287,9 @@ connected Bluetooth source that has not played in its current connection or is s
 installed media app with no ready run, and a provider whose players cannot be read add no row and
 no error card. A provider therefore controls whether its paused player stays on the card: report
 `PLAYBACK_PAUSED` with `MEDIA_PLAY` while `Play` can resume it, and `PLAYBACK_STOPPED` (or remove
-the player) when it cannot. Providers are ordered like the physical circle key's targets (a
-playing player, then a paused one, then the Bluetooth source, then any other state). This filtering
-does not change discovery or control: `ListPlayers`, `WatchPlayers`,
+the player) when it cannot. Visible providers are ordered for display: playing, resumable paused,
+Bluetooth, then buffering. The physical circle key can target a source without a row. This
+filtering does not change discovery or control: `ListPlayers`, `WatchPlayers`,
 `AppInterfaceService.ListInterfaces`, `capsulad-cli media list` and the MCP `media_command` tool
 still report and address idle or stopped providers, and the physical circle key falls back to
 `BluetoothMediaService` exactly as before.

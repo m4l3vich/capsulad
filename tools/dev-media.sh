@@ -4,11 +4,10 @@
 # Builds internal/daemon/testdata/mediafixture for the host and installs it as
 # the app `dev.media` in a simulator data directory, so the Overview media bar
 # has a real standard MediaPlayerService provider to render and control. The
-# fixture starts stopped, and Now Playing shows only playing players: with the
-# page open and no Bluetooth source connected, a short play_pause key press
-# (below) starts it, the row appears live, and a second press pauses it and
-# removes the row again. Play/Pause/Next/Previous on the row then use the same
-# routed contract the physical keys use.
+# fixture starts stopped: with the page open and no Bluetooth source connected,
+# a short play_pause key press (below) starts it and the row appears live.
+# A second press leaves a paused row with Play. Play/Pause/Next/Previous
+# on the row use the same routed contract as the physical keys.
 #
 # It is a test fixture packaged for development, never a product application:
 # do not install it on the speaker and do not copy it into a release.
@@ -42,12 +41,11 @@ Development-only standard media provider for the simulator. The executable is
 `mediafixture`, installed as `dev.media`; it is not a product application and
 must not be installed on the speaker.
 
-The fixture starts stopped. Now Playing lists only a player that reports
-`PLAYBACK_PLAYING`, so the Overview media card reads "Nothing is playing" until
-the fixture is started. Start and pause it with the normal transport path (the
-simulator panel key while no Bluetooth source is connected, or an explicit
-media command) and the Overview row appears and disappears through
-`WatchPlayers`; the browser does not poll.
+The fixture starts stopped, so Overview says "Nothing is playing" until
+playback starts. Use the simulator panel key (with no Bluetooth source
+connected) or an explicit media command. `WatchPlayers` keeps Overview
+current without polling: the row appears when playing and stays with a
+Play control when paused.
 EOF
 
 cat >"$PKG/manifest.toml" <<'EOF'
@@ -58,7 +56,6 @@ description = "Development-only media provider for the Web UI. Runs internal/dae
 background = true
 start_on_boot = true
 restart_on_failure = true
-single_instance = true
 provides = ["media_player"]
 
 [entrypoint]
@@ -102,9 +99,9 @@ routing the physical key uses:
 
 The row (Dev media → local.player, Aurora) must appear without a reload, and
 its buttons then use the normal routed contract. Repeat the short press to
-pause; the row must disappear. If a Bluetooth source is connected, the key
-targets that source instead (the physical key's documented fallback), so
-disconnect it or use an explicit media command in that case.
+pause; the row must keep its track and offer Play. Use Play to resume without
+reloading. If a Bluetooth source is connected, the key can target that source
+instead, so use the explicit media command when checking this fixture.
 
-No browser is launched by this script and no stopped/paused row is expected.
+No browser is launched by this script.
 EOF
