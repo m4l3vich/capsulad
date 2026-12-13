@@ -137,12 +137,14 @@ func TestFatBootHookPreflightOnStockPath(t *testing.T) {
 			data := filepath.Join(root, "data")
 			initDir := filepath.Join(root, "init")
 			bin := filepath.Join(root, "bin")
-			for _, dir := range []string{data, initDir, bin} {
+			profileDir := filepath.Join(root, "profile.d")
+			usrBin := filepath.Join(root, "usr-bin")
+			for _, dir := range []string{data, initDir, bin, profileDir, usrBin} {
 				if err := os.MkdirAll(dir, 0755); err != nil {
 					t.Fatal(err)
 				}
 			}
-			for _, name := range []string{"tr", "mkdir", "date"} {
+			for _, name := range []string{"tr", "mkdir", "date", "cat", "chmod", "ln"} {
 				path, err := exec.LookPath(name)
 				if err != nil {
 					t.Fatal(err)
@@ -160,10 +162,11 @@ func TestFatBootHookPreflightOnStockPath(t *testing.T) {
 				t.Fatal(err)
 			}
 			writeTestFile(t, data, "capsulad", "#!/bin/sh\nexit 0\n", 0755)
+			writeTestFile(t, data, "capsulad-cli", "#!/bin/sh\nexit 0\n", 0755)
 			// A large existing log proves the guard precedes even log truncation.
 			log := strings.Repeat("x", 65537)
 			writeTestFile(t, data, "boot.log", log, 0644)
-			script := strings.NewReplacer("DIR=/data/capsulad", "DIR="+data, "INITDIR=/etc/init.d", "INITDIR="+initDir, "/proc/device-tree/compatible", compatible, "/etc/os-release", osRelease).Replace(string(body))
+			script := strings.NewReplacer("DIR=/data/capsulad", "DIR="+data, "INITDIR=/etc/init.d", "INITDIR="+initDir, "/etc/profile.d", profileDir, "/usr/bin", usrBin, "/proc/device-tree/compatible", compatible, "/etc/os-release", osRelease).Replace(string(body))
 			writeTestFile(t, root, "hook", script, 0755)
 			// Include wc for the log size check, but not sed or awk.
 			wc, err := exec.LookPath("wc")
@@ -187,6 +190,25 @@ func TestFatBootHookPreflightOnStockPath(t *testing.T) {
 				if len(out) == 0 {
 					t.Fatal("guard did not explain refusal")
 				}
+				for _, path := range []string{filepath.Join(usrBin, "capsulad-cli"), filepath.Join(profileDir, "capsulad.sh")} {
+					if _, err := os.Lstat(path); !os.IsNotExist(err) {
+						t.Fatalf("refused preflight wrote %s", path)
+					}
+				}
+				return
+			}
+			link := filepath.Join(usrBin, "capsulad-cli")
+			if target, err := os.Readlink(link); err != nil || target != filepath.Join(data, "capsulad-cli") {
+				t.Fatalf("capsulad-cli link = %q, %v", target, err)
+			}
+			profile, err := os.ReadFile(filepath.Join(profileDir, "capsulad.sh"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, want := range []string{`export CAPSULAD_DATA_DIR="` + data + `"`, `export PATH="` + data + `:$PATH"`} {
+				if !strings.Contains(string(profile), want) {
+					t.Fatalf("profile missing %q: %s", want, profile)
+				}
 			}
 		})
 	}
@@ -199,11 +221,11 @@ func TestFatFreshHealthFailureHandsBackVendorBeforeRollback(t *testing.T) {
 	t.Cleanup(func() { runtimeGOOS = oldOS; _, _ = selectDeployProfile("rockchip-stock") })
 	root, data, bundle := t.TempDir(), t.TempDir(), t.TempDir()
 	initDir, bin := filepath.Join(root, "init"), filepath.Join(root, "bin")
-	if err := os.MkdirAll(initDir, 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(bin, 0755); err != nil {
-		t.Fatal(err)
+	profileDir, usrBin := filepath.Join(root, "profile.d"), filepath.Join(root, "usr-bin")
+	for _, dir := range []string{initDir, bin, profileDir, usrBin} {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
 	}
 	writeTestFile(t, bin, "pgrep", "#!/bin/sh\nexit 1\n", 0755)
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
@@ -225,7 +247,7 @@ func TestFatFreshHealthFailureHandsBackVendorBeforeRollback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	hook := strings.NewReplacer("DIR=/data/capsulad", "DIR="+data, "INITDIR=/etc/init.d", "INITDIR="+initDir, "/proc/device-tree/compatible", compatible, "/etc/os-release", osRelease).Replace(string(body))
+	hook := strings.NewReplacer("DIR=/data/capsulad", "DIR="+data, "INITDIR=/etc/init.d", "INITDIR="+initDir, "/etc/profile.d", profileDir, "/usr/bin", usrBin, "/proc/device-tree/compatible", compatible, "/etc/os-release", osRelease).Replace(string(body))
 	writeTestFile(t, bundle, "boot/S99capsulad.sh", hook, 0755)
 	writeTestFile(t, bundle, "boot/S99sysmon.sh", "#!/bin/sh\nexit 0\n", 0755)
 	count := filepath.Join(root, "health-count")
