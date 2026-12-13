@@ -42,6 +42,7 @@ image) was exercised; host-only and image-only evidence never closes a device ga
 | MCP frontend | Host only | No third-party client, no device run, no maximum-size staged upload | [MCP.md](MCP.md#proof-level-and-limits) |
 | Script hosts | Device: QuickJS run; MicroPython reached `APP_READY` | What a MicroPython app does after readiness on the unit | [app_development/manifest.md](app_development/manifest.md) |
 | Personal wakewords | Device: native training and replay | Per-word acoustic acceptance, daily false-alarm rate, multi-word cadence on the RK3308 | [WAKEWORD.md](WAKEWORD.md#numerical-and-device-evidence) |
+| Unattended synthetic wakeword training | Host: negative file reservation and real CNEG export, duplicate-source and output collision checks | No Vast.ai GPU run or acoustic acceptance demonstrated | [WAKEWORD.md](WAKEWORD.md#unattended-synthetic-training-on-vastai) |
 | Apps, packaging and deployment | Device: package install/replace, runs reaching `APP_READY`; host: bundle migration ordering, environment and failure rollback | Radio playback, real MQTT broker, install-while-stopped, on-device migration script | [app_development/packaging-deployment.md](app_development/packaging-deployment.md) |
 | Online provenance verifier | Host: verifier and deployment-tooling tests, byte-identical prebuilt archives, signed packaged-handler smoke, Go-to-Node signature and nonce exchange, live GitHub/Sigstore evidence fixtures | No Vercel deployment or physical-device signing check observed; response signatures are not remote-execution proof | [ONLINE_PROVENANCE.md](ONLINE_PROVENANCE.md#deployment-evidence) |
 | Install-time provenance and consent | Host: digest-bound confirmation and receipt regressions, CLI terminal acceptance/decline, signed-in Chromium simulator upload and daemon restart with the fixture verifier stopped | No physical-device install or production-verifier result | [ONLINE_PROVENANCE.md](ONLINE_PROVENANCE.md#installation-checks-and-confirmation) |
@@ -913,8 +914,17 @@ recorded, and Capsule-15 remains unverified.
 **Mute dimming (host, simulator backend frames).** `TestFatMuteRingFrames` checks the Fat ring
 fade in and fade out, restoration of a selected blue baseline after the delay with the top light
 still red, and top indicator release on unmute. `TestMutedIndicatorLifetimeFollowsSettingsChange`
-checks Mini's two rear pixels at quarter intensity, live policy changes and release on unmute.
+checks Mini's inner rear pair (logical pixels 11 and 0) at half intensity, the flanking pair
+(pixels 10 and 1) at quarter intensity, live policy changes and release on unmute.
 This does not measure optical brightness or timing on either speaker.
+
+**Mini mute dimming (RK3308 stock, driver submission).** On Buildroot 2022.11.1,
+development build `1.0.0-100-g8b77056-dirty-mini-mute4` booted with the microphone still muted
+and the existing 60-second dim delay. The output log recorded the bright bottom pixels and the
+start of the fade after the delay. A ring brightness change forced a successful write of the
+steady dimmed frame: red 128 at logical pixels 11 and 0, red 64 at 10 and 1, all others off.
+The same frame was written again after restoring brightness to 0.82. This verifies driver
+submission, not the physical position or optical brightness of the LEDs.
 
 **Indicator backend writer (Capsule-14, digital read-back).** A cross-compiled
 `TestLiveIndicator` from `internal/backend/rockchip` drove the real LED-class channels with

@@ -456,11 +456,11 @@ func (d *Daemon) startMicIndicator() {
 	// A policy change replaces the current pattern and invalidates any fade.
 	d.micParams = params
 	d.micRingDimmed = immediate
-	level, fadeIn := 1.0, muteFadeIn
+	fadeIn := muteFadeIn
 	if immediate {
-		level, fadeIn = 0.25, 0
+		fadeIn = 0
 	}
-	if err := d.setMicRingLevelLocked(level, fadeIn); err != nil {
+	if err := d.setMicRingLevelLocked(1, fadeIn); err != nil {
 		d.logs.Errorf("daemon", "", "muted indication: %v", err)
 		return
 	}
@@ -524,13 +524,18 @@ func (d *Daemon) nextMicIndicatorGenerationLocked() uint64 {
 }
 
 func (d *Daemon) setMicRingLevelLocked(level, fadeIn float64) error {
+	d.micRingLevel = level
 	var frame presentations.Content
 	if d.micRingDimmed {
-		// The two rear pixels straddle the logical origin (12 o'clock).
-		n := int(d.resources[d.ringResourceID()].GetRing().GetPixelCount())
+		// The rear pattern is symmetric about 12 o'clock, between the
+		// last pixel and pixel zero. Scale both pairs during unmute.
+		n := int(d.resources[d.micIndicator.ResourceID].GetRing().GetPixelCount())
 		pixels := make([]backend.RGB, n)
-		pixels[0] = scaleColor(backend.RGB{R: 255}, level)
+		red := backend.RGB{R: 255}
+		pixels[0] = scaleColor(red, 0.5*level)
 		pixels[n-1] = pixels[0]
+		pixels[1] = scaleColor(red, 0.25*level)
+		pixels[n-2] = pixels[1]
 		frame = presentations.RingFrame(pixels)
 	} else {
 		params := cloneParams(d.micParams)
@@ -538,7 +543,6 @@ func (d *Daemon) setMicRingLevelLocked(level, fadeIn float64) error {
 		params["fade_in"] = fadeIn
 		frame = presentations.RingEffect("system.ring.indicator", params)
 	}
-	d.micRingLevel = level
 	return d.updateAppPresentation(routing.SystemAppID, "", d.micIndicator, frame)
 }
 
@@ -583,7 +587,7 @@ func (d *Daemon) fadeOutMicIndicatorGen(gen uint64, dim bool) {
 		d.releaseMicRingLocked("dimmed")
 	} else if d.micCaptureID != "" {
 		d.micRingDimmed = true
-		_ = d.setMicRingLevelLocked(0.25, 0)
+		_ = d.setMicRingLevelLocked(1, 0)
 	}
 }
 

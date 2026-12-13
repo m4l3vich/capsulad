@@ -127,7 +127,7 @@ activation carries what a turn needs).
 | `master_volume` | float | `[0,1]` control position on the device's logarithmic master taper. 0 is exact silence, 1 is unity, 0.05 is about -57 dBFS and 0.5 is about -30 dBFS. The mixer applies the gain; apps must not treat the value as a linear amplitude. |
 | `microphone_muted` | bool | Global mute. |
 | `touch_hold_mode` | enum | `TOUCH_HOLD_SUMMON` or `TOUCH_HOLD_TO_TALK`. |
-| `muted_microphone_indicator` | `{mode, delay_ms}` | When to dim the mute indication: `MUTED_INDICATOR_IMMEDIATE`, `MUTED_INDICATOR_DELAY` or `MUTED_INDICATOR_UNTIL_UNMUTED` (do not dim). `MUTED_INDICATOR_MODE_UNSPECIFIED` behaves as delay. `delay_ms` applies to the delay mode; `0` means 30000 ms. When dimmed, Fat releases the ring and keeps the top indicator red; Mini keeps two rear ring pixels red at 25% intensity. |
+| `muted_microphone_indicator` | `{mode, delay_ms}` | When to dim the mute indication: `MUTED_INDICATOR_IMMEDIATE`, `MUTED_INDICATOR_DELAY` or `MUTED_INDICATOR_UNTIL_UNMUTED` (do not dim). `MUTED_INDICATOR_MODE_UNSPECIFIED` behaves as delay. `delay_ms` applies to the delay mode; `0` means 30000 ms. When dimmed, Fat releases the ring and keeps the top indicator red; Mini lights logical ring pixels 11 and 0 red at 50% intensity and pixels 10 and 1 at 25%. |
 | `timezone` | string | IANA zone; empty follows the firmware. Apps inherit it as `TZ`. |
 | `brightness_mode` | map<string,string> | `const` or `auto` per display/ring resource. |
 | `bluetooth_incoming_connections` | bool | Accept inbound links. |

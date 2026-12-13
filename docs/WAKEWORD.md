@@ -494,6 +494,65 @@ Word files end in `_word.wav`; `_background.wav` inside `-samples` is treated as
 `-negatives` must be the warm `CNEG0002` file; a cold corpus is rejected. Reported negative exposure
 sums only original bodies, so borrowed preroll is not counted twice.
 
+### Unattended synthetic training on Vast.ai
+
+`tools/train_synthetic_wakeword.py` runs the whole job on a worker you provision. Its default
+TTS model is [Qwen3-TTS VoiceDesign](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign):
+it generates varied voices from text descriptions and needs neither voice reference clips nor
+a connection to the speaker. `--tts-model` accepts another compatible VoiceDesign snapshot
+(local directory or Hugging Face model ID); use `--tts-revision` to pin a Hub commit.
+`--language` selects the spoken language and the Capsulad artifact language.
+
+Prepare a [negative dataset manifest](../tools/build_wakeword_negatives.py) and its local audio
+files **on the worker**. Include unrelated speech (preferably in the target language, with
+confusable phrases), room noise, and optionally music. Nothing in that dataset should contain
+the target wake phrase. Keep recordings and their derivatives together when assigning splits.
+Provide at least three separate noise files and two separate speech files per `train`, `tune` and
+`test` split. The job reserves whole files for the offline trainer's room and speech takes and
+leaves at least two noise files in each split, so each corpus noise stream can warm up using a
+different file. Use noise clips at least 1 s long and speech clips at least 0.5 s long;
+the existing corpus size and license limits still apply.
+
+On an [SSH-enabled Vast.ai PyTorch instance](https://docs.vast.ai/pytorch), use a persistent
+directory for the checkout, inputs, Hugging Face cache and results. The commands below assume
+Python 3.12 with `venv`, a CUDA-capable PyTorch image, Go 1.22.6 or newer on `PATH`, and Linux
+packages `ffmpeg`, `sox` and `tmux`. A 24 GB GPU is a conservative starting choice, not a
+measured minimum. Synthesis uses CUDA by default; `--device cpu` is available. The corpus
+builder and Capsulad fitter use CPU either way.
+
+In the Capsulad checkout on the instance:
+
+```sh
+python3 -m venv --system-site-packages .venv-waketrain
+.venv-waketrain/bin/python -m pip install 'qwen-tts==0.1.1'
+tmux new -s wakeword
+```
+
+In that tmux session, run the job (adjust the manifest and output paths):
+
+```sh
+set -o pipefail
+.venv-waketrain/bin/python tools/train_synthetic_wakeword.py \
+  --word 'Маруся' --language ru --model-id word.marusia \
+  --negatives /workspace/negatives/dataset.json \
+  --output /workspace/results/marusia \
+  2>&1 | tee /workspace/marusia-training.log
+```
+
+Detach with `Ctrl-b d`; reattach with `tmux attach -t wakeword`. `Ctrl-C` cancels the job. The
+command logs corpus preparation, synthesis progress and native training stages. The output must
+be a new directory. A failed gate, synthesis error or cancellation before publication leaves
+no result directory and does not change an earlier run. The job doesn't rent or stop the Vast
+instance; copy the results off the worker before terminating it.
+
+Success publishes `<model-id>.json`, `training-receipt.json` and `negatives.provenance.json.gz`.
+The receipt identifies the weights or Hub revision, synthetic prompts, dataset inputs and model
+checksum. Copy only `<model-id>.json` for use with Capsulad's [model store](#multiple-wakewords-and-app-binding);
+this job doesn't install or enable it. The native gate tests held-out utterances, not held-out
+speakers: it splits independent synthesized takes by content, so train and test can share
+voice descriptions. Passing certifies those inputs, not recall or false activations on a real
+microphone. Validate on new live utterances and background before enabling the model by default.
+
 ## Resource and operational limits
 
 The RK3308 exposes 239,840 kB RAM and no swap; exhausting memory gets the daemon OOM-killed, so keep

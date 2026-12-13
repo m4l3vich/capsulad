@@ -79,9 +79,9 @@ feedback.
 - **Mic mute feedback.** The ring fades in over 250 ms on effective mute: Fat lights four red
   pixels (logical indices 4–7) and Mini keeps its three red pixels (5–7). With **Dim the mic mute
   indicator** set to a delay, the bright ring fades out after that delay. Fat releases the ring
-  to its selected baseline and keeps the separate top indicator red. Mini keeps the two rear
-  pixels (11 and 0, either side of 12:00) red at 25% of the normal indicator intensity, subject to
-  the configured ring brightness. **Never** keeps the bright pattern; a stored **Immediately**
+  to its selected baseline and keeps the separate top indicator red. Mini lights 11:30 and 12:30
+  (logical pixels 11 and 0) at 50% red intensity and 10:30 and 1:30 (pixels 10 and 1) at 25%, subject
+  to the configured ring brightness. **Never** keeps the bright pattern; a stored **Immediately**
   policy starts in the dimmed state. Changing the setting while muted applies the new policy and
   restarts its delay. Another capture can obscure ring feedback. Unmuting fades out any remaining
   mute lights and releases their captures, restoring the selected outputs.

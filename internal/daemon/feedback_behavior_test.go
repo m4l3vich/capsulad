@@ -340,7 +340,7 @@ func TestMutedIndicatorLifetimeFollowsSettingsChange(t *testing.T) {
 	}
 	sim := simulatorOf(t, d)
 	bright := func() bool { return matchesMuteRing(sim.RingSnapshot(), 5, 3, 255) }
-	dim := func() bool { return matchesMuteRing(sim.RingSnapshot(), 11, 2, 64) }
+	dim := func() bool { return matchesMiniDimMuteRing(sim.RingSnapshot()) }
 
 	setIndicator(settings.MutedUntilUnmute, 30000)
 	d.setMuted(true)
@@ -364,7 +364,7 @@ func TestMutedIndicatorLifetimeFollowsSettingsChange(t *testing.T) {
 	waitFor(t, 3*time.Second, "full indication restored", bright)
 
 	setIndicator(settings.MutedDelay, 300)
-	waitFor(t, 3*time.Second, "two rear LEDs at quarter intensity after the delay", dim)
+	waitFor(t, 3*time.Second, "Mini 50% inner and 25% outer rear pixels after the delay", dim)
 	if !d.audio.Muted() {
 		t.Fatal("dimming changed the mute state")
 	}
@@ -378,6 +378,19 @@ func TestMutedIndicatorLifetimeFollowsSettingsChange(t *testing.T) {
 	waitFor(t, 3*time.Second, "unmute returns ownership to the selected ring app", func() bool {
 		return !d.audio.Muted() && d.router.Current("light.ring.main").SelectedAppID == ringAppID
 	})
+}
+
+func matchesMiniDimMuteRing(frame backend.RingFrame) bool {
+	want := [12]backend.RGB{0: {R: 128}, 1: {R: 64}, 10: {R: 64}, 11: {R: 128}}
+	if len(frame.Pixels) != len(want) {
+		return false
+	}
+	for i, px := range frame.Pixels {
+		if px != want[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // TestRapidMuteToggleKeepsIndication covers unmuting and muting again before
