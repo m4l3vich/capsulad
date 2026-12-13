@@ -369,23 +369,21 @@ func (d *Daemon) indicatorResourceID() string {
 	return ""
 }
 
-// updateMicIndicator implements the user-selected muted-indication lifetime as
-// a temporary system capture over the ring baseline. It never changes mute
-// state and is distinct from the app microphone watchdog.
+// updateMicIndicator applies the user-selected mute feedback policy with system
+// captures. It never changes mute state and is distinct from the app microphone
+// watchdog.
 func (d *Daemon) updateMicIndicator(muted bool) {
 	if muted {
 		d.startMicIndicator()
 		return
 	}
 	d.indicatorMu.Lock()
-	gen := d.micGen
-	if d.profile().MuteIndicator.NoFade {
-		d.releaseMicIndicatorLocked("unmuted")
-		d.indicatorMu.Unlock()
-		return
-	}
+	gen := d.nextMicIndicatorGenerationLocked()
+	active := d.micCaptureID != "" || d.micTopCaptureID != ""
 	d.indicatorMu.Unlock()
-	go d.fadeOutMicIndicatorGen(gen, "unmuted")
+	if active {
+		go d.fadeOutMicIndicatorGen(gen, false)
+	}
 }
 
 // indicatorParams builds the muted indication: red on the bottom three pixels,
@@ -408,9 +406,6 @@ func cloneParams(in presets.Params) presets.Params {
 
 func (d *Daemon) startMicIndicator() {
 	ringID := d.ringResourceID()
-	if ringID == "" {
-		return
-	}
 	// A muted microphone indication must never be covered by a quiet output.
 	// Release quiet captures before asserting the indicator; osdMu guards the
 	// admission/activity state and the router calls are non-blocking.
@@ -429,6 +424,16 @@ func (d *Daemon) startMicIndicator() {
 	snap := d.user.Get().Values
 	d.indicatorMu.Lock()
 	defer d.indicatorMu.Unlock()
+	gen := d.nextMicIndicatorGenerationLocked()
+	d.startMicTopIndicatorLocked()
+	if ringID == "" {
+		return
+	}
+	immediate := snap.MutedIndicator == settings.MutedImmediate
+	if immediate && d.profile().MuteIndicator.ReleaseRingWhenDimmed {
+		d.releaseMicRingLocked("dimmed")
+		return
+	}
 	if d.micIndicator == nil {
 		pres, err := d.openAppPresentation(routing.SystemAppID, "", ringID)
 		if err != nil {
@@ -438,27 +443,27 @@ func (d *Daemon) startMicIndicator() {
 		d.micIndicator = pres
 	}
 	indicator := d.profile().MuteIndicator
-	params := indicatorParams(0.25, 1.0)
+	const muteFadeIn = 0.25
+	params := indicatorParams(muteFadeIn, 1)
 	if indicator.Count > 0 {
 		params["start"], params["count"] = indicator.Start, indicator.Count
-	}
-	if indicator.NoFade {
-		params["fade_in"] = 0.0
 	}
 	params, err := presets.ValidateParams(mustPreset("system.ring.indicator"), params)
 	if err != nil {
 		d.logs.Errorf("daemon", "", "muted indication: %v", err)
 		return
 	}
-	// Re-assert the full indication on every start: a lifetime change can
-	// arrive while a previous expiry fade is in progress, and the fade must
-	// not be allowed to leave the indication dimmed.
-	if err := d.updateAppPresentation(routing.SystemAppID, "", d.micIndicator, presentations.RingEffect("system.ring.indicator", params)); err != nil {
+	// A policy change replaces the current pattern and invalidates any fade.
+	d.micParams = params
+	d.micRingDimmed = immediate
+	level, fadeIn := 1.0, muteFadeIn
+	if immediate {
+		level, fadeIn = 0.25, 0
+	}
+	if err := d.setMicRingLevelLocked(level, fadeIn); err != nil {
 		d.logs.Errorf("daemon", "", "muted indication: %v", err)
 		return
 	}
-	d.micParams = params
-	d.micGen++
 	if d.micCaptureID == "" {
 		cap, err := d.acquireAppCapture(routing.SystemAppID, "", ringID, d.micIndicator.ID, routing.TouchNone, false)
 		if err != nil {
@@ -468,13 +473,17 @@ func (d *Daemon) startMicIndicator() {
 		d.micCaptureID = cap.ID
 		d.logs.Infof("daemon", "", "microphone muted indication active (capture=%s mode=%d)", cap.ID, snap.MutedIndicator)
 	}
-	d.startMicTopIndicatorLocked()
-	d.armMicIndicatorLocked(snap)
+	if !immediate && snap.MutedIndicator != settings.MutedUntilUnmute {
+		delay := time.Duration(snap.MutedIndicatorDelayMS) * time.Millisecond
+		if delay <= 0 {
+			delay = 30 * time.Second
+		}
+		d.micTimer = time.AfterFunc(delay, func() { d.fadeOutMicIndicatorGen(gen, true) })
+	}
 }
 
-// startMicTopIndicatorLocked lights the separate top indicator red for the
-// same mute period as the ring indication. It is best-effort: a device without
-// the resource keeps the ring-only indication.
+// startMicTopIndicatorLocked lights the separate top indicator red until unmute,
+// independently of how long the ring stays bright.
 func (d *Daemon) startMicTopIndicatorLocked() {
 	topID := d.indicatorResourceID()
 	if topID == "" {
@@ -503,87 +512,59 @@ func (d *Daemon) startMicTopIndicatorLocked() {
 	}
 }
 
-// armMicIndicatorLocked applies the configured indication lifetime to the
-// current mute period. The mode and delay are live settings, so a re-arm
-// replaces any pending expiry instead of letting the old timer hide the new
-// policy early.
-func (d *Daemon) armMicIndicatorLocked(values settings.UserSettings) {
+// nextMicIndicatorGenerationLocked invalidates a pending timeout or fade before
+// changing policy or mute state, even if a callback already started.
+func (d *Daemon) nextMicIndicatorGenerationLocked() uint64 {
 	if d.micTimer != nil {
 		d.micTimer.Stop()
 		d.micTimer = nil
 	}
-	switch values.MutedIndicator {
-	case settings.MutedImmediate:
-		d.releaseMicIndicatorLocked("immediate")
-	case settings.MutedUntilUnmute:
-		// Keep it until an explicit unmute.
-	default:
-		delay := time.Duration(values.MutedIndicatorDelayMS) * time.Millisecond
-		if delay <= 0 {
-			delay = 30 * time.Second
-		}
-		gen := d.micGen
-		// The timer cannot be captured by the callback: AfterFunc may run the
-		// function before this assignment completes. Hand the identity over a
-		// channel instead so the callback and the arming path never share a
-		// mutable variable.
-		ready := make(chan *time.Timer, 1)
-		timer := time.AfterFunc(delay, func() { d.expireMicIndicator(<-ready, gen) })
-		ready <- timer
-		d.micTimer = timer
-	}
+	d.micGen++
+	return d.micGen
 }
 
-// expireMicIndicator fades an indication only when its timer still owns the
-// current mute period. A callback that was already running when a settings
-// update re-armed the lifetime must not hide the fresh indication.
-func (d *Daemon) expireMicIndicator(timer *time.Timer, gen uint64) {
-	d.indicatorMu.Lock()
-	current := d.micTimer == timer && d.micCaptureID != "" && d.micGen == gen
-	d.indicatorMu.Unlock()
-	if !current {
-		return
+func (d *Daemon) setMicRingLevelLocked(level, fadeIn float64) error {
+	var frame presentations.Content
+	if d.micRingDimmed {
+		// The two rear pixels straddle the logical origin (12 o'clock).
+		n := int(d.resources[d.ringResourceID()].GetRing().GetPixelCount())
+		pixels := make([]backend.RGB, n)
+		pixels[0] = scaleColor(backend.RGB{R: 255}, level)
+		pixels[n-1] = pixels[0]
+		frame = presentations.RingFrame(pixels)
+	} else {
+		params := cloneParams(d.micParams)
+		params["intensity"] = level
+		params["fade_in"] = fadeIn
+		frame = presentations.RingEffect("system.ring.indicator", params)
 	}
-	if d.profile().MuteIndicator.NoFade {
-		d.indicatorMu.Lock()
-		if d.micTimer == timer && d.micGen == gen {
-			d.releaseMicIndicatorLocked("expired")
-		}
-		d.indicatorMu.Unlock()
-		return
-	}
-	d.fadeOutMicIndicatorGen(gen, "expired")
+	d.micRingLevel = level
+	return d.updateAppPresentation(routing.SystemAppID, "", d.micIndicator, frame)
 }
 
-// fadeOutMicIndicatorGen tapers the indication to black before releasing the
-// capture. The generation counter aborts a fade that races a fresh mute: each
-// step re-checks the generation and writes while holding the indicator lock, so
-// a fresh mute either aborts the fade before the frame or restores full
-// intensity after it; an in-flight step can never leave the indication dimmed.
-func (d *Daemon) fadeOutMicIndicatorGen(gen uint64, reason string) {
-	d.indicatorMu.Lock()
-	if d.micCaptureID == "" || d.micIndicator == nil || d.micGen != gen {
-		d.indicatorMu.Unlock()
-		return
-	}
-	p := d.micIndicator
-	base := cloneParams(d.micParams)
-	d.indicatorMu.Unlock()
-
+// A timeout fades only the bright ring; the separate top light must stay red
+// while muted. On unmute, fade the remaining indication and release both
+// resources. Every frame and terminal transition belongs to the same generation.
+func (d *Daemon) fadeOutMicIndicatorGen(gen uint64, dim bool) {
 	const steps = 6
+	var ringLevel float64
 	for i := 1; i <= steps; i++ {
 		d.indicatorMu.Lock()
-		if d.micCaptureID == "" || d.micIndicator == nil || d.micGen != gen {
+		if d.micGen != gen {
 			d.indicatorMu.Unlock()
 			return
 		}
-		intensity, _ := base["intensity"].(float64)
-		level := intensity * (1 - float64(i)/steps)
-		params := cloneParams(base)
-		params["intensity"] = level
-		params["fade_in"] = 0.0
-		_ = d.updateAppPresentation(routing.SystemAppID, "", p, presentations.RingEffect("system.ring.indicator", params))
-		if d.micIndicatorTop != nil {
+		if i == 1 {
+			if dim {
+				d.micTimer = nil
+			}
+			ringLevel = d.micRingLevel
+		}
+		level := 1 - float64(i)/steps
+		if d.micCaptureID != "" {
+			_ = d.setMicRingLevelLocked(ringLevel*level, 0)
+		}
+		if !dim && d.micTopCaptureID != "" {
 			_ = d.updateAppPresentation(routing.SystemAppID, "", d.micIndicatorTop,
 				presentations.IndicatorFrame(scaleColor(backend.RGB{R: 255}, level)))
 		}
@@ -596,30 +577,31 @@ func (d *Daemon) fadeOutMicIndicatorGen(gen uint64, reason string) {
 	if d.micGen != gen {
 		return
 	}
-	d.releaseMicIndicatorLocked(reason)
+	if !dim {
+		d.releaseMicIndicatorLocked("unmuted")
+	} else if d.profile().MuteIndicator.ReleaseRingWhenDimmed {
+		d.releaseMicRingLocked("dimmed")
+	} else if d.micCaptureID != "" {
+		d.micRingDimmed = true
+		_ = d.setMicRingLevelLocked(0.25, 0)
+	}
 }
 
-func (d *Daemon) releaseMicIndicatorLocked(reason string) {
-	if d.micTimer != nil {
-		d.micTimer.Stop()
-		d.micTimer = nil
-	}
-	if d.micCaptureID == "" && d.micTopCaptureID == "" && d.micIndicator == nil && d.micIndicatorTop == nil {
-		return
-	}
-	ringID := d.ringResourceID()
-	selected := false
+func (d *Daemon) releaseMicRingLocked(reason string) {
 	if d.micCaptureID != "" {
-		sel := d.router.Current(ringID)
-		selected = sel.SelectedCaptureID == d.micCaptureID
 		d.releaseAppCapture(routing.SystemAppID, "", d.micCaptureID)
 		d.micCaptureID = ""
+		d.logs.Infof("daemon", "", "muted ring indication released (%s)", reason)
 	}
 	if d.micIndicator != nil {
-		_ = d.updateAppPresentation(routing.SystemAppID, "", d.micIndicator, presentations.Blank())
 		d.closeAppPresentation(routing.SystemAppID, "", d.micIndicator)
 		d.micIndicator = nil
 	}
+}
+
+func (d *Daemon) releaseMicIndicatorLocked(reason string) {
+	d.nextMicIndicatorGenerationLocked()
+	d.releaseMicRingLocked(reason)
 	if d.micTopCaptureID != "" {
 		d.releaseAppCapture(routing.SystemAppID, "", d.micTopCaptureID)
 		d.micTopCaptureID = ""
@@ -628,11 +610,6 @@ func (d *Daemon) releaseMicIndicatorLocked(reason string) {
 		_ = d.updateAppPresentation(routing.SystemAppID, "", d.micIndicatorTop, presentations.Blank())
 		d.closeAppPresentation(routing.SystemAppID, "", d.micIndicatorTop)
 		d.micIndicatorTop = nil
-	}
-	if !selected {
-		d.logs.Infof("daemon", "", "muted indication %s but was obscured by another capture (%s)", reason, d.router.Current(ringID).SelectedAppID)
-	} else {
-		d.logs.Infof("daemon", "", "muted indication %s; selected ring baseline restored", reason)
 	}
 }
 

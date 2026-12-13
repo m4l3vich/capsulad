@@ -537,7 +537,7 @@ const sections = computed(() => [
     id: 'microphone',
     icon: SETTINGS_SECTION_ICONS.microphone,
     title: t('settings.microphone'),
-    keywords: ['microphone', 'mic', 'mute', 'hide', 'delay', 'indicator', 'privacy']
+    keywords: ['microphone', 'mic', 'mute', 'dim', 'hide', 'delay', 'indicator', 'privacy']
   },
   {
     id: 'bluetooth',
@@ -850,7 +850,7 @@ function jumpTo(id) {
           <div class="flex flex-col gap-3">
             <MicrophoneControl class="[&>label]:flex-row-reverse [&>label]:justify-between" />
             <label class="flex flex-col gap-1.5 text-sm sm:flex-row sm:items-center sm:justify-between sm:gap-3">
-              <span class="font-medium">{{ $t('settings.hideMuted') }}</span>
+              <span class="font-medium">{{ $t('settings.dimMuted') }}</span>
               <select
                 v-model="ui.indicator"
                 class="select select-bordered select-sm w-full sm:w-64"

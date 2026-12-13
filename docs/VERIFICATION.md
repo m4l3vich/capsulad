@@ -910,6 +910,12 @@ envelope, and the Ring app's `extend_to_indicator` mirror of the extra rendered 
 This is host evidence; no deployed daemon or optical output for this path has been
 recorded, and Capsule-15 remains unverified.
 
+**Mute dimming (host, simulator backend frames).** `TestFatMuteRingFrames` checks the Fat ring
+fade in and fade out, restoration of a selected blue baseline after the delay with the top light
+still red, and top indicator release on unmute. `TestMutedIndicatorLifetimeFollowsSettingsChange`
+checks Mini's two rear pixels at quarter intensity, live policy changes and release on unmute.
+This does not measure optical brightness or timing on either speaker.
+
 **Indicator backend writer (Capsule-14, digital read-back).** A cross-compiled
 `TestLiveIndicator` from `internal/backend/rockchip` drove the real LED-class channels with
 the framework's `channelIndicator` writer and read each `brightness` attribute back. Red,

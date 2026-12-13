@@ -620,7 +620,7 @@ func TestSimulatorVerticalSlice(t *testing.T) {
 		return !hasInputStream(d, "test.assistant") && d.router.Current("light.ring.main").SelectedAppID != "test.assistant"
 	})
 
-	// Muted indication is a temporary system capture and never changes mute state.
+	// Dimming the system capture never changes mute state.
 	if err := d.writeUserSettings([]string{"muted_microphone_indicator"}, func(v *settings.UserSettings) {
 		v.MutedIndicator = settings.MutedDelay
 		v.MutedIndicatorDelayMS = 500
@@ -633,13 +633,11 @@ func TestSimulatorVerticalSlice(t *testing.T) {
 		defer d.indicatorMu.Unlock()
 		return d.micCaptureID != ""
 	})
-	waitFor(t, 3*time.Second, "muted indication expiry", func() bool {
-		d.indicatorMu.Lock()
-		defer d.indicatorMu.Unlock()
-		return d.micCaptureID == ""
+	waitFor(t, 3*time.Second, "dimmed mute indication", func() bool {
+		return matchesMuteRing(simulatorOf(t, d).RingSnapshot(), 11, 2, 64)
 	})
 	if !d.audio.Muted() {
-		t.Fatal("muted indication expiry changed mute state")
+		t.Fatal("dimming changed mute state")
 	}
 	d.setMuted(false)
 

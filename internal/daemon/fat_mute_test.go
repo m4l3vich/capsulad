@@ -122,9 +122,8 @@ func TestPhysicalMuteIndicator(t *testing.T) {
 	})
 }
 
-// The physical switch and software preference share one effective state.
-// The ring capture uses the Fat geometry, and releases directly to the
-// baseline on unmute rather than leaving a fading privacy indication.
+// Physical mute fades in on the Fat geometry. The dim timeout fades only
+// the ring, yielding to the user's baseline without clearing the top light.
 func TestFatMuteRingFrames(t *testing.T) {
 	d, cancel, _ := newTestDaemonPrepared(t, func(d *Daemon) {
 		p := profile.RK3308FatStock
@@ -132,7 +131,8 @@ func TestFatMuteRingFrames(t *testing.T) {
 	})
 	defer cancel()
 	if err := d.writeUserSettings([]string{"muted_microphone_indicator"}, func(v *settings.UserSettings) {
-		v.MutedIndicator = settings.MutedUntilUnmute
+		v.MutedIndicator = settings.MutedDelay
+		v.MutedIndicatorDelayMS = 900
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -142,34 +142,70 @@ func TestFatMuteRingFrames(t *testing.T) {
 		defer d.micMuteApplyMu.Unlock()
 		return d.micStateInitialized && d.micPhysicalResolved && !d.lastMuted && !d.audio.Muted()
 	})
-	d.handlePhysicalMicSwitch(0)
-	sim := d.dev.(*backend.Simulator)
-	waitFor(t, 3*time.Second, "four red mute pixels submitted", func() bool {
-		frame := sim.RingSnapshot()
-		if len(frame.Pixels) != 12 {
+	ringID := d.ringResourceID()
+	waitForAppSelection(t, d, ringID, ringAppID)
+	d.builtins.ring.applySettings(0, []settings.AppSettingView{
+		{Key: "effect", Value: `"static"`, HasValue: true},
+		{Key: "palette", Value: `"#0000ff"`, HasValue: true},
+		{Key: "brightness", Value: "1", HasValue: true},
+	})
+	sim := simulatorOf(t, d)
+	matchesBaseline := func() bool {
+		pixels := sim.RingSnapshot().Pixels
+		if len(pixels) != 12 {
 			return false
 		}
-		for i, px := range frame.Pixels {
-			if i >= 4 && i <= 7 {
-				if px != (backend.RGB{R: 255}) {
-					return false
-				}
-			} else if px != (backend.RGB{}) {
+		for _, px := range pixels {
+			if px != (backend.RGB{B: 255}) {
 				return false
 			}
 		}
 		return true
+	}
+	waitFor(t, 3*time.Second, "selected blue baseline", matchesBaseline)
+	d.handlePhysicalMicSwitch(0)
+	red := backend.RGB{R: 255}
+	fadingRingWithTopRed := func() bool {
+		frame := sim.RingSnapshot()
+		if len(frame.Pixels) != 12 {
+			return false
+		}
+		level := frame.Pixels[4].R
+		return level > 0 && level < 255 && matchesMuteRing(frame, 4, 4, level) &&
+			sim.IndicatorSnapshot().Color == red
+	}
+	waitFor(t, 3*time.Second, "Fat ring fading in alongside a red top indicator", fadingRingWithTopRed)
+	waitFor(t, 3*time.Second, "four full red mute pixels", func() bool {
+		return matchesMuteRing(sim.RingSnapshot(), 4, 4, 255)
 	})
-	d.indicatorMu.Lock()
-	fade := d.micParams["fade_in"]
-	d.indicatorMu.Unlock()
-	if fade != float64(0) {
-		t.Fatalf("Fat mute fade-in = %v, want zero", fade)
+	waitFor(t, 3*time.Second, "Fat ring fading out without dimming the top indicator", fadingRingWithTopRed)
+	waitFor(t, 3*time.Second, "selected baseline restored while the top indicator stays red", func() bool {
+		return d.router.Current(ringID).SelectedAppID == ringAppID &&
+			matchesBaseline() && sim.IndicatorSnapshot().Color == red
+	})
+	if !d.audio.Muted() {
+		t.Fatal("dimming changed the mute state")
 	}
 	d.handlePhysicalMicSwitch(1)
-	waitFor(t, 3*time.Second, "mute capture released", func() bool {
-		d.indicatorMu.Lock()
-		defer d.indicatorMu.Unlock()
-		return d.micCaptureID == ""
+	waitFor(t, 3*time.Second, "unmute releases the remaining top indicator", func() bool {
+		return !d.audio.Muted() && matchesBaseline() &&
+			d.router.Current(indicatorResource).SelectedCaptureID == "" &&
+			sim.IndicatorSnapshot().Color == (backend.RGB{})
 	})
+}
+
+func matchesMuteRing(frame backend.RingFrame, start, count int, red uint8) bool {
+	if len(frame.Pixels) != 12 {
+		return false
+	}
+	for i, px := range frame.Pixels {
+		var want backend.RGB
+		if (i-start+len(frame.Pixels))%len(frame.Pixels) < count {
+			want.R = red
+		}
+		if px != want {
+			return false
+		}
+	}
+	return true
 }

@@ -258,11 +258,11 @@ type Brightness struct {
 	AnimationStep float64
 }
 
-// MuteIndicator selects the contiguous logical pixels and transition timing.
+// MuteIndicator selects the bright logical pixels and the dimmed ring policy.
 type MuteIndicator struct {
-	Start  int64
-	Count  int64
-	NoFade bool
+	Start                 int64
+	Count                 int64
+	ReleaseRingWhenDimmed bool
 }
 
 // Profile is one device configuration. It is inert data.
@@ -519,7 +519,7 @@ var RK3308FatStock = Profile{
 		GCPercent:   50,
 	},
 	Brightness:      RK3308Rev4Stock.Brightness,
-	MuteIndicator:   MuteIndicator{Start: 4, Count: 4, NoFade: true},
+	MuteIndicator:   MuteIndicator{Start: 4, Count: 4, ReleaseRingWhenDimmed: true},
 	VendorProcesses: []string{"sysmon", "voice-agent"},
 }
 

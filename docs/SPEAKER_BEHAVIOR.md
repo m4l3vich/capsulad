@@ -17,12 +17,7 @@ The switch silences the stock `speex` capture path on Capsule-14; see
 [verification](VERIFICATION.md#fat-capsula-jailbroken-stock-host-verified-hardware-gates-open).
 An electrical cutoff remains unverified. The verification record separates operator testing
 from host evidence.
-Fat microphone mute uses a normal framework ring capture: four steady red pixels
-at 4:30, 5:30, 6:30 and 7:30 (logical indices 4–7), without a fade on
-appearance or release. Its configured immediate, delayed or until-unmute lifetime
-still applies; another capture may obscure it, and release restores the selected
-baseline. Mini keeps its existing three-pixel faded indication. Effective mute
-is the OR of the physical switch and software preference. Each subsequent
+Fat microphone mute is the OR of the physical switch and software preference. Each subsequent
 effective-state edge plays the corresponding mute/unmute cue through normal
 framework playback, not preference writes that leave the effective state
 unchanged. Startup and the first resolution of an initially unknown physical
@@ -81,6 +76,15 @@ feedback.
   window (`schedule_enabled` with local `HH:MM` bounds) turns the baseline into an explicit blank
   frame outside those hours while volume, mute, alert and application captures keep priority; the
   selected effect returns at the next boundary without reopening the presentation.
+- **Mic mute feedback.** The ring fades in over 250 ms on effective mute: Fat lights four red
+  pixels (logical indices 4–7) and Mini keeps its three red pixels (5–7). With **Dim the mic mute
+  indicator** set to a delay, the bright ring fades out after that delay. Fat releases the ring
+  to its selected baseline and keeps the separate top indicator red. Mini keeps the two rear
+  pixels (11 and 0, either side of 12:00) red at 25% of the normal indicator intensity, subject to
+  the configured ring brightness. **Never** keeps the bright pattern; a stored **Immediately**
+  policy starts in the dimmed state. Changing the setting while muted applies the new policy and
+  restarts its delay. Another capture can obscure ring feedback. Unmuting fades out any remaining
+  mute lights and releases their captures, restoring the selected outputs.
 - **Idle work.** Blank and static outputs render on changes to content, ownership or brightness;
   animated baselines and overlays keep their normal cadence. The output writer still answers the
   watchdog while idle. The mixer waits when no playback is open; it opens the backend only for PCM

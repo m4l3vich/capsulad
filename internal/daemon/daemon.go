@@ -342,6 +342,8 @@ type Daemon struct {
 	recCaptureID     string
 	recIndicator     *presentations.Presentation
 	micParams        presets.Params
+	micRingLevel     float64
+	micRingDimmed    bool
 	osdMu            sync.Mutex
 	osdPres          *presentations.Presentation
 	osdCapture       string

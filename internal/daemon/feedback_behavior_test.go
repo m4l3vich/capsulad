@@ -338,47 +338,45 @@ func TestMutedIndicatorLifetimeFollowsSettingsChange(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	indicatorActive := func() bool {
-		d.indicatorMu.Lock()
-		defer d.indicatorMu.Unlock()
-		return d.micCaptureID != ""
-	}
-	waitIndicator := func(what string, want bool) {
-		t.Helper()
-		waitFor(t, 3*time.Second, what, func() bool { return indicatorActive() == want })
-	}
+	sim := simulatorOf(t, d)
+	bright := func() bool { return matchesMuteRing(sim.RingSnapshot(), 5, 3, 255) }
+	dim := func() bool { return matchesMuteRing(sim.RingSnapshot(), 11, 2, 64) }
 
 	setIndicator(settings.MutedUntilUnmute, 30000)
 	d.setMuted(true)
-	waitIndicator("muted indication", true)
-	if !d.audio.Muted() {
-		t.Fatal("muted indication changed the mute state")
-	}
+	waitFor(t, 3*time.Second, "full Mini mute indication", bright)
 
-	// "Until unmute" -> "after 200 ms" while still muted must hide it.
-	setIndicator(settings.MutedDelay, 200)
-	waitIndicator("muted indication expires after the newly selected delay", false)
-	if !d.audio.Muted() {
-		t.Fatal("muted indication expiry changed the mute state")
-	}
-
-	// Back to "until unmute": it reappears and must outlive the old timer.
+	// A delay change takes effect without a new mute edge. Interrupt the
+	// fade in progress with Never; its old completion must not dim the ring.
+	setIndicator(settings.MutedDelay, 500)
+	waitFor(t, 3*time.Second, "Mini ring fading out", func() bool {
+		d.indicatorMu.Lock()
+		expired := d.micTimer == nil
+		d.indicatorMu.Unlock()
+		frame := sim.RingSnapshot()
+		if !expired || len(frame.Pixels) != 12 {
+			return false
+		}
+		level := frame.Pixels[5].R
+		return level > 0 && level < 255 && matchesMuteRing(frame, 5, 3, level)
+	})
 	setIndicator(settings.MutedUntilUnmute, 30000)
-	waitIndicator("muted indication returns for the until-unmute policy", true)
-	time.Sleep(500 * time.Millisecond)
-	if !indicatorActive() {
-		t.Fatal("a re-armed until-unmute indication was hidden by a stale expiry timer")
+	waitFor(t, 3*time.Second, "full indication restored", bright)
+
+	setIndicator(settings.MutedDelay, 300)
+	waitFor(t, 3*time.Second, "two rear LEDs at quarter intensity after the delay", dim)
+	if !d.audio.Muted() {
+		t.Fatal("dimming changed the mute state")
 	}
 
-	// A delay applied to an active indication must expire it from now.
-	setIndicator(settings.MutedDelay, 300)
-	waitIndicator("active indication expires when the delay policy is selected", false)
+	setIndicator(settings.MutedUntilUnmute, 30000)
+	waitFor(t, 3*time.Second, "full indication restored from dim", bright)
+	setIndicator(settings.MutedImmediate, 30000)
+	waitFor(t, 3*time.Second, "immediate mode also uses the dim pattern", dim)
 
 	d.setMuted(false)
-	waitFor(t, 3*time.Second, "unmute releases the indication", func() bool {
-		d.indicatorMu.Lock()
-		defer d.indicatorMu.Unlock()
-		return d.micCaptureID == "" && d.micIndicator == nil
+	waitFor(t, 3*time.Second, "unmute returns ownership to the selected ring app", func() bool {
+		return !d.audio.Muted() && d.router.Current("light.ring.main").SelectedAppID == ringAppID
 	})
 }
 
