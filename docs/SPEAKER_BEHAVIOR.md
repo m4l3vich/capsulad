@@ -503,14 +503,21 @@ feedback.
   display baseline is never covered by a disconnect notice. The native A2DP sink is verified armed
   for the current adapter generation before the adapter can be made connectable or discoverable; a
   lost registration is repaired before the next connect and a failed one is reported as not ready.
-  A connection is also verified to have an A2DP transport: within about five seconds of the profile
-  request, a source without a
-  `MediaTransport1` carrying the A2DP sink UUID is reported with the sentence "audio link is not
+  A connection is also verified to have an A2DP transport. The source that connected sets up its
+  own profiles first: the native sink asks it for none while it does, because an outgoing request
+  at that moment competes with the source's setup for BlueZ's single per-device profile connect.
+  Once the sink is ready and BlueZ identifies an audio source, that source has about two
+  seconds to configure an A2DP transport. If none appears, status reports "audio link is not
   A2DP" and the daemon asks that source for its A2DP source profile (`Device1.ConnectProfile`,
-  UUID `0000110a`) once per connection — it never disconnects the source to renegotiate, so a peer
-  that will not bring A2DP up keeps its link and its verdict; a second verdict inside the same
-  connection is refused, bounded by a two-minute window, and a newer connection or a disconnect
-  cancels a pending verdict. A source's pause and resume follow its A2DP transport: when the source
+  UUID `0000110a`) once on that connection. A busy reply or local D-Bus deadline is not a
+  failure verdict: the daemon observes the outcome for a bounded time without asking again.
+  An idle configured A2DP transport counts; audio need not be playing.
+  Native AVRCP recovery follows the A2DP transport. The source gets its own chance to set up
+  AVRCP, including time for an in-flight setup to finish or fail, before the daemon makes its
+  one request (`0000110e`). A refusal leaves the link and audio alone. It never disconnects the
+  source to renegotiate. Each connection owns its pending work and request budget: another
+  source or a watcher resync does not consume or renew it, and that source's disconnect ends
+  it. A source's pause and resume follow its A2DP transport: when the source
   suspends (or removes) the transport, the native stream ends — decoded audio already queued drains,
   the transport handle is released once and its descriptor closed — and the source stays paused;
   when it starts again, on the same transport object or on a new one it configured, that transport
@@ -535,9 +542,10 @@ feedback.
   abandoned A2DP is device-dependent. A connected audio source stays present without a player
   object, disconnecting another device never stops the active source, slow consumers resynchronize
   against current state rather than retaining a lost disconnect, and one active native source is the
-  supported model. Volume sync is two way for display, one way for gain: a level the source reports
-  becomes the framework master (phone slider → speaker), and a speaker-side change is written back to
-  the source's AVRCP register so the phone's display follows. That write is a mirror, never a second
+  supported model. Pairing, restarting and replacing a Bluetooth transport keep the speaker's
+  stored master; the source's first reported level is not a slider move. The speaker mirrors its
+  master when absolute volume becomes available. Subsequent source slider changes update the master,
+  and speaker-side changes are written back to the source. That write is a mirror, never a second
   gain stage: the framework mixer's canonical taper stays the only attenuation on the native sink,
   and the PulseAudio fallback applies that same taper locally because it bypasses the mixer. A
   report within one AVRCP step of a level written in the last 900 ms is therefore treated as an echo

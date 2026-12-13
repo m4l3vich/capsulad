@@ -4,8 +4,8 @@ import (
 	"context"
 	"errors"
 	"math"
+	"sort"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -420,10 +420,36 @@ func (d *Daemon) applyBluetoothSourceVolume(volume uint16) {
 	d.logs.Infof("bluetooth", "", "master volume synced from the source: %d%%", int(math.Round(level*100)))
 }
 
+// syncBluetoothSourceVolume consumes the same revisioned observation for
+// live events and overflow recovery. A newly observed transport has no
+// authority over the listening level: start by mirroring the speaker master.
+func (d *Daemon) syncBluetoothSourceVolume(last uint64) uint64 {
+	observation := d.bt.SourceVolume()
+	if !observation.Available || observation.Revision <= last {
+		return last
+	}
+	if last < observation.Baseline {
+		d.mirrorBluetoothVolume(d.user.Get().Values.MasterVolume)
+	} else {
+		d.applyBluetoothSourceVolume(observation.Level)
+	}
+	return observation.Revision
+}
+
 // watchBluetooth owns the connect/disconnect notifications, the audio route,
 // and volume mirroring. Everything is driven by manager events; there is no
 // polling ticker, so a source-side change reaches the framework as soon as
 // BlueZ reports it.
+// servicesResolvedLinkEvent reports the one link change that may re-enter a
+// session verdict after the discovery budget expired: a connected peer's SDP
+// services became resolved. Other EventLink changes are wake-ups for a verdict
+// already in flight, not reasons to start another full one.
+func servicesResolvedLinkEvent(ev bluetooth.Event) bool {
+	return ev.Kind == bluetooth.EventLink &&
+		ev.Detail == bluetooth.LinkReasonServicesResolved &&
+		strings.TrimSpace(ev.DeviceAddress) != ""
+}
+
 func (d *Daemon) watchBluetooth() {
 	if d.bt == nil {
 		return
@@ -437,34 +463,49 @@ func (d *Daemon) watchBluetooth() {
 	// A source may already be connected when the daemon starts; the manager
 	// seeds its state without emitting a connect event.
 	//
-	// Session verification is generation-scoped: a new connection bumps the
-	// generation and cancels the pending verdict, a disconnect does the same, and
-	// daemon shutdown cancels through d.ctx. The guard bounds the single A2DP
-	// profile request per source.
-	gen := &atomic.Uint64{}
+	// Session verification is scoped to (address, actual connection): a new
+	// connection or a disconnect advances that address's generation and cancels
+	// only its pending verdict. A watcher resync reuses the live generation, so
+	// it judges a coalesced event without renewing that peer's request budget,
+	// and another device's connection never cancels this peer's verdict. The
+	// guard bounds the single A2DP request per connection.
 	sessions := newBTSessionGuard()
-	var verifyCancel context.CancelFunc
-	stopVerify := func() {
-		if verifyCancel != nil {
-			verifyCancel()
-			verifyCancel = nil
-		}
-	}
-	startVerify := func(address string, audioReady <-chan struct{}) {
+	registry := newBTSessionRegistry()
+	startVerify := func(address string, generation uint64, audioReady <-chan struct{}) {
 		if strings.TrimSpace(address) == "" {
 			return
 		}
-		stopVerify()
-		ctx, cancel := context.WithTimeout(d.ctx, btSessionVerifyDeadline+btSessionRequestDeadline+30*time.Second)
-		verifyCancel = cancel
-		current := gen.Add(1)
-		go d.verifyBluetoothSession(ctx, address, audioReady, sessions, current, func() bool {
-			return gen.Load() == current
-		})
+		// The verdict's worst case: the SDP budget, the source's A2DP window,
+		// the A2DP request, a locally timed-out/busy request's outcome wait,
+		// the AVRCP window, a provisional AVRCP connect's bounded settle, the
+		// AVRCP request and its busy outcome. Every leg is individually
+		// bounded; the outer context only guarantees the whole verdict ends.
+		ctx, cancel := context.WithTimeout(d.ctx,
+			btSDPDeadline+btSessionVerifyDeadline+btAVRCPWindow+6*btSessionRequestDeadline+30*time.Second)
+		run := &btSessionRun{cancel: cancel}
+		if prev := registry.begin(address, run); prev != nil {
+			prev()
+		}
+		go func() {
+			defer cancel()
+			current := func() bool { return ctx.Err() == nil && registry.current(address, generation) }
+			for {
+				awaitingDiscovery := d.verifyBluetoothSession(ctx, address, audioReady, sessions, generation, current)
+				if !registry.finish(address, run, awaitingDiscovery && ctx.Err() == nil) {
+					return
+				}
+			}
+		}()
 	}
-	defer stopVerify()
+	startIfIdle := func(address string, generation uint64, audioReady <-chan struct{}) {
+		if !registry.hasActive(address) {
+			startVerify(address, generation, audioReady)
+		}
+	}
+	defer registry.cancelAll()
 	for _, restored := range d.ensureConnectedBluetoothRoutes() {
-		startVerify(restored.Address, restored.AudioReady)
+		generation, _ := registry.connect(restored.Address)
+		startVerify(restored.Address, generation, restored.AudioReady)
 	}
 	d.publishUI(uichanges.Bluetooth)
 	ring := &bluetoothNotice{}
@@ -473,6 +514,7 @@ func (d *Daemon) watchBluetooth() {
 		ring.close(d)
 		display.close(d)
 	}()
+	volumeRevision := d.syncBluetoothSourceVolume(0)
 	for {
 		var ringDone, displayDone <-chan time.Time
 		if ring.timer != nil {
@@ -518,13 +560,42 @@ func (d *Daemon) watchBluetooth() {
 					}
 					break
 				}
-				d.reconcileBluetoothSession(newest.Media)
-				if newest.Media.Present {
-					// A coalesced-away connect event also lost its verdict. The
-					// session was just reconciled, so assert its audio link too.
+				connected, authoritative := d.reconcileBluetoothSession(newest.Media)
+				volumeRevision = d.syncBluetoothSourceVolume(volumeRevision)
+				startFromConnected := func(address string) {
+					// A coalesced-away connect event also lost its verdict.
+					// Reuse the live connection generation (or record the
+					// first observation as one): a resync must not renew a
+					// peer's request budget, and it must not cancel a verdict
+					// that is still waiting for that peer's transport.
+					generation, ok := registry.ensureConnected(address)
+					if !ok {
+						return
+					}
 					ready := make(chan struct{})
 					close(ready)
-					startVerify(newest.Media.DeviceAddress, ready)
+					startIfIdle(address, generation, ready)
+				}
+				if authoritative {
+					// The device list, not one selected media snapshot, is the
+					// authority: end every connection generation whose
+					// disconnect was coalesced away, and re-assert a verdict
+					// for every source still connected.
+					for _, cancel := range registry.dropMissing(connected) {
+						cancel()
+					}
+					addresses := make([]string, 0, len(connected))
+					for address := range connected {
+						addresses = append(addresses, address)
+					}
+					sort.Strings(addresses)
+					for _, address := range addresses {
+						startFromConnected(address)
+					}
+				} else if newest.Media.Present && connected[strings.ToUpper(newest.Media.DeviceAddress)] {
+					// The list could not be read; only the selected snapshot
+					// is usable, and no registry entry is dropped on a guess.
+					startFromConnected(newest.Media.DeviceAddress)
 				}
 				if following == nil {
 					continue
@@ -543,17 +614,21 @@ func (d *Daemon) watchBluetooth() {
 				// never delayed; a resync of an already-connected source and
 				// a disconnect do not replay it.
 				d.playUISound(sounds.BluetoothConnected())
-				startVerify(ev.DeviceAddress, d.connectBluetoothAudio(ev.DeviceAddress))
+				generation, _ := registry.connect(ev.DeviceAddress)
+				startVerify(ev.DeviceAddress, generation, d.connectBluetoothAudio(ev.DeviceAddress))
 				// A new source session starts with no echo memory, and its own
 				// display gets the current level as soon as its transport exists.
 				d.forgetBluetoothVolumeEchoes()
 				d.mirrorBluetoothVolume(d.user.Get().Values.MasterVolume)
+				volumeRevision = d.syncBluetoothSourceVolume(volumeRevision)
 			case bluetooth.EventDisconnected:
 				d.logs.Infof("bluetooth", "", "source disconnected name=%q address=%s", ev.DeviceName, ev.DeviceAddress)
 				// Every disconnect is a real lifecycle change: the daemon never
-				// disconnects a source itself. It supersedes the pending verdict.
-				stopVerify()
-				gen.Add(1)
+				// disconnects a source itself. It supersedes only this source's
+				// pending verdict; another connected peer keeps observing.
+				if cancel := registry.disconnect(ev.DeviceAddress); cancel != nil {
+					cancel()
+				}
 				d.forgetBluetoothVolumeEchoes()
 				// Disconnect is a single pulse and no glyph: any connect
 				// glyph still on screen is cleared at once, the display shows
@@ -576,13 +651,29 @@ func (d *Daemon) watchBluetooth() {
 					}()
 				}
 			case bluetooth.EventVolume:
-				d.applyBluetoothSourceVolume(ev.Volume)
+				volumeRevision = d.syncBluetoothSourceVolume(volumeRevision)
 			case bluetooth.EventVolumeUnavailable:
 				// Once per source session: the host has no writable absolute
 				// volume, so the master level only moves the local mixer taper
 				// (or the fallback's local safety gain). The media detail says
 				// so as well.
 				d.logs.Warnf("bluetooth", "", "%s", ev.Detail)
+			case bluetooth.EventLink:
+				// Only the actual discovery completion may start a new verdict
+				// after the SDP budget expired. Player, transport and control
+				// changes wake an existing verdict; restarting a full verdict
+				// for them on every linked change would be noise and could
+				// re-read the link unnecessarily.
+				if !servicesResolvedLinkEvent(ev) {
+					continue
+				}
+				generation, ok := registry.ensureConnected(ev.DeviceAddress)
+				if !ok || registry.noteServicesResolved(ev.DeviceAddress) {
+					continue
+				}
+				ready := make(chan struct{})
+				close(ready)
+				startVerify(ev.DeviceAddress, generation, ready)
 			case bluetooth.EventTransport:
 				// BlueZ configured a usable transport; acquire it now instead
 				// of retrying on a timer. The transport exposes AVRCP absolute
@@ -635,11 +726,12 @@ func (d *Daemon) observeBluetoothCommands() {
 	})
 }
 
-// connectBluetoothAudio brings up the source's A2DP/AVRCP profiles before
-// loading the audio route. Sources often connect at ACL level only. The returned
-// channel is closed when the profile request has finished (immediately when the
-// daemon does not request one), so session verification can judge the link after
-// the request instead of racing it.
+// connectBluetoothAudio prepares the audio owner for a connected source. The
+// native sink only arms itself and leaves the profile setup to the source (the
+// session verification asks for A2DP when the source does not); the PulseAudio
+// fallback still requests A2DP/AVRCP before loading its route. The returned
+// channel is closed when that preparation has finished, so session verification
+// can judge the link after it instead of racing it.
 func (d *Daemon) connectBluetoothAudio(address string) <-chan struct{} {
 	done := make(chan struct{})
 	if d.bt == nil || strings.TrimSpace(address) == "" {
@@ -673,14 +765,23 @@ func (d *Daemon) connectBluetoothAudio(address string) <-chan struct{} {
 	return done
 }
 
-// connectBluetoothAudioNative registers/verifies the native sink and then asks
-// the source for its audio profiles. The sink must be armed first: a source
-// that is asked for A2DP before the endpoint exists answers "profile
-// unavailable". The request uses Device1.ConnectProfile on the already-connected
-// device, so it does not open a second connection; live MacBook evidence shows
-// that request brings up A2DP/AVRCP on an ACL-only link. Whether a source that
-// already abandoned A2DP during the pre-registration window honors the request
-// without reconnecting is device-dependent and remains a hardware gate.
+// connectBluetoothAudioNative registers/verifies the native sink for a newly
+// connected source. The sink must be armed before the source sets up A2DP: a
+// source that is asked for A2DP before the endpoint exists answers "profile
+// unavailable".
+//
+// It deliberately asks the source for no profile. The source opened this link
+// and sets up its own profiles right after the ACL; an outgoing ConnectProfile
+// issued at that moment races the source's setup, and BlueZ runs only one
+// profile connect per device. In the field an iPhone held such an outgoing
+// AVRCP connect for 40 s and then refused it; for that whole time every further
+// profile request was refused "br-connection-busy", no A2DP transport appeared,
+// and once the refused channel closed nothing was left holding the link, so it
+// dropped. The single A2DP request belongs to the session verification
+// (verifyBluetoothSession), which makes it only after the source had its window
+// and did not bring A2DP up itself - the ACL-only MacBook case. AVRCP follows the
+// A2DP transport (ensureBluetoothAVRCP): the source gets a window to open it, and
+// otherwise the daemon asks once, strictly after A2DP is up.
 func (d *Daemon) connectBluetoothAudioNative(address string) {
 	start := time.Now()
 	ctx, cancel := context.WithTimeout(d.ctx, 15*time.Second)
@@ -695,27 +796,8 @@ func (d *Daemon) connectBluetoothAudioNative(address string) {
 			d.logs.Debugf("bluetooth", "", "trust %s: %v", address, err)
 		}
 	}
-	if err := d.bt.ConnectAudio(ctx, address); err != nil {
-		d.logs.Warnf("bluetooth", "", "audio profiles for %s failed after %s: %v",
-			address, time.Since(start).Round(time.Millisecond), err)
-	} else if verifier, ok := d.bt.(bluetooth.A2DPSession); ok {
-		// The ConnectProfile calls not failing only means BlueZ accepted the
-		// request. Only the observed transport says the session is A2DP, so log
-		// what was actually observed; the session verification follows it.
-		linkCtx, cancel := context.WithTimeout(d.ctx, 3*time.Second)
-		link, linkErr := verifier.Session(linkCtx, address)
-		cancel()
-		if linkErr != nil {
-			d.logs.Infof("bluetooth", "", "audio profiles accepted for %s in %s; audio link unreadable: %v",
-				address, time.Since(start).Round(time.Millisecond), linkErr)
-		} else {
-			d.logs.Infof("bluetooth", "", "audio profiles accepted for %s in %s; audio link %s",
-				address, time.Since(start).Round(time.Millisecond), link)
-		}
-	} else {
-		d.logs.Infof("bluetooth", "", "audio profiles accepted for %s in %s",
-			address, time.Since(start).Round(time.Millisecond))
-	}
+	d.logs.Infof("bluetooth", "", "A2DP sink ready for %s in %s; waiting for the source to set up its audio profiles",
+		address, time.Since(start).Round(time.Millisecond))
 	d.startBluetoothStream(address)
 }
 
@@ -885,9 +967,9 @@ func (d *Daemon) segmentDisplayResourceID() string {
 // This is what makes a coalesced-away EventDisconnected harmless: the native
 // stream and the fallback route are cleaned from state, not from the lost
 // transition.
-func (d *Daemon) reconcileBluetoothSession(media bluetooth.MediaState) {
+func (d *Daemon) reconcileBluetoothSession(media bluetooth.MediaState) (map[string]bool, bool) {
 	if d.bt == nil {
-		return
+		return nil, false
 	}
 	if !media.Present {
 		// A session lost to a coalesced event is over for volume as well: the
@@ -897,6 +979,7 @@ func (d *Daemon) reconcileBluetoothSession(media bluetooth.MediaState) {
 	ctx, cancel := context.WithTimeout(d.ctx, 5*time.Second)
 	devices, err := d.bt.PairedDevices(ctx)
 	cancel()
+	connected := map[string]bool{}
 	if err != nil {
 		// Without the device list, only "no source at all" is provable: a
 		// single selected address cannot prove another source's stream is
@@ -906,7 +989,6 @@ func (d *Daemon) reconcileBluetoothSession(media bluetooth.MediaState) {
 			d.resetBluetoothRoutes()
 		}
 	} else {
-		connected := make(map[string]bool, len(devices))
 		for _, dev := range devices {
 			if dev.Connected {
 				connected[strings.ToUpper(dev.Address)] = true
@@ -934,16 +1016,6 @@ func (d *Daemon) reconcileBluetoothSession(media bluetooth.MediaState) {
 		}
 	}
 
-	// A source-side AVRCP volume change can be coalesced away too. The
-	// transport is the same authority an EventVolume would have applied; the
-	// mirror is a no-op when the framework level is already current.
-	volCtx, volCancel := context.WithTimeout(d.ctx, 5*time.Second)
-	volume, volErr := d.bt.TransportVolume(volCtx)
-	volCancel()
-	if volErr == nil && d.user != nil {
-		d.applyBluetoothSourceVolume(volume)
-	}
-
 	// A present, audible source with nothing carrying it lost its
 	// connect/transport event to the queue. Both acquisition paths are already
 	// guarded against a second start, so a burst of markers starts audio once.
@@ -963,6 +1035,7 @@ func (d *Daemon) reconcileBluetoothSession(media bluetooth.MediaState) {
 			d.ensureBluetoothAudioRoute(media.DeviceAddress)
 		}
 	}
+	return connected, err == nil
 }
 
 // requireLocalAdmin rejects paired-device management from supervised apps.

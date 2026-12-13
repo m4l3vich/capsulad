@@ -433,11 +433,19 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
   the bus below 0.95 FS, the sink pin runs against a scripted `pactl`, and an architecture test
   rejects `WritePCM(` outside `mixLoop`.
 - Bluetooth coverage includes the four-octet SBC capability IE, the pure object-tree session
-  assertion with one profile request per connection, the two-minute request window, the
+  assertion with one request per profile and connection, initial and late SDP resolution (including
+  completion at the wait deadline), and observing an idle A2DP transport without a media change.
+  Host tests cover a new peer not canceling another peer's verification, resync preserving the
+  request budget, and fresh link checks rejecting stale targets. The native sink lets the peer
+  set up first; a BlueZ busy reply (`org.bluez.Error.InProgress`, `br-connection-busy`) or a local
+  D-Bus timeout is observed without repeating the request. The AVRCP checks cover provisional
+  control settling, failure leaving A2DP available, and no repeated AVRCP sequence in PulseAudio.
+  Bluetooth coverage also includes the
   acquired-transport volume target, `ErrNoAbsoluteVolume` once per session, toggle direction from a
   stale `MediaPlayer1.Status` and from the two-second command memory, the centre-gated gesture and
   opposite-pair key steps, the framework Bluetooth provider with and without a playing source, and
-  the echo-suppressed display mirror.
+  the echo-suppressed display mirror. Host regressions cover a first transport reporting 127/127
+  at pairing or daemon startup, transport replacement, and subsequent source slider changes.
 - The SBC decoder is pinned by a golden corpus recorded from the original implementation (every
   mode, block count, subband count, allocation method and rate at valid bitpools including the
   edges, truncated prefixes and garbage), one allocation per decoded packet, and a caller-owned
@@ -729,12 +737,25 @@ and simulator display frames cannot certify physical audio drain, suspend or pow
 5. **Bluetooth A2DP and AVRCP.** Confirm the conformant four-octet SBC SEP is accepted; listen to
    the native path under real jitter; verify the first incoming connection after BlueZ autopowers
    the adapter and whether a peer that abandoned A2DP recovers on the same link after the one
-   profile request; confirm PA-module removal timing around an active source; and record real
-   AVRCP PDUs (`btmon`) for play/pause, `SetAbsoluteVolume` and next/previous. Confirm the
+   profile request; connect an iPhone repeatedly (the field case of a phone left "connecting" with
+   no audio after the daemon's own AVRCP/A2DP requests collided with its setup) and confirm it
+   reaches A2DP with no daemon request inside its window, that an ACL-only laptop still gets A2DP
+   from the one request and AVRCP from the daemon's one request after it (the stock `bluetoothd`
+   loads only the a2dp and avrcp plugins, so nothing else connects AVRCP), that restarting the
+   daemon under a connected iPhone ends with both A2DP and AVRCP up (card Pause works), that a
+   phone opening AVRCP itself within about two seconds of A2DP is never asked, and that a busy
+   refusal is followed by the transport rather than a dropped link. Repeat with another paired
+   device joining or leaving during profile setup, and check that disconnecting the source does
+   not make the daemon reconnect it. Confirm PA-module removal timing around an active source;
+   record real AVRCP PDUs (`btmon`) for play/pause, `SetAbsoluteVolume` and next/previous. Confirm the
    connection cue once on the unit at an audible level. Pause a playing source from the Web UI,
    resume it from the source, and confirm the resumed transport is acquired (the daemon logs the
    suspended transport being released and the new stream starting), playback continues past the
    source's suspend timeout, the Web UI card returns, and no transport is released twice.
+   Recheck at a low saved master with quiet playback: restart from the Web UI while the source
+   is playing, then pair a Mac and an iPhone separately. Check that the actual output and the
+   Overview master stay at the chosen level before moving either slider, then confirm a small
+   source-side slider change still works. Host coverage does not certify acoustic output.
 6. **mDNS on the device.** Save a label, confirm `.local` resolution, restart Avahi through the
    device init system and confirm re-adoption; verify a real write-time collision keeps the prior
    name with a visible error, an invalid label is rejected, and a Settings GET plus restart produces
