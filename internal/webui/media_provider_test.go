@@ -128,33 +128,42 @@ func TestOverviewRendersConnectedBluetoothSource(t *testing.T) {
 	}
 }
 
-// TestFrameworkMediaCommandUsesBluetoothService proves the browser's transport
-// buttons for the framework provider reach BluetoothMediaService.Command rather
-// than routing to an application that does not exist.
-func TestFrameworkMediaCommandUsesBluetoothService(t *testing.T) {
-	env := newTestEnv(t)
-	env.back.mu.Lock()
-	env.back.btMedia = connectedBluetoothSource()
-	env.back.mu.Unlock()
-	conn, _, _ := connectSession(t, env)
+func pausedBluetoothSource() *frameworkv1.BluetoothMediaState {
+	state := connectedBluetoothSource()
+	state.Playing, state.DirectionPlaying, state.ObservedPlaying = false, false, false
+	state.ObservedPaused = true
+	return state
+}
 
-	conn.send(&webv1.ClientFrame{RequestId: 72, Body: &webv1.ClientFrame_Command{Command: &webv1.Command{
+func bluetoothRowOf(overview *webv1.OverviewView) *webv1.MediaPlayerView {
+	provider := overviewProvider(overview, webv1.MediaProviderKind_MEDIA_PROVIDER_KIND_FRAMEWORK_BLUETOOTH_MEDIA)
+	if provider == nil || len(provider.GetPlayers()) != 1 {
+		return nil
+	}
+	return provider.GetPlayers()[0]
+}
+
+func sendBluetoothAction(t *testing.T, conn *wsTestConn, reqID uint64, action webv1.MediaAction) {
+	t.Helper()
+	conn.send(&webv1.ClientFrame{RequestId: reqID, Body: &webv1.ClientFrame_Command{Command: &webv1.Command{
 		Op: &webv1.Command_Media{Media: &webv1.MediaCommand{
 			Kind:     webv1.MediaProviderKind_MEDIA_PROVIDER_KIND_FRAMEWORK_BLUETOOTH_MEDIA,
-			PlayerId: "bluetooth",
-			Action:   webv1.MediaAction_MEDIA_ACTION_PAUSE,
+			PlayerId: frameworkBluetoothPlayerID,
+			Action:   action,
 		}},
 	}}})
-	result := conn.waitResult(t, 72)
-	if media := result.GetMedia(); media == nil || !media.GetAccepted() {
-		t.Fatalf("media result = %v", result)
+	if media := conn.waitResult(t, reqID).GetMedia(); media == nil || !media.GetAccepted() {
+		t.Fatalf("%s was not accepted", action)
 	}
-	env.back.mu.Lock()
-	commands := append([]frameworkv1.BluetoothMediaCommand(nil), env.back.btCommands...)
-	env.back.mu.Unlock()
-	if len(commands) != 1 || commands[0] != frameworkv1.BluetoothMediaCommand_BLUETOOTH_MEDIA_PAUSE {
-		t.Fatalf("Bluetooth commands = %v, want one PAUSE", commands)
+}
+
+func containsAction(actions []string, want string) bool {
+	for _, action := range actions {
+		if action == want {
+			return true
+		}
 	}
+	return false
 }
 
 var errUnreadable = errors.New("player list unavailable")
@@ -195,140 +204,194 @@ func waitOverview(t *testing.T, conn *wsTestConn, check func(*webv1.OverviewView
 	}
 }
 
-// TestOverviewNowPlayingKeepsResumablePausedPlayers is the projection rule for
-// application providers: playing and buffering players are rows, a paused
-// player is a row while it advertises PLAY (the card's control for it), and a
-// stopped player or a paused one that cannot be resumed is not. Each row
-// carries its own playback state, so the card shows paused as paused. When the
-// last row stops the provider leaves the overview.
-func TestOverviewNowPlayingKeepsResumablePausedPlayers(t *testing.T) {
+// TestOverviewNowPlayingProjection pins the snapshot projection rules on one
+// shared Web UI environment:
+//   - resumable paused app players stay visible while stopped/unresumable ones
+//     are omitted;
+//   - visible providers order for display (playing app, paused app, Bluetooth,
+//     buffering app);
+//   - unreadable providers, command-memory-only Bluetooth direction, and an
+//     unavailable run table yield no providers rather than error/ghost cards.
+func TestOverviewNowPlayingProjection(t *testing.T) {
 	env := newTestEnv(t)
-	unresumable := mediaPlayer("unresumable", mediav1.PlaybackState_PLAYBACK_PAUSED, "Cannot resume")
-	unresumable.SupportedActions = []mediav1.MediaAction{mediav1.MediaAction_MEDIA_PAUSE}
-	env.back.setMediaPlayers("org.example.player",
-		mediaPlayer("paused", mediav1.PlaybackState_PLAYBACK_PAUSED, "Paused track"),
-		mediaPlayer("playing", mediav1.PlaybackState_PLAYBACK_PLAYING, "Playing track"),
-		mediaPlayer("buffering", mediav1.PlaybackState_PLAYBACK_BUFFERING, "Buffering track"),
-		mediaPlayer("stopped", mediav1.PlaybackState_PLAYBACK_STOPPED, "Stopped track"),
-		unresumable,
-	)
+	env.back.mu.Lock()
+	env.back.runs = append(env.back.runs, &frameworkv1.AppRun{
+		RunId: "run-3", AppId: "org.example.idle", Pid: 44, State: frameworkv1.AppRunState_APP_READY,
+		Runtime: frameworkv1.ApplicationRuntime_RUNTIME_NATIVE,
+	})
+	env.back.mu.Unlock()
 	conn, _, _ := connectSession(t, env)
+	var nextReq uint64 = 80
+	snapshot := func(t *testing.T) *webv1.OverviewView {
+		t.Helper()
+		id := nextReq
+		nextReq++
+		conn.send(&webv1.ClientFrame{RequestId: id, Body: &webv1.ClientFrame_SnapshotRequest{
+			SnapshotRequest: &webv1.SnapshotRequest{Topic: webv1.Topic_TOPIC_OVERVIEW},
+		}})
+		return conn.waitSnapshot(t, id).GetOverview()
+	}
+	resetBackend := func() {
+		env.back.mu.Lock()
+		env.back.mediaErr = nil
+		env.back.runsErr = nil
+		env.back.btMedia = nil
+		env.back.mu.Unlock()
+		env.back.setMediaPlayers("org.example.player",
+			mediaPlayer("local.player", mediav1.PlaybackState_PLAYBACK_STOPPED, "Aurora"))
+		env.back.setMediaPlayers("org.example.idle",
+			mediaPlayer("q", mediav1.PlaybackState_PLAYBACK_STOPPED, "Stopped"))
+	}
 
-	conn.send(&webv1.ClientFrame{RequestId: 80, Body: &webv1.ClientFrame_SnapshotRequest{
-		SnapshotRequest: &webv1.SnapshotRequest{Topic: webv1.Topic_TOPIC_OVERVIEW},
-	}})
-	overview := conn.waitSnapshot(t, 80).GetOverview()
-	if len(overview.GetProviders()) != 1 || overview.GetProviders()[0].GetAppId() != "org.example.player" {
-		t.Fatalf("providers = %v, want the one provider", overview.GetProviders())
-	}
-	got := map[string]string{}
-	for _, player := range overview.GetProviders()[0].GetPlayers() {
-		got[player.GetPlayerId()] = player.GetPlaybackState()
-	}
-	want := map[string]string{
-		"paused": "PLAYBACK_PAUSED", "playing": "PLAYBACK_PLAYING", "buffering": "PLAYBACK_BUFFERING",
-	}
-	if len(got) != len(want) {
-		t.Fatalf("rows = %v, want %v", got, want)
-	}
-	for id, state := range want {
-		if got[id] != state {
+	t.Run("resumable-paused-players", func(t *testing.T) {
+		resetBackend()
+		unresumable := mediaPlayer("unresumable", mediav1.PlaybackState_PLAYBACK_PAUSED, "Cannot resume")
+		unresumable.SupportedActions = []mediav1.MediaAction{mediav1.MediaAction_MEDIA_PAUSE}
+		env.back.setMediaPlayers("org.example.player",
+			mediaPlayer("paused", mediav1.PlaybackState_PLAYBACK_PAUSED, "Paused track"),
+			mediaPlayer("playing", mediav1.PlaybackState_PLAYBACK_PLAYING, "Playing track"),
+			mediaPlayer("buffering", mediav1.PlaybackState_PLAYBACK_BUFFERING, "Buffering track"),
+			mediaPlayer("stopped", mediav1.PlaybackState_PLAYBACK_STOPPED, "Stopped track"),
+			unresumable,
+		)
+		overview := snapshot(t)
+		if len(overview.GetProviders()) != 1 || overview.GetProviders()[0].GetAppId() != "org.example.player" {
+			t.Fatalf("providers = %v, want the one provider", overview.GetProviders())
+		}
+		got := map[string]string{}
+		for _, player := range overview.GetProviders()[0].GetPlayers() {
+			got[player.GetPlayerId()] = player.GetPlaybackState()
+		}
+		want := map[string]string{
+			"paused": "PLAYBACK_PAUSED", "playing": "PLAYBACK_PLAYING", "buffering": "PLAYBACK_BUFFERING",
+		}
+		if len(got) != len(want) {
 			t.Fatalf("rows = %v, want %v", got, want)
 		}
-	}
-	raw, err := proto.Marshal(overview)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if bytes.Contains(raw, []byte("Stopped track")) || bytes.Contains(raw, []byte("Cannot resume")) {
-		t.Fatalf("overview carries a stopped or unresumable player: %q", raw)
-	}
-
-	// Everything paused: the paused rows keep the provider on the card.
-	env.back.setMediaPlayers("org.example.player",
-		mediaPlayer("paused", mediav1.PlaybackState_PLAYBACK_PAUSED, "Paused track"),
-		mediaPlayer("playing", mediav1.PlaybackState_PLAYBACK_PAUSED, "Playing track"),
-	)
-	conn.send(&webv1.ClientFrame{RequestId: 81, Body: &webv1.ClientFrame_SnapshotRequest{
-		SnapshotRequest: &webv1.SnapshotRequest{Topic: webv1.Topic_TOPIC_OVERVIEW},
-	}})
-	overview = conn.waitSnapshot(t, 81).GetOverview()
-	if len(overview.GetProviders()) != 1 || len(overview.GetProviders()[0].GetPlayers()) != 2 {
-		t.Fatalf("providers = %v, want both paused players kept", overview.GetProviders())
-	}
-
-	// Everything stopped: nothing to resume, nothing on the card.
-	env.back.setMediaPlayers("org.example.player",
-		mediaPlayer("paused", mediav1.PlaybackState_PLAYBACK_STOPPED, "Paused track"),
-	)
-	conn.send(&webv1.ClientFrame{RequestId: 82, Body: &webv1.ClientFrame_SnapshotRequest{
-		SnapshotRequest: &webv1.SnapshotRequest{Topic: webv1.Topic_TOPIC_OVERVIEW},
-	}})
-	overview = conn.waitSnapshot(t, 82).GetOverview()
-	if len(overview.GetProviders()) != 0 {
-		t.Fatalf("providers = %v, want none after the player stopped", overview.GetProviders())
-	}
-}
-
-// TestOverviewOmitsUnavailableOrNonPlayingProviders pins the strictness rules
-// for Now Playing: an unreadable provider, command-memory-only Bluetooth
-// direction without observed playback, and an unknown run table all yield no
-// providers rather than error cards or unroutable/false rows.
-func TestOverviewOmitsUnavailableOrNonPlayingProviders(t *testing.T) {
-	cases := []struct {
-		name  string
-		setup func(*testEnv)
-		runs  bool
-	}{
-		{
-			name: "unreadable-media-provider",
-			setup: func(env *testEnv) {
-				env.back.mu.Lock()
-				env.back.mediaErr = map[string]error{"org.example.player": errUnreadable}
-				env.back.mu.Unlock()
-			},
-			runs: true,
-		},
-		{
-			name: "bluetooth-command-inference-only",
-			setup: func(env *testEnv) {
-				env.back.setMediaPlayers("org.example.player",
-					mediaPlayer("local.player", mediav1.PlaybackState_PLAYBACK_STOPPED, "Aurora"))
-				env.back.setBluetoothMedia(&frameworkv1.BluetoothMediaState{
-					Present: true, Playing: false, DeviceName: "Phone", Title: "Scarlet Fire",
-					DirectionKnown: true, DirectionPlaying: true, ObservedPlaying: false,
-					Revision: 9,
-				})
-			},
-			runs: true,
-		},
-		{
-			name: "unknown-runs",
-			setup: func(env *testEnv) {
-				env.back.mu.Lock()
-				env.back.runsErr = status.Error(codes.Unavailable, "run table unavailable")
-				env.back.mu.Unlock()
-			},
-			runs: false,
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			env := newTestEnv(t)
-			tc.setup(env)
-			conn, _, _ := connectSession(t, env)
-			conn.send(&webv1.ClientFrame{RequestId: 82, Body: &webv1.ClientFrame_SnapshotRequest{
-				SnapshotRequest: &webv1.SnapshotRequest{Topic: webv1.Topic_TOPIC_OVERVIEW},
-			}})
-			overview := conn.waitSnapshot(t, 82).GetOverview()
-			if len(overview.GetProviders()) != 0 {
-				t.Fatalf("providers = %v, want none", overview.GetProviders())
+		for id, state := range want {
+			if got[id] != state {
+				t.Fatalf("rows = %v, want %v", got, want)
 			}
-			if !tc.runs && len(overview.GetRuns()) != 0 {
-				t.Fatalf("runs = %v, want none", overview.GetRuns())
+		}
+		raw, err := proto.Marshal(overview)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Contains(raw, []byte("Stopped track")) || bytes.Contains(raw, []byte("Cannot resume")) {
+			t.Fatalf("overview carries a stopped or unresumable player: %q", raw)
+		}
+
+		// Everything paused: the paused rows keep the provider on the card.
+		env.back.setMediaPlayers("org.example.player",
+			mediaPlayer("paused", mediav1.PlaybackState_PLAYBACK_PAUSED, "Paused track"),
+			mediaPlayer("playing", mediav1.PlaybackState_PLAYBACK_PAUSED, "Playing track"),
+		)
+		overview = snapshot(t)
+		if len(overview.GetProviders()) != 1 || len(overview.GetProviders()[0].GetPlayers()) != 2 {
+			t.Fatalf("providers = %v, want both paused players kept", overview.GetProviders())
+		}
+
+		// Everything stopped: nothing to resume, nothing on the card.
+		env.back.setMediaPlayers("org.example.player",
+			mediaPlayer("paused", mediav1.PlaybackState_PLAYBACK_STOPPED, "Paused track"),
+		)
+		if overview = snapshot(t); len(overview.GetProviders()) != 0 {
+			t.Fatalf("providers = %v, want none after the player stopped", overview.GetProviders())
+		}
+	})
+
+	t.Run("display-order", func(t *testing.T) {
+		resetBackend()
+		check := func(want ...string) {
+			t.Helper()
+			var got []string
+			for _, provider := range snapshot(t).GetProviders() {
+				name := provider.GetAppId()
+				if name == "" {
+					name = "bluetooth"
+				}
+				got = append(got, name)
 			}
-		})
-	}
+			if len(got) != len(want) {
+				t.Fatalf("provider order = %v, want %v", got, want)
+			}
+			for i := range want {
+				if got[i] != want[i] {
+					t.Fatalf("provider order = %v, want %v", got, want)
+				}
+			}
+		}
+
+		// Paused app player before playing Bluetooth source.
+		env.back.setMediaPlayers("org.example.player",
+			mediaPlayer("p", mediav1.PlaybackState_PLAYBACK_PAUSED, "Paused"))
+		env.back.setBluetoothMedia(connectedBluetoothSource())
+		check("org.example.player", "bluetooth")
+
+		// Playing app player beats paused app regardless of app id order.
+		env.back.setMediaPlayers("org.example.idle",
+			mediaPlayer("q", mediav1.PlaybackState_PLAYBACK_PLAYING, "Playing"))
+		env.back.setBluetoothMedia(pausedBluetoothSource())
+		check("org.example.idle", "org.example.player", "bluetooth")
+
+		// Buffering app player comes after Bluetooth.
+		env.back.setMediaPlayers("org.example.player",
+			mediaPlayer("p", mediav1.PlaybackState_PLAYBACK_BUFFERING, "Buffering"))
+		env.back.setMediaPlayers("org.example.idle",
+			mediaPlayer("q", mediav1.PlaybackState_PLAYBACK_STOPPED, "Stopped"))
+		check("bluetooth", "org.example.player")
+	})
+
+	t.Run("omits-unavailable-or-non-playing", func(t *testing.T) {
+		cases := []struct {
+			name  string
+			setup func()
+			runs  bool
+		}{
+			{
+				name: "unreadable-media-provider",
+				setup: func() {
+					env.back.mu.Lock()
+					env.back.mediaErr = map[string]error{"org.example.player": errUnreadable}
+					env.back.mu.Unlock()
+				},
+				runs: true,
+			},
+			{
+				name: "bluetooth-command-inference-only",
+				setup: func() {
+					env.back.setBluetoothMedia(&frameworkv1.BluetoothMediaState{
+						Present: true, Playing: false, DeviceName: "Phone", Title: "Scarlet Fire",
+						DirectionKnown: true, DirectionPlaying: true, ObservedPlaying: false,
+						Revision: 9,
+					})
+				},
+				runs: true,
+			},
+			{
+				name: "unknown-runs",
+				setup: func() {
+					env.back.mu.Lock()
+					env.back.runsErr = status.Error(codes.Unavailable, "run table unavailable")
+					env.back.mu.Unlock()
+				},
+				runs: false,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				resetBackend()
+				tc.setup()
+				overview := snapshot(t)
+				if len(overview.GetProviders()) != 0 {
+					t.Fatalf("providers = %v, want none", overview.GetProviders())
+				}
+				if !tc.runs && len(overview.GetRuns()) != 0 {
+					t.Fatalf("runs = %v, want none", overview.GetRuns())
+				}
+			})
+		}
+	})
 }
 
 // TestOverviewNowPlayingFollowsProviderPlayback covers the dev-media flow and
@@ -387,37 +450,90 @@ func TestOverviewNowPlayingFollowsProviderPlayback(t *testing.T) {
 	})
 }
 
-// TestOverviewNowPlayingFollowsBluetoothPlayback covers the source transition
-// without a browser command: a phone that is connected but not resumable (it
-// never played in this connection) has no row, starts playing while the
-// Overview is open, and its row goes away when it stops (neither observed
-// playing nor paused-and-resumable).
-func TestOverviewNowPlayingFollowsBluetoothPlayback(t *testing.T) {
+// TestOverviewKeepsPausedBluetoothRowAndResumesIt covers the Bluetooth Now
+// Playing lifecycle over the WebSocket boundary: an idle connected phone shows
+// no row, starting playback publishes a playing row, Pause routes to
+// BluetoothMediaService and keeps the paused row with its track and PLAY
+// action, Play stays paused until the phone actually reports playback, and
+// stopping or disconnecting removes the row.
+func TestOverviewKeepsPausedBluetoothRowAndResumesIt(t *testing.T) {
 	env := newTestEnv(t)
 	env.back.setMediaPlayers("org.example.player",
 		mediaPlayer("local.player", mediav1.PlaybackState_PLAYBACK_STOPPED, "Aurora"))
-	paused := connectedBluetoothSource()
-	paused.ObservedPlaying, paused.Playing, paused.DirectionPlaying = false, false, false
-	env.back.setBluetoothMedia(paused)
+	idle := connectedBluetoothSource()
+	idle.Playing, idle.DirectionPlaying, idle.ObservedPlaying, idle.ObservedPaused = false, false, false, false
+	env.back.setBluetoothMedia(idle)
 
 	conn, _, _ := connectSession(t, env)
-	conn.send(&webv1.ClientFrame{RequestId: 86, Body: &webv1.ClientFrame_Subscribe{Subscribe: &webv1.Subscribe{
+	conn.send(&webv1.ClientFrame{RequestId: 90, Body: &webv1.ClientFrame_Subscribe{Subscribe: &webv1.Subscribe{
 		Topic: webv1.Topic_TOPIC_OVERVIEW,
 	}}})
-	initial := conn.waitSnapshot(t, 86).GetOverview()
-	if len(initial.GetProviders()) != 0 {
-		t.Fatalf("initial providers = %v, want none while the source is paused", initial.GetProviders())
+	if providers := conn.waitSnapshot(t, 90).GetOverview().GetProviders(); len(providers) != 0 {
+		t.Fatalf("initial providers = %v, want none for an idle connected phone", providers)
 	}
 
+	// Phone starts playing without a browser command.
 	env.back.setBluetoothMedia(connectedBluetoothSource())
 	waitOverview(t, conn, func(overview *webv1.OverviewView) bool {
-		provider := overviewProvider(overview, webv1.MediaProviderKind_MEDIA_PROVIDER_KIND_FRAMEWORK_BLUETOOTH_MEDIA)
-		return provider != nil && len(provider.GetPlayers()) == 1
+		row := bluetoothRowOf(overview)
+		return row != nil && row.GetPlaybackState() == "PLAYBACK_PLAYING"
 	})
 
-	paused = connectedBluetoothSource()
-	paused.ObservedPlaying, paused.Playing, paused.DirectionPlaying = false, false, false
-	env.back.setBluetoothMedia(paused)
+	// Browser Pause reaches BluetoothMediaService and keeps the paused row.
+	sendBluetoothAction(t, conn, 91, webv1.MediaAction_MEDIA_ACTION_PAUSE)
+	paused := waitOverview(t, conn, func(overview *webv1.OverviewView) bool {
+		row := bluetoothRowOf(overview)
+		return row != nil && row.GetPlaybackState() == "PLAYBACK_PAUSED"
+	})
+	row := bluetoothRowOf(paused)
+	if row.GetTitle() != "Scarlet Fire" || row.GetArtist() != "Otis McDonald" ||
+		row.GetPositionMs() != 42000 || row.GetDurationMs() != 215000 || row.GetSourceName() != "Phone" {
+		t.Fatalf("paused row lost its track: %v", row)
+	}
+	if !containsAction(row.GetSupportedActions(), "PLAY") {
+		t.Fatalf("paused row has no PLAY action: %v", row.GetSupportedActions())
+	}
+
+	// Browser Play sends BLUETOOTH_MEDIA_PLAY; row stays paused until observed.
+	sendBluetoothAction(t, conn, 92, webv1.MediaAction_MEDIA_ACTION_PLAY)
+	env.back.mu.Lock()
+	commands := append([]frameworkv1.BluetoothMediaCommand(nil), env.back.btCommands...)
+	env.back.mu.Unlock()
+	want := []frameworkv1.BluetoothMediaCommand{
+		frameworkv1.BluetoothMediaCommand_BLUETOOTH_MEDIA_PAUSE, frameworkv1.BluetoothMediaCommand_BLUETOOTH_MEDIA_PLAY,
+	}
+	if len(commands) != len(want) || commands[0] != want[0] || commands[1] != want[1] {
+		t.Fatalf("Bluetooth commands = %v, want %v", commands, want)
+	}
+	conn.send(&webv1.ClientFrame{RequestId: 93, Body: &webv1.ClientFrame_SnapshotRequest{
+		SnapshotRequest: &webv1.SnapshotRequest{Topic: webv1.Topic_TOPIC_OVERVIEW},
+	}})
+	if row := bluetoothRowOf(conn.waitSnapshot(t, 93).GetOverview()); row == nil || row.GetPlaybackState() != "PLAYBACK_PAUSED" {
+		t.Fatalf("row after an unobserved Play = %v, want still paused", row)
+	}
+
+	// Phone resumes; framework observes it.
+	env.back.setBluetoothMedia(connectedBluetoothSource())
+	waitOverview(t, conn, func(overview *webv1.OverviewView) bool {
+		row := bluetoothRowOf(overview)
+		return row != nil && row.GetPlaybackState() == "PLAYBACK_PLAYING"
+	})
+
+	// Stopped while still connected removes the row.
+	stopped := connectedBluetoothSource()
+	stopped.ObservedPlaying, stopped.ObservedPaused, stopped.Playing, stopped.DirectionPlaying = false, false, false, false
+	env.back.setBluetoothMedia(stopped)
+	waitOverview(t, conn, func(overview *webv1.OverviewView) bool {
+		return len(overview.GetProviders()) == 0
+	})
+
+	// Paused again, then phone disconnects: no row, no error card.
+	env.back.setBluetoothMedia(pausedBluetoothSource())
+	waitOverview(t, conn, func(overview *webv1.OverviewView) bool {
+		row := bluetoothRowOf(overview)
+		return row != nil && row.GetPlaybackState() == "PLAYBACK_PAUSED"
+	})
+	env.back.setBluetoothMedia(&frameworkv1.BluetoothMediaState{Revision: 50})
 	waitOverview(t, conn, func(overview *webv1.OverviewView) bool {
 		return len(overview.GetProviders()) == 0
 	})

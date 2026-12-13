@@ -265,6 +265,23 @@ func TestMCPAssistantControlsSpeakerAndFiltersSnapshots(t *testing.T) {
 		player := raw.(map[string]any)["players"].([]any)[0].(map[string]any)
 		requireAbsent(t, player, "source_name", "media_name")
 	}
+	// Resumable paused media appears with PLAYBACK_PAUSED and the same redaction.
+	env.back.setMediaPlayers("org.example.player",
+		mediaPlayer("local.player", mediav1.PlaybackState_PLAYBACK_PAUSED, "Aurora"))
+	env.back.setBluetoothMedia(pausedBluetoothSource())
+	pausedOverview := requireToolResult(t, env, key, session, "get_state", map[string]any{"topic": "overview"})["overview"].(map[string]any)
+	pausedProviders, _ := pausedOverview["providers"].([]any)
+	if len(pausedProviders) != 2 {
+		t.Fatalf("assistant paused now playing = %v, want paused app and paused Bluetooth source", pausedProviders)
+	}
+	for _, raw := range pausedProviders {
+		player := raw.(map[string]any)["players"].([]any)[0].(map[string]any)
+		if player["playback_state"] != "PLAYBACK_PAUSED" {
+			t.Fatalf("assistant paused row = %v, want PLAYBACK_PAUSED", player)
+		}
+		requireAbsent(t, player, "source_name", "media_name")
+	}
+	env.back.setBluetoothMedia(&frameworkv1.BluetoothMediaState{Present: true, ObservedPlaying: true, DeviceName: "Private phone"})
 	settings := requireToolResult(t, env, key, session, "get_state", map[string]any{"topic": "settings"})["settings"].(map[string]any)
 	requireAbsent(t, settings, "models", "discovery", "discovery_url", "bluetooth", "bluetooth_error")
 	values := settings["values"].(map[string]any)

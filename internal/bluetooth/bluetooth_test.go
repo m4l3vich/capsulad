@@ -1102,6 +1102,15 @@ func TestCommandMemoryIsPerDeviceAndBounded(t *testing.T) {
 	if size > commandMemoryDevices {
 		t.Fatalf("direction memory holds %d devices, want at most %d", size, commandMemoryDevices)
 	}
+	// Disconnect clears the pending Play baseline so a reconnect cannot inherit it.
+	b.rememberCommand("AA:BB:CC:DD:EE:FF", "Play")
+	if _, ok := b.lastCommand("AA:BB:CC:DD:EE:FF"); !ok {
+		t.Fatal("Play baseline was not recorded")
+	}
+	b.forgetCommands(map[string]string{})
+	if _, ok := b.lastCommand("AA:BB:CC:DD:EE:FF"); ok {
+		t.Fatal("Play baseline survived the disconnect")
+	}
 }
 
 // A player with no Status property (macOS leaves it out at rest) must not be
@@ -1180,24 +1189,41 @@ func TestMediaFromControlUsesControlObjectDevice(t *testing.T) {
 }
 
 // The session assertion is what separates "ConnectProfile replied" from "the
-// source actually has an A2DP transport".
+// source actually has an A2DP transport". Unresolved SDP is not a non-audio
+// verdict: until ServicesResolved flips, an empty UUID list means "not read
+// yet" and keeps the link unresolved.
 func TestAudioLinkAssertsA2DPTransport(t *testing.T) {
 	addr := "AA:BB:CC:DD:EE:01"
 	dev := dbus.ObjectPath("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01")
 	objs := map[dbus.ObjectPath]map[string]map[string]dbus.Variant{
 		dev: obj("org.bluez.Device1", map[string]dbus.Variant{
 			"Address": dbus.MakeVariant(addr), "Alias": dbus.MakeVariant("Phone"),
-			"Connected": dbus.MakeVariant(true),
-			"UUIDs": dbus.MakeVariant([]string{
-				"0000110a-0000-1000-8000-00805f9b34fb", // Audio Source
-				"0000110e-0000-1000-8000-00805f9b34fb", // AVRCP Controller
-				"0000111e-0000-1000-8000-00805f9b34fb", // Handsfree
-			}),
+			"Connected": dbus.MakeVariant(true), "ServicesResolved": dbus.MakeVariant(false),
 		}),
 	}
-	objs[dev]["org.bluez.MediaControl1"] = map[string]dbus.Variant{"Connected": dbus.MakeVariant(true)}
 	link := audioLinkFrom(objs, addr)
-	if !link.Connected || !link.AudioSource {
+	if !link.Connected || !link.ServicesPending || link.AudioSource || link.Detail() != "" {
+		t.Fatalf("pending link = %+v, want connected with unresolved services and no non-A2DP verdict", link)
+	}
+	if got := strings.Join(link.ProfilesUp(), ","); got != "services-unresolved" {
+		t.Fatalf("pending profiles = %q, want services-unresolved", got)
+	}
+	if !strings.Contains(link.String(), "services-unresolved") {
+		t.Fatalf("pending diagnostic = %q", link.String())
+	}
+
+	objs[dev] = obj("org.bluez.Device1", map[string]dbus.Variant{
+		"Address": dbus.MakeVariant(addr), "Alias": dbus.MakeVariant("Phone"),
+		"Connected": dbus.MakeVariant(true), "ServicesResolved": dbus.MakeVariant(true),
+		"UUIDs": dbus.MakeVariant([]string{
+			"0000110a-0000-1000-8000-00805f9b34fb", // Audio Source
+			"0000110e-0000-1000-8000-00805f9b34fb", // AVRCP Controller
+			"0000111e-0000-1000-8000-00805f9b34fb", // Handsfree
+		}),
+	})
+	objs[dev]["org.bluez.MediaControl1"] = map[string]dbus.Variant{"Connected": dbus.MakeVariant(true)}
+	link = audioLinkFrom(objs, addr)
+	if !link.Connected || link.ServicesPending || !link.AudioSource {
 		t.Fatalf("link = %+v, want a connected audio source", link)
 	}
 	if link.A2DP() {
@@ -1218,11 +1244,15 @@ func TestAudioLinkAssertsA2DPTransport(t *testing.T) {
 		t.Fatalf("diagnostic = %q, want a2dp=none", link.String())
 	}
 
-	// A transport carrying our UUID and the SBC codec is the assertion.
+	// A transport carrying our UUID and the SBC codec (even idle) is the assertion.
 	objs[dev+"/sep2/fd1"] = obj("org.bluez.MediaTransport1", map[string]dbus.Variant{
 		"UUID": dbus.MakeVariant(a2dpSinkUUID), "Codec": dbus.MakeVariant(byte(0)),
-		"State": dbus.MakeVariant("pending"), "Device": dbus.MakeVariant(dev),
+		"State": dbus.MakeVariant("idle"), "Device": dbus.MakeVariant(dev),
 	})
+	if link = audioLinkFrom(objs, addr); !link.A2DP() || link.A2DPState != "idle" || link.Detail() != "" {
+		t.Fatalf("resolved idle link = %+v, want audio source with an idle A2DP transport", link)
+	}
+	objs[dev+"/sep2/fd1"]["org.bluez.MediaTransport1"]["State"] = dbus.MakeVariant("pending")
 	link = audioLinkFrom(objs, addr)
 	if !link.A2DP() || link.A2DPState != "pending" || link.Detail() != "" {
 		t.Fatalf("link with an SBC transport = %+v", link)
@@ -1467,73 +1497,88 @@ func busyError() error {
 	return dbus.Error{Name: "org.bluez.Error.InProgress", Body: []any{"br-connection-busy"}}
 }
 
-// The field sequence: AVRCP and A2DP were requested concurrently, AVRCP won
-// BlueZ's single per-device connect, A2DP was refused "br-connection-busy" and
-// that refusal read as success, so A2DP was never requested at all. A2DP is now
-// requested first and alone; a busy device ends the request instead of being
-// mistaken for a connected profile, and nothing is retried behind it.
-func TestConnectAudioProfilesRequestsA2DPFirstAndStopsWhenBusy(t *testing.T) {
-	calls := &profileCalls{answers: map[string][]error{a2dpSourceProfile: {busyError()}}}
-	err := connectAudioProfiles(context.Background(), calls.connect)
-	if !errors.Is(err, ErrProfileBusy) {
-		t.Fatalf("err = %v, want ErrProfileBusy", err)
+// The field sequence: A2DP is requested first and alone; a busy device ends
+// the request instead of being mistaken for a connected profile, a real
+// refusal is retried once, and a timed-out request is not repeated.
+func TestConnectAudioProfiles(t *testing.T) {
+	cases := []struct {
+		name     string
+		answers  map[string][]error
+		block    map[string]bool
+		timeout  time.Duration
+		wantErr  error
+		wantAny  bool
+		wantText string
+		wantReq  string
+	}{
+		{
+			name:    "a2dp-busy-stops",
+			answers: map[string][]error{a2dpSourceProfile: {busyError()}},
+			wantErr: ErrProfileBusy,
+			wantReq: a2dpSourceProfile,
+		},
+		{
+			name:     "avrcp-busy-after-a2dp",
+			answers:  map[string][]error{avrcpProfile: {busyError()}},
+			wantErr:  ErrProfileBusy,
+			wantText: "avrcp",
+			wantReq:  a2dpSourceProfile + "," + avrcpProfile,
+		},
+		{
+			name:    "generic-in-progress-is-busy",
+			answers: map[string][]error{a2dpSourceProfile: {dbus.Error{Name: "org.bluez.Error.InProgress", Body: []any{"Operation already in progress"}}}},
+			wantErr: ErrProfileBusy,
+			wantReq: a2dpSourceProfile,
+		},
+		{
+			name:    "already-connected-succeeds",
+			answers: map[string][]error{a2dpSourceProfile: {dbus.Error{Name: "org.bluez.Error.AlreadyConnected", Body: []any{"Already Connected"}}}},
+			wantReq: a2dpSourceProfile + "," + avrcpProfile,
+		},
+		{
+			name:    "real-refusal-retried-once",
+			answers: map[string][]error{a2dpSourceProfile: {dbus.Error{Name: "org.bluez.Error.Failed", Body: []any{"Protocol not available"}}}},
+			wantReq: a2dpSourceProfile + "," + a2dpSourceProfile + "," + avrcpProfile,
+		},
+		{
+			name:    "timeout-not-retried",
+			block:   map[string]bool{a2dpSourceProfile: true},
+			timeout: 30 * time.Millisecond,
+			wantAny: true,
+			wantReq: a2dpSourceProfile,
+		},
 	}
-	if got := strings.Join(calls.uuids, ","); got != a2dpSourceProfile {
-		t.Fatalf("requests = %s, want one A2DP request and no AVRCP behind a busy device", got)
-	}
-
-	// AVRCP follows only once A2DP is up, so AVDTP holds the link if the peer
-	// refuses AVRCP; its own busy answer is reported, not retried.
-	calls = &profileCalls{answers: map[string][]error{avrcpProfile: {busyError()}}}
-	err = connectAudioProfiles(context.Background(), calls.connect)
-	if !errors.Is(err, ErrProfileBusy) || !strings.Contains(err.Error(), "avrcp") {
-		t.Fatalf("err = %v, want AVRCP's busy answer", err)
-	}
-	if got := strings.Join(calls.uuids, ","); got != a2dpSourceProfile+","+avrcpProfile {
-		t.Fatalf("requests = %s, want A2DP then AVRCP", got)
-	}
-
-	// BlueZ's generic busy text contains "already"; it is still busy, not a
-	// connected profile.
-	calls = &profileCalls{answers: map[string][]error{a2dpSourceProfile: {
-		dbus.Error{Name: "org.bluez.Error.InProgress", Body: []any{"Operation already in progress"}},
-	}}}
-	if err := connectAudioProfiles(context.Background(), calls.connect); !errors.Is(err, ErrProfileBusy) {
-		t.Fatalf("err = %v, want the generic in-progress text treated as busy", err)
-	}
-}
-
-func TestConnectAudioProfilesRetriesOnlyARealRefusal(t *testing.T) {
-	// An already-connected profile is success.
-	calls := &profileCalls{answers: map[string][]error{
-		a2dpSourceProfile: {dbus.Error{Name: "org.bluez.Error.AlreadyConnected", Body: []any{"Already Connected"}}},
-	}}
-	if err := connectAudioProfiles(context.Background(), calls.connect); err != nil {
-		t.Fatalf("already connected: %v", err)
-	}
-
-	// A real refusal (the remote handler not ready right after a bond) is
-	// retried once.
-	calls = &profileCalls{answers: map[string][]error{
-		a2dpSourceProfile: {dbus.Error{Name: "org.bluez.Error.Failed", Body: []any{"Protocol not available"}}},
-	}}
-	if err := connectAudioProfiles(context.Background(), calls.connect); err != nil {
-		t.Fatalf("retried refusal: %v", err)
-	}
-	if got := strings.Join(calls.uuids, ","); got != a2dpSourceProfile+","+a2dpSourceProfile+","+avrcpProfile {
-		t.Fatalf("requests = %s, want one retry of A2DP then AVRCP", got)
-	}
-
-	// A request that outlived its deadline is not repeated: bluetoothd still
-	// owns that connect, so a repeat could only be refused as busy.
-	calls = &profileCalls{block: map[string]bool{a2dpSourceProfile: true}}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
-	defer cancel()
-	if err := connectAudioProfiles(ctx, calls.connect); err == nil {
-		t.Fatal("a timed-out request reported success")
-	}
-	if got := strings.Join(calls.uuids, ","); got != a2dpSourceProfile {
-		t.Fatalf("requests = %s, want the timed-out request issued once", got)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := &profileCalls{answers: tc.answers, block: tc.block}
+			ctx := context.Background()
+			if tc.timeout > 0 {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, tc.timeout)
+				defer cancel()
+			}
+			err := connectAudioProfiles(ctx, calls.connect)
+			switch {
+			case tc.wantErr != nil:
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("err = %v, want %v", err, tc.wantErr)
+				}
+			case tc.wantAny:
+				if err == nil {
+					t.Fatal("expected error, got nil")
+				}
+			default:
+				if err != nil {
+					t.Fatalf("unexpected err = %v", err)
+				}
+			}
+			if tc.wantText != "" && !strings.Contains(err.Error(), tc.wantText) {
+				t.Fatalf("err = %v, want substring %q", err, tc.wantText)
+			}
+			if got := strings.Join(calls.uuids, ","); got != tc.wantReq {
+				t.Fatalf("requests = %s, want %s", got, tc.wantReq)
+			}
+		})
 	}
 }
 
@@ -1555,53 +1600,10 @@ func TestProfileRequestErrorMarksBusy(t *testing.T) {
 	}
 }
 
-// Unresolved SDP is not a non-audio verdict: until ServicesResolved flips,
-// an empty UUID list means "not read yet", and a session verdict must keep
-// observing instead of declaring the peer an ACL-only link.
-func TestAudioLinkTreatsPendingServicesAsUnresolved(t *testing.T) {
-	addr := "AA:BB:CC:DD:EE:01"
-	dev := dbus.ObjectPath("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01")
-	objs := map[dbus.ObjectPath]map[string]map[string]dbus.Variant{
-		dev: obj("org.bluez.Device1", map[string]dbus.Variant{
-			"Address": dbus.MakeVariant(addr), "Alias": dbus.MakeVariant("Phone"),
-			"Connected": dbus.MakeVariant(true), "ServicesResolved": dbus.MakeVariant(false),
-		}),
-	}
-	link := audioLinkFrom(objs, addr)
-	if !link.Connected || !link.ServicesPending || link.AudioSource {
-		t.Fatalf("pending link = %+v, want connected with unresolved services", link)
-	}
-	if link.Detail() != "" {
-		t.Fatalf("pending detail = %q, want no non-A2DP verdict yet", link.Detail())
-	}
-	if got := strings.Join(link.ProfilesUp(), ","); got != "services-unresolved" {
-		t.Fatalf("pending profiles = %q, want services-unresolved", got)
-	}
-	if !strings.Contains(link.String(), "services-unresolved") {
-		t.Fatalf("pending diagnostic = %q", link.String())
-	}
-
-	// SDP completion turns it into an audio source, and an idle transport is
-	// enough to assert A2DP.
-	objs[dev] = obj("org.bluez.Device1", map[string]dbus.Variant{
-		"Address": dbus.MakeVariant(addr), "Alias": dbus.MakeVariant("Phone"),
-		"Connected": dbus.MakeVariant(true), "ServicesResolved": dbus.MakeVariant(true),
-		"UUIDs": dbus.MakeVariant([]string{"0000110a-0000-1000-8000-00805f9b34fb"}),
-	})
-	objs[dev+"/sep1/fd0"] = obj("org.bluez.MediaTransport1", map[string]dbus.Variant{
-		"UUID": dbus.MakeVariant(a2dpSinkUUID), "Codec": dbus.MakeVariant(byte(0)),
-		"State": dbus.MakeVariant("idle"), "Device": dbus.MakeVariant(dev),
-	})
-	link = audioLinkFrom(objs, addr)
-	if link.ServicesPending || !link.AudioSource || link.A2DPState != "idle" || link.Detail() != "" {
-		t.Fatalf("resolved idle link = %+v, want audio source with an idle A2DP transport", link)
-	}
-}
-
 // Refresh must publish a link wake-up when SDP resolves or an idle transport
-// appears even though the projected media state is unchanged. Without it a
-// session verdict sees neither and waits out its deadline.
-func TestLinkSignaturesDetectSDPAndIdleTransportWithoutMediaChange(t *testing.T) {
+// appears even though the projected media state is unchanged, and only an
+// observed unresolved -> resolved transition counts as discovery completion.
+func TestLinkSignaturesAndServiceDiscoveryTransitions(t *testing.T) {
 	addr := "AA:BB:CC:DD:EE:01"
 	dev := dbus.ObjectPath("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01")
 	props := map[string]dbus.Variant{
@@ -1610,17 +1612,38 @@ func TestLinkSignaturesDetectSDPAndIdleTransportWithoutMediaChange(t *testing.T)
 	}
 	objs := map[dbus.ObjectPath]map[string]map[string]dbus.Variant{dev: obj("org.bluez.Device1", props)}
 	before := connectedLinkSignatures(objs)
+	pending := connectedServicesResolved(objs)
 
 	if got := changedLinkSignatures(before, before); len(got) != 0 {
 		t.Fatalf("unchanged tree reported link changes %v", got)
+	}
+	if resolved, ok := pending[addr]; !ok || resolved {
+		t.Fatalf("pending services = %v, %v; want a known false", resolved, ok)
+	}
+	if servicesJustResolved(nil, pending, addr) {
+		t.Fatal("a first observed unresolved peer was reported as discovery completion")
 	}
 
 	props["ServicesResolved"] = dbus.MakeVariant(true)
 	props["UUIDs"] = dbus.MakeVariant([]string{"0000110a-0000-1000-8000-00805f9b34fb"})
 	resolved := connectedLinkSignatures(objs)
+	resolvedSvc := connectedServicesResolved(objs)
 	if got := changedLinkSignatures(before, resolved); len(got) != 1 || got[0] != addr {
 		t.Fatalf("SDP completion changes = %v, want [%s]", got, addr)
 	}
+	if !servicesJustResolved(pending, resolvedSvc, addr) {
+		t.Fatal("unresolved -> resolved was not reported as discovery completion")
+	}
+	if servicesJustResolved(resolvedSvc, resolvedSvc, addr) {
+		t.Fatal("resolved -> resolved was reported as discovery completion")
+	}
+
+	// Absence of ServicesResolved is unknown, never a completion.
+	delete(props, "ServicesResolved")
+	if servicesJustResolved(pending, connectedServicesResolved(objs), addr) {
+		t.Fatal("a peer without ServicesResolved was reported as discovered")
+	}
+	props["ServicesResolved"] = dbus.MakeVariant(true)
 
 	objs[dev+"/sep1/fd0"] = obj("org.bluez.MediaTransport1", map[string]dbus.Variant{
 		"UUID": dbus.MakeVariant(a2dpSinkUUID), "Codec": dbus.MakeVariant(byte(0)),
@@ -1634,11 +1657,13 @@ func TestLinkSignaturesDetectSDPAndIdleTransportWithoutMediaChange(t *testing.T)
 		t.Fatalf("stable idle tree reported changes %v", got)
 	}
 
-	// A disconnected device is not a link transition; its disconnect event
-	// owns that lifecycle.
+	// A disconnected device is neither a link transition nor a service state.
 	props["Connected"] = dbus.MakeVariant(false)
 	if got := connectedLinkSignatures(objs); len(got) != 0 {
 		t.Fatalf("disconnected device appeared in link signatures: %v", got)
+	}
+	if got := connectedServicesResolved(objs); len(got) != 0 {
+		t.Fatalf("disconnected device appeared in service state: %v", got)
 	}
 }
 
@@ -1687,44 +1712,5 @@ func TestProfileRequestTargetRejectsStaleTargets(t *testing.T) {
 		if _, err := profileRequestTarget(objs, addr, uuid); !errors.Is(err, ErrNoSource) {
 			t.Fatalf("target for a disconnected source (%s) = %v, want ErrNoSource", uuid, err)
 		}
-	}
-}
-
-// Only an observed unresolved -> resolved transition is a discovery
-// completion. A first sight of an already-resolved peer is not, and resolved
-// -> resolved or disconnected peers produce no re-entry signal.
-func TestServicesJustResolvedMarksOnlyDiscoveredTransition(t *testing.T) {
-	addr := "AA:BB:CC:DD:EE:01"
-	dev := dbus.ObjectPath("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01")
-	props := map[string]dbus.Variant{
-		"Address": dbus.MakeVariant(addr), "Connected": dbus.MakeVariant(true),
-		"ServicesResolved": dbus.MakeVariant(false),
-	}
-	objs := map[dbus.ObjectPath]map[string]map[string]dbus.Variant{dev: obj("org.bluez.Device1", props)}
-	pending := connectedServicesResolved(objs)
-	if resolved, ok := pending[addr]; !ok || resolved {
-		t.Fatalf("pending services = %v, %v; want a known false", resolved, ok)
-	}
-	if servicesJustResolved(nil, pending, addr) {
-		t.Fatal("a first observed unresolved peer was reported as discovery completion")
-	}
-
-	props["ServicesResolved"] = dbus.MakeVariant(true)
-	resolved := connectedServicesResolved(objs)
-	if !servicesJustResolved(pending, resolved, addr) {
-		t.Fatal("unresolved -> resolved was not reported as discovery completion")
-	}
-	if servicesJustResolved(resolved, resolved, addr) {
-		t.Fatal("resolved -> resolved was reported as discovery completion")
-	}
-	// Absence of the property is unknown, never a completion.
-	delete(props, "ServicesResolved")
-	if servicesJustResolved(pending, connectedServicesResolved(objs), addr) {
-		t.Fatal("a peer without ServicesResolved was reported as discovered")
-	}
-	props["ServicesResolved"] = dbus.MakeVariant(true)
-	props["Connected"] = dbus.MakeVariant(false)
-	if got := connectedServicesResolved(objs); len(got) != 0 {
-		t.Fatalf("disconnected device appeared in service state: %v", got)
 	}
 }

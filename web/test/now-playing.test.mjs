@@ -38,9 +38,6 @@ test('a pending Play settles only on observed playback or when the row leaves', 
     ]
   }
   assert.equal(resumeOutcome([multi], keyOf(multi, multi.players[1]), keyOf), 'pending')
-})
-
-test('the pending deadline is bounded', () => {
   assert.ok(RESUME_PENDING_MS > 0 && RESUME_PENDING_MS <= 15000)
 })
 
@@ -48,8 +45,8 @@ test('a media reply is accepted only when the daemon says so', () => {
   assert.deepEqual(mediaReply({ media: { accepted: true } }), { accepted: true, detail: '' })
   assert.deepEqual(mediaReply({ media: { accepted: false, detail: 'player is stopping' } }),
     { accepted: false, detail: 'player is stopping' })
-  // A rejected reply still carries the provider's detail for the toast.
-  assert.equal(mediaReply({ media: { accepted: false, detail: 'no such player' } }).detail, 'no such player')
+  // Non-boolean acceptance or non-string detail never counts as accepted or corrupts the toast.
+  assert.deepEqual(mediaReply({ media: { accepted: 'yes', detail: 123 } }), { accepted: false, detail: '' })
   // An absent result or media result never counts as acceptance.
   assert.equal(mediaReply(null).accepted, false)
   assert.equal(mediaReply({}).accepted, false)

@@ -183,16 +183,68 @@ func TestSystemMediaControllerInstallsReceiptProbe(t *testing.T) {
 	}
 }
 
+type runNotice struct {
+	address string
+	run     uint64
+}
+
+type runRecordingBluetooth struct {
+	bluetooth.Manager
+	mu      sync.Mutex
+	notices []runNotice
+	ch      chan runNotice
+}
+
+func (r *runRecordingBluetooth) NoteAudioRun(address string, run uint64) {
+	r.mu.Lock()
+	r.notices = append(r.notices, runNotice{address: address, run: run})
+	r.mu.Unlock()
+	select {
+	case r.ch <- runNotice{address: address, run: run}:
+	default:
+	}
+}
+
+func (r *runRecordingBluetooth) received() []runNotice {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]runNotice(nil), r.notices...)
+}
+
+func waitRunNotice(t *testing.T, ch <-chan runNotice, what string) runNotice {
+	t.Helper()
+	select {
+	case notice := <-ch:
+		return notice
+	case <-time.After(2 * time.Second):
+		t.Fatalf("%s: no run notification", what)
+		return runNotice{}
+	}
+}
+
+func noRunNotice(t *testing.T, ch <-chan runNotice, what string) {
+	t.Helper()
+	select {
+	case notice := <-ch:
+		t.Fatalf("%s: unexpected run notification %+v", what, notice)
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
 // The receiving run orders a source's own status reports against the packets
-// still arriving: it must stay the same while audio flows continuously (a
-// phone's tail or silence after a pause made on the phone), change when audio
-// starts again after a silence or on a new stream, and read 0 for another
-// device, a stream that received nothing, or a stopped stream.
-func TestBluetoothReceiveRunChangesOnlyWhenAudioRestarts(t *testing.T) {
+// still arriving and notifies the Bluetooth manager once per receiving run
+// (scoped to the currently installed stream): it stays constant while audio
+// flows continuously, advances and notifies once when audio starts again after
+// a silence or on a new stream, ignores superseded streams, and reads 0 for
+// another device, an idle stream, or a stopped stream.
+func TestBluetoothReceiveRunAndNotifications(t *testing.T) {
 	clock := ids.NewClock()
 	logs, _ := logbus.New(clock, 100, "")
-	d := &Daemon{clock: clock, logs: logs}
+	recorder := &runRecordingBluetooth{ch: make(chan runNotice, 8)}
+	d := &Daemon{clock: clock, logs: logs, bt: recorder}
 	const addr = "AA:BB:CC:DD:EE:FF"
+	const otherAddr = "11:22:33:44:55:66"
+
 	if run := d.bluetoothReceiveRun(addr); run != 0 {
 		t.Fatalf("run without a stream = %d, want 0", run)
 	}
@@ -201,34 +253,67 @@ func TestBluetoothReceiveRunChangesOnlyWhenAudioRestarts(t *testing.T) {
 	if run := d.bluetoothReceiveRun(addr); run != 0 {
 		t.Fatalf("run before any packet = %d, want 0", run)
 	}
+
+	// First packet starts run 1 and emits one notification.
 	stream.notePacket()
 	first := d.bluetoothReceiveRun(addr)
 	if first == 0 {
 		t.Fatal("first packet started no run")
 	}
+	notice := waitRunNotice(t, recorder.ch, "first packet")
+	if notice.address != addr || notice.run != first {
+		t.Fatalf("first notification = %+v, want %s run %d", notice, addr, first)
+	}
+
+	// Continuous audio stays on the same run and emits nothing further.
+	stream.notePacket()
 	stream.notePacket()
 	if run := d.bluetoothReceiveRun(addr); run != first {
 		t.Fatalf("continuous audio changed the run: %d -> %d", first, run)
 	}
-	if run := d.bluetoothReceiveRun("11:22:33:44:55:66"); run != 0 {
+	if run := d.bluetoothReceiveRun(otherAddr); run != 0 {
 		t.Fatalf("another device's run = %d, want 0", run)
 	}
-	// A silence longer than the receipt grace, then audio again: a new run.
+	noRunNotice(t, recorder.ch, "continuous audio")
+
+	// A silence longer than the receipt grace, then audio again: new run + one notice.
 	stream.lastPacketNS.Store(int64(clock.NowNS()) - int64(2*a2dpReceiptGrace))
 	stream.notePacket()
 	second := d.bluetoothReceiveRun(addr)
 	if second == 0 || second == first {
 		t.Fatalf("audio after a silence kept run %d (was %d)", second, first)
 	}
-	// A new stream (the source re-acquired a transport) starts its own run.
-	stream.stop()
-	if run := d.bluetoothReceiveRun(addr); run != 0 {
-		t.Fatalf("run after stop = %d, want 0", run)
+	notice = waitRunNotice(t, recorder.ch, "audio after a gap")
+	if notice.run != second {
+		t.Fatalf("resumed notification = %+v, want run %d", notice, second)
 	}
-	next := &a2dpStream{d: d, address: addr, done: make(chan struct{})}
+	stream.notePacket()
+	noRunNotice(t, recorder.ch, "continuous audio after resume")
+
+	// Replacing the installed stream scopes notifications to the new stream:
+	// a draining superseded stream must not notify, while the new stream does.
+	next := &a2dpStream{d: d, address: otherAddr, done: make(chan struct{})}
 	d.btStream = next
+	stream.lastPacketNS.Store(int64(clock.NowNS()) - int64(2*a2dpReceiptGrace))
+	stream.notePacket()
+	noRunNotice(t, recorder.ch, "superseded stream")
+
 	next.notePacket()
-	if run := d.bluetoothReceiveRun(addr); run == 0 || run == second || run == first {
-		t.Fatalf("new stream reused run %d", run)
+	third := d.bluetoothReceiveRun(otherAddr)
+	if third == 0 || third == second || third == first {
+		t.Fatalf("new stream reused run %d", third)
+	}
+	notice = waitRunNotice(t, recorder.ch, "installed stream")
+	if notice.address != otherAddr || notice.run != third {
+		t.Fatalf("installed stream notification = %+v, want %s run %d", notice, otherAddr, third)
+	}
+	if notices := recorder.received(); len(notices) != 3 {
+		t.Fatalf("%d notifications for three runs, want 3", len(notices))
+	}
+
+	// Stopping the installed stream clears its reported run.
+	next.stop()
+	if run := d.bluetoothReceiveRun(otherAddr); run != 0 {
+		t.Fatalf("run after stop = %d, want 0", run)
 	}
 }
