@@ -23,20 +23,20 @@ import (
 )
 
 const (
-	deviceService       = "capsulad.framework.v1.DeviceService"
-	segmentResource     = "display.segment.front"
-	ringResource        = "light.ring.main"
-	touchResource       = "touch.panel.main"
-	speakerEndpoint     = "audio.output.speaker"
-	frameInterval       = 33 * time.Millisecond
-	toneStartDelay      = 3 * time.Second
-	toneFrequencyHz     = 440.0
-	toneAmplitude       = 0.2 // 20% of full scale, not the device master volume
-	toneDuration        = 800 * time.Millisecond
-	baselineDuration    = 250 * time.Millisecond
-	recordingDuration   = 1500 * time.Millisecond
-	redFlashDuration    = 3 * time.Second
-	callTimeout         = 5 * time.Second
+	deviceService     = "capsulad.framework.v1.DeviceService"
+	segmentResource   = "display.segment.front"
+	ringResource      = "light.ring.main"
+	touchResource     = "touch.panel.main"
+	speakerEndpoint   = "audio.output.speaker"
+	frameInterval     = 33 * time.Millisecond
+	toneStartDelay    = 3 * time.Second
+	toneFrequencyHz   = 440.0
+	toneAmplitude     = 0.2 // 20% of full scale, not the device master volume
+	toneDuration      = 800 * time.Millisecond
+	baselineDuration  = 250 * time.Millisecond
+	recordingDuration = 1500 * time.Millisecond
+	redFlashDuration  = 3 * time.Second
+	callTimeout       = 5 * time.Second
 )
 
 type segmentCaps struct {
@@ -68,6 +68,10 @@ type resourceList struct {
 	Resources []resourceInfo `json:"resources"`
 }
 
+type deviceInfo struct {
+	TargetPlatform string `json:"targetPlatform"`
+}
+
 type app struct {
 	client *capsulad.Client
 
@@ -78,18 +82,19 @@ type app struct {
 	touchCap    *capsulad.Capture
 	input       *capsulad.InputStream
 
-	ringPixels int
-	coordinateMode bool
-	partialAvailable bool
-	appID string
-	muteStop <-chan error
+	ringPixels                 int
+	ringPixelZeroOffsetDegrees float64
+	coordinateMode             bool
+	partialAvailable           bool
+	appID                      string
+	muteStop                   <-chan error
 
 	toneCancel context.CancelFunc
 	toneDone   chan struct{}
-	mu       sync.Mutex
-	redStart time.Time
-	redUntil time.Time
-	frameSig segmentSignature
+	mu         sync.Mutex
+	redStart   time.Time
+	redUntil   time.Time
+	frameSig   segmentSignature
 }
 
 type segmentSignature struct {
@@ -267,6 +272,7 @@ func (a *app) setup(ctx context.Context) error {
 	ring := findResource(resources, ringResource, "RESOURCE_LED_RING")
 	if hasRing(ring) {
 		a.ringPixels = int(ring.Ring.PixelCount)
+		a.ringPixelZeroOffsetDegrees = ringPixelZeroOffsetDegrees(a.targetPlatform(ctx))
 		a.coordinateMode = !hasSegment(segment) && ring.Ring.SupportsRGB
 		if a.coordinateMode {
 			if err := a.requireUnmuted(ctx); err != nil {
@@ -279,7 +285,7 @@ func (a *app) setup(ctx context.Context) error {
 		if a.coordinateMode {
 			a.muteStop = a.stopOnMute(ctx)
 		}
-		log.Printf("hardwaretest: LED ring: active (%d pixels)", a.ringPixels)
+		log.Printf("hardwaretest: LED ring: active (%d pixels, pixel 0 offset %.0f° clockwise from 12:00)", a.ringPixels, a.ringPixelZeroOffsetDegrees)
 		if a.coordinateMode {
 			if a.ringPixels <= 64 {
 				log.Printf("hardwaretest: RGB pixel check: logical pixels 0..%d, red/green/blue, 300ms per channel; observe orientation and color", a.ringPixels-1)
@@ -532,7 +538,7 @@ func (a *app) loop(ctx context.Context, muteStop <-chan error) {
 					for id, p := range contacts {
 						if !found || id < chosen {
 							chosen, found = id, true
-							frame = testseq.TouchRing(a.ringPixels, p.x, p.y)
+							frame = testseq.TouchRing(a.ringPixels, p.x, p.y, a.ringPixelZeroOffsetDegrees)
 						}
 					}
 					if frame == nil {
@@ -585,7 +591,7 @@ func (a *app) loop(ctx context.Context, muteStop <-chan error) {
 					for id, p := range contacts {
 						if !found || id < chosen {
 							chosen, found = id, true
-							touchFrame = testseq.TouchRing(a.ringPixels, p.x, p.y)
+							touchFrame = testseq.TouchRing(a.ringPixels, p.x, p.y, a.ringPixelZeroOffsetDegrees)
 						}
 					}
 					_, step, active := testseq.PixelCheck(a.ringPixels, uint64(checkElapsed))
@@ -630,9 +636,9 @@ func (a *app) redActive(now time.Time) bool {
 
 // checkTimer accumulates only time for which the RGB check owns the ring.
 type checkTimer struct {
-	last time.Time
+	last    time.Time
 	elapsed time.Duration
-	paused bool
+	paused  bool
 }
 
 func (c *checkTimer) update(now time.Time, paused bool) time.Duration {
@@ -648,9 +654,9 @@ func (c *checkTimer) update(now time.Time, paused bool) time.Duration {
 
 // twoFingerTap waits for both lifts before handing the panel to partial capture.
 type twoFingerTap struct {
-	down map[uint32]capsulad.RawTouchContact
-	start uint64
-	count int
+	down    map[uint32]capsulad.RawTouchContact
+	start   uint64
+	count   int
 	overlap bool
 	invalid bool
 }
@@ -979,6 +985,25 @@ func (a *app) shutdown() {
 	}
 }
 
+func (a *app) targetPlatform(ctx context.Context) string {
+	var info deviceInfo
+	if err := a.client.CallJSON(ctx, "", deviceService, "GetInfo", struct{}{}, &info, callTimeout); err != nil {
+		log.Printf("hardwaretest: device info unavailable (%v); assuming Mini ring alignment", err)
+		return ""
+	}
+	return info.TargetPlatform
+}
+
+// ringPixelZeroOffsetDegrees maps the advertised target platform to the physical
+// angle of logical pixel 0 clockwise from top. Mini centers pixel 0 at 12:00;
+// Fat Capsula centers it at 12:30.
+func ringPixelZeroOffsetDegrees(targetPlatform string) float64 {
+	if targetPlatform == "FAT_CAPSULA_STOCK" {
+		return 15
+	}
+	return 0
+}
+
 func (a *app) listResources(ctx context.Context) ([]resourceInfo, error) {
 	var list resourceList
 	if err := a.client.CallJSON(ctx, "", deviceService, "ListResources", struct{}{}, &list, callTimeout); err != nil {
@@ -1006,5 +1031,3 @@ func hasRing(r *resourceInfo) bool {
 func hasTouch(r *resourceInfo) bool {
 	return r != nil && r.Available && r.Touch != nil && r.Touch.FullPanel
 }
-
-

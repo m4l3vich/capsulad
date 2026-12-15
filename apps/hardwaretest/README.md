@@ -29,16 +29,18 @@ indicator-priority guarantee. Use the separate observation mode for switch tests
    The two phases repeat. The colon phase is absolute, so showing a held-key
    digit does not restart the blink.
 2. **Ring.** Runs a clockwise rainbow chase. Logical pixel 0 is the top
-   reference and indices advance clockwise; on Mini and Fat its physical LED
-   sits 15° clockwise from the top. The hue pattern takes two seconds per
+   reference and indices advance clockwise: on Capsula Mini its physical LED is
+   centered at 12:00, while on Fat Capsula it sits at 12:30, 15° clockwise from
+   the top. The hue pattern takes two seconds per
    revolution. The ring is updated through the normal presentation and capture
    services, so the daemon's output loop remains the physical writer.
    On a device with an RGB ring but no four-digit display, startup first runs
    an operator check: logical pixels 0 through N-1 each show red, green, then
-   blue for 300 ms per channel. On Fat, pixel 0 is at 12:30 and the sequence
-   should advance clockwise. The log identifies each pixel and channel; the
-   operator must judge the colors and orientation. This is not an automatic
-   pass/fail measurement. Rings over 64 pixels skip this bounded check.
+   blue for 300 ms per channel. On Mini, pixel 0 is at 12:00; on Fat, pixel 0
+   is at 12:30 and the sequence should advance clockwise. The log identifies
+   each pixel and channel; the operator must judge the colors and orientation.
+   This is not an automatic pass/fail measurement. Rings over 64 pixels skip
+   this bounded check.
 3. **Tone and microphone.** Three seconds after the chase starts (after the
    pixel check on devices without a display) the app opens the processed
    microphone endpoint and measures a short pre-tone floor. It then plays a
@@ -64,7 +66,8 @@ indicator-priority guarantee. Use the separate observation mode for switch tests
 
    On a coordinate panel without a display, the startup pixel check runs until
    interrupted by a touch, then resumes. A valid touch highlights its position
-   in white; if several contacts are down the lowest ID is shown. Invalid
+   in white aligned to the device's physical ring (pixel 0 at 12:00 on Mini,
+   12:30 on Fat); if several contacts are down the lowest ID is shown. Invalid
    coordinates light the whole ring white. After the pixel check the ring is
    dark whenever no contact is held. Tone-failure flashes take precedence.
    Frame values are not optical measurements.

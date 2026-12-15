@@ -71,7 +71,7 @@ controlling the speaker's physical level. It is not a manifest permission; see
 | `firmware` | string | Firmware description. |
 | `daemon_version` | string | Running `capsulad` version. |
 | `boot_id` | string | Boot identity; changes on restart. |
-| `target_platform` | enum | `CAPSULA_MINI_ROCKCHIP_STOCK`, `CAPSULA_MINI_AMLOGIC_STOCK` or `CAPSULA_MINI_AMLOGIC_ALPINE`, or `TARGET_PLATFORM_UNSPECIFIED` for the simulator. The Amlogic values are reported when the daemon runs `-platform amlogic-stock` or `-platform amlogic-alpine`; each board's subsystem backends and statuses differ, so read `subsystem_backends` rather than inferring capability from this enum. |
+| `target_platform` | enum | `CAPSULA_MINI_ROCKCHIP_STOCK`, `CAPSULA_MINI_AMLOGIC_STOCK`, `CAPSULA_MINI_AMLOGIC_ALPINE` or `FAT_CAPSULA_STOCK`, or `TARGET_PLATFORM_UNSPECIFIED` for the simulator. The Amlogic values are reported when the daemon runs `-platform amlogic-stock` or `-platform amlogic-alpine`; each board's subsystem backends and statuses differ, so read `subsystem_backends` rather than inferring capability from this enum. |
 | `subsystem_backends` | `BackendAvailability[]` | `{subsystem, backend_id, status, detail}`; status is `BACKEND_AVAILABLE`, `BACKEND_PARTIAL`, `BACKEND_UNAVAILABLE` or `BACKEND_UNVERIFIED`. |
 | `hardware_serial` | string | The SoC serial as the host kernel reports it (`/proc/cpuinfo` `Serial` on ARM), read once by the daemon at startup. Empty when the host cannot report it. It is not a secret and it is not the vendor-compatible `device_id`. |
 
@@ -127,7 +127,7 @@ activation carries what a turn needs).
 | `master_volume` | float | `[0,1]` control position on the device's logarithmic master taper. 0 is exact silence, 1 is unity, 0.05 is about -57 dBFS and 0.5 is about -30 dBFS. The mixer applies the gain; apps must not treat the value as a linear amplitude. |
 | `microphone_muted` | bool | Global mute. |
 | `touch_hold_mode` | enum | `TOUCH_HOLD_SUMMON` or `TOUCH_HOLD_TO_TALK`. |
-| `muted_microphone_indicator` | `{mode, delay_ms}` | When to dim the mute indication: `MUTED_INDICATOR_IMMEDIATE`, `MUTED_INDICATOR_DELAY` or `MUTED_INDICATOR_UNTIL_UNMUTED` (do not dim). `MUTED_INDICATOR_MODE_UNSPECIFIED` behaves as delay. `delay_ms` applies to the delay mode; `0` means 30000 ms. When dimmed, Fat releases the ring and keeps the top indicator red; Mini lights logical ring pixels 11 and 0 red at 50% intensity and pixels 10 and 1 at 25%. |
+| `muted_microphone_indicator` | `{mode, delay_ms}` | When to dim the mute indication: `MUTED_INDICATOR_IMMEDIATE`, `MUTED_INDICATOR_DELAY` or `MUTED_INDICATOR_UNTIL_UNMUTED` (do not dim). `MUTED_INDICATOR_MODE_UNSPECIFIED` behaves as delay. `delay_ms` applies to the delay mode; `0` means 30000 ms. When dimmed, Fat releases the ring and keeps the top indicator red; Mini lights logical ring pixels 11 and 1 red at 50% intensity and pixels 10 and 2 at 25%, symmetric around pixel 0 at 12:00. |
 | `timezone` | string | IANA zone; empty follows the firmware. Apps inherit it as `TZ`. |
 | `brightness_mode` | map<string,string> | `const` or `auto` per display/ring resource. |
 | `bluetooth_incoming_connections` | bool | Accept inbound links. |

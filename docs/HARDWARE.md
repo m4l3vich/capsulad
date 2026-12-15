@@ -101,10 +101,13 @@ This reverses the ring order and swaps R and G within each pixel, matching WS281
 The backend applies it to `RingFrame` pixels. The encoder applies a 2.2 gamma curve; the stock
 frames are binary 0/255, so there is no vendor curve to match.
 
-Operator-reported physical alignment on both Mini and Fat places pixel 0 at 12:30, exactly
-15° clockwise from 12:00; pixel indices increase clockwise. On these 12-pixel rings, 12:00
-lies between pixels 11 and 0. A logical animation reference at the top is not the physical
-center of pixel 0. This position report is not a new electrical or optical test.
+Physical alignment differs by product. On Capsula Mini, single-pixel live checks place logical
+pixel 0 centered at 12:00 and logical pixel 1 at 1:00; indices increase clockwise, so pixel *i*
+on the 12-pixel ring sits *i* hours clockwise from 12:00. On Fat Capsula, the operator-reported
+alignment places pixel 0 at 12:30, exactly 15° clockwise from 12:00, with 12:00 between pixels 11
+and 0; pixel indices still increase clockwise. These position reports are not new electrical or
+optical measurements, and a logical animation reference at the top is distinct from a physical
+LED center on a ring with a half-step offset.
 
 The recovered RK3308 Mini stock assistant tables are not the Fat tables with
 the separate indicator removed. Mini `ready.json`, `thinking_loop.json`,
@@ -568,7 +571,7 @@ Kernel 4.4.167 on a Capsula Mini rev 4, probed over `adb`.
 | `/proc/bus/input/devices` | one node, `gpio-keys` (event0); no touch panel | probe |
 | `pactl list short sinks/sources` | `alsa_playback` + `alarm`/`ring`/`call`/`purr`/`master`/`snapcast`; `speex` + `call_src`/`mics`/`mics_loopback`/`loopback` at 16 kHz mono | probe |
 | all 30 display channels lit | "88:88" — 4 digits + 2 colon dots | optical |
-| ring pixel 0 | near the top of the ring; indices 0→11 travel smoothly clockwise; `R,G,B=(255,0,0)` renders red. The exact 12:30 center (15° clockwise from 12:00) is a separate operator position report, not a new optical test | optical |
+| ring pixel 0 | on Capsula Mini, centered at 12:00 with pixel 1 at 1:00 and indices 0→11 smoothly clockwise (live single-pixel check); `R,G,B=(255,0,0)` renders red. On Fat Capsula the operator report places pixel 0 at 12:30 (15° clockwise from 12:00) | optical |
 | `/sys/class/gpio` | `gpio21` exported at boot by `S50mic-enable` | probe |
 | `WDIOC_GETTIMEOUT` on `/dev/watchdog` | 21 s | probe |
 | `WDIOC_SETOPTIONS(WDIOS_DISABLECARD)` | `ENOTTY` — unsupported | probe |

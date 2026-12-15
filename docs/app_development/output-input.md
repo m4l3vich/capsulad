@@ -50,10 +50,13 @@ replace the presentation's content in place; they do not create new resources.
 | `IndicatorFrame` | `color{red, green, blue}` | Raw 0–255 PWM channels for `light.indicator.top`. The framework applies the ring's routed brightness. An indicator has no presets; `ListPresets` returns an empty list. |
 | `BlankPresentation` | — | Explicit blank. It counts as valid content. |
 
-On both Mini and Fat, physical pixel 0 is centered at 12:30, exactly 15° clockwise from
-12:00, and indices increase clockwise. The 12:00 position lies between pixels 11 and 0.
-An animation's logical top reference should not be confused with the physical LED center;
-this alignment is operator-reported, not a new electrical or optical test.
+On Capsula Mini (and the host simulator), physical pixel 0 is centered at 12:00 and indices
+increase clockwise, so logical pixel 1 is at 1:00 on a 12-pixel ring. On Fat Capsula, physical
+pixel 0 is centered at 12:30, exactly 15° clockwise from 12:00, and 12:00 lies between pixels 11
+and 0; indices still increase clockwise. `DeviceService.GetInfo.target_platform` reports
+`FAT_CAPSULA_STOCK` for Fat; other targets use the Mini alignment. An animation's logical top
+reference should not be confused with a different physical LED center; these alignments are
+observed placement, not electrical or optical measurements.
 
 `PresetValue` is a oneof of `text`, `integer`, `number`, `boolean` or `color`. Unknown effects,
 faces or parameters are `INVALID_ARGUMENT` and end the stream.

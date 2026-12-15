@@ -27,7 +27,7 @@ retains `/usr/share/voice-agent/led/volume.json` and `volume_mute.json`; the dae
 once at startup and does not distribute them. Their absence or invalid format leaves the normal
 segment OSD path in place (Fat has no segment display). The vendor's 360-frame day palette is
 selected by integer volume; zero uses its mute animation. To align progress with
-the calibrated ring, asset entries 0–11 map clockwise from pixel 0 (12:30)
+Fat's calibrated ring, asset entries 0–11 map clockwise from pixel 0 (12:30)
 and the wrap companion entry 12 is omitted. This differs from the stock
 channel table, which directs entry 8 to the separate indicator; the framework's
 volume overlay does not reproduce that entry.
@@ -55,7 +55,7 @@ pulse while the display shows `0`; this is not a microphone-mute cue.
 The ring uses a 330 ms fill, 270 ms hold and 730 ms fade, or the mute
 table's timestamps. The fill, hold, fade and retargeting are framework
 approximations, not verified Mini stock timing. The night table is not used.
-Without valid stock assets, Mini uses green clockwise progress from pixel 0
+Without valid stock assets, Mini uses green clockwise progress from pixel 0 (centered at 12:00)
 with a proportional leading pixel and an empty ring at zero. Repeated steps
 refresh the segment and fallback ring for 900 ms after the last step.
 Cancellation and expiry restore the selected baselines. Ring
@@ -79,10 +79,11 @@ feedback.
 - **Mic mute feedback.** The ring fades in over 250 ms on effective mute: Fat lights four red
   pixels (logical indices 4–7) and Mini keeps its three red pixels (5–7). With **Dim the mic mute
   indicator** set to a delay, the bright ring fades out after that delay. Fat releases the ring
-  to its selected baseline and keeps the separate top indicator red. Mini lights 11:30 and 12:30
-  (logical pixels 11 and 0) at 50% red intensity and 10:30 and 1:30 (pixels 10 and 1) at 25%, subject
-  to the configured ring brightness. **Never** keeps the bright pattern; a stored **Immediately**
-  policy starts in the dimmed state. Changing the setting while muted applies the new policy and
+  to its selected baseline and keeps the separate top indicator red. Mini lights pixels 11 and 1
+  (11:00 and 1:00) at 50% red intensity and pixels 10 and 2 (10:00 and 2:00) at 25%, symmetric
+  around pixel 0 at 12:00, subject to the configured ring brightness. **Never** keeps the
+  bright pattern; a stored **Immediately** policy starts in the dimmed state. Changing the
+  setting while muted applies the new policy and
   restarts its delay. Another capture can obscure ring feedback. Unmuting fades out any remaining
   mute lights and releases their captures, restoring the selected outputs.
 - **Idle work.** Blank and static outputs render on changes to content, ownership or brightness;
@@ -158,9 +159,9 @@ feedback.
   run. Selected providers still start independently; background and built-in apps always start.
 - **Timer.** The nearest running timer appears on the segment display and takes an orange ring
   capture (RGB 255/96/24). The ring starts full; pixel 0 is the logical top reference, indices
-  increase clockwise, and pixels extinguish in the order 0, N−1, N−2, …, 1. Physically, on both
-  Mini and Fat, pixel 0 is centered at 12:30 (15° clockwise from 12:00), with 12:00 between
-  pixels 11 and 0; the logical reference does not place a LED center at 12:00. Another
+  increase clockwise, and pixels extinguish in the order 0, N−1, N−2, …, 1. Physically, on
+  Capsula Mini pixel 0 is centered at 12:00 and pixel 1 at 1:00; on Fat Capsula pixel 0 is
+  centered at 12:30 (15° clockwise from 12:00), with 12:00 between pixels 11 and 0. Another
   application's capture may interrupt it; the countdown resumes when that capture ends.
   Cancelling releases the countdown.
 - **Timer completion.** 00:00 with a blinking colon, an orange ring pulse, and a jingle that repeats
@@ -377,7 +378,8 @@ feedback.
   the whole ring lights in the aurora palette midpoint blue-teal, filling clockwise from the top
   pixel behind a soft leading edge, holding fully lit, then fading every pixel out together and
   releasing. It is a temporary framework capture on the ring, like the muted-microphone indication:
-  the fill covers every advertised pixel (pixel 0 is the top, indices advance clockwise; nothing is
+  the fill covers every advertised pixel (pixel 0 is the top reference, indices advance clockwise;
+  on Mini pixel 0 is centered at 12:00 and on Fat at 12:30; nothing is
   keyed to a board name or a fixed 12-pixel run), a newer system indication or app capture takes
   selection priority, and the selected ring baseline — including an explicit blank for a closed
   active window — is selected again on release instead of a forced black frame. An explicit

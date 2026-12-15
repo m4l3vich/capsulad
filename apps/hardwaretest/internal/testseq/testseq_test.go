@@ -42,8 +42,8 @@ func TestKeyDigit(t *testing.T) {
 func TestColonSchedule(t *testing.T) {
 	// Upper phase, first ten seconds: upper on in even whole seconds, lower off.
 	for _, tc := range []struct {
-		ns           uint64
-		top, bottom  bool
+		ns          uint64
+		top, bottom bool
 	}{
 		{0, true, false},
 		{499_999_999, true, false},
@@ -59,8 +59,8 @@ func TestColonSchedule(t *testing.T) {
 	// Lower phase, next ten seconds: lower on in the first quarter of each
 	// 500 ms period, upper always off.
 	for _, tc := range []struct {
-		ns           uint64
-		top, bottom  bool
+		ns          uint64
+		top, bottom bool
 	}{
 		{10_000_000_000, false, true},
 		{10_249_999_999, false, true},
@@ -151,24 +151,31 @@ func TestTouchRingRadialAndAngularFeedback(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name          string
+		pixels        int
+		offset        float64
 		radius, angle float64
 		base          uint8
 		highlight     map[int]uint8
 	}{
-		{"centre", 0, 15, 255, nil},
-		{"inside at pixel zero", 0.4, 15, 153, map[int]uint8{0: 255}},
-		{"inside between pixels", 0.4, 30, 153, map[int]uint8{0: 255, 1: 255}},
-		{"inside quarter between pixels", 0.4, 22.5, 153, map[int]uint8{0: 255, 1: 187}},
-		{"edge at pixel zero", 1, 15, 0, map[int]uint8{0: 255}},
-		{"edge at next pixel", 1, 45, 0, map[int]uint8{1: 255}},
-		{"edge quarter between pixels", 1, 22.5, 0, map[int]uint8{0: 255, 1: 85}},
-		{"edge between pixels", 1, 30, 0, map[int]uint8{0: 255, 1: 255}},
-		{"north wraps around", 1, 0, 0, map[int]uint8{11: 255, 0: 255}},
+		{"fat centre", 12, 15, 0, 15, 255, nil},
+		{"fat inside at pixel zero", 12, 15, 0.4, 15, 153, map[int]uint8{0: 255}},
+		{"fat inside between pixels", 12, 15, 0.4, 30, 153, map[int]uint8{0: 255, 1: 255}},
+		{"fat inside quarter between pixels", 12, 15, 0.4, 22.5, 153, map[int]uint8{0: 255, 1: 187}},
+		{"fat edge at pixel zero", 12, 15, 1, 15, 0, map[int]uint8{0: 255}},
+		{"fat edge at next pixel", 12, 15, 1, 45, 0, map[int]uint8{1: 255}},
+		{"fat edge quarter between pixels", 12, 15, 1, 22.5, 0, map[int]uint8{0: 255, 1: 85}},
+		{"fat edge between pixels", 12, 15, 1, 30, 0, map[int]uint8{0: 255, 1: 255}},
+		{"fat north wraps around", 12, 15, 1, 0, 0, map[int]uint8{11: 255, 0: 255}},
+		{"fat 24-pixel north", 24, 15, 1, 0, 0, map[int]uint8{23: 255}},
+		{"mini inside at pixel zero", 12, 0, 0.4, 0, 153, map[int]uint8{0: 255}},
+		{"mini edge at pixel zero", 12, 0, 1, 0, 0, map[int]uint8{0: 255}},
+		{"mini edge at next pixel", 12, 0, 1, 30, 0, map[int]uint8{1: 255}},
+		{"mini edge between pixels", 12, 0, 1, 15, 0, map[int]uint8{0: 255, 1: 255}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			x, y := point(tc.radius, tc.angle)
-			frame := TouchRing(12, x, y)
-			want := filled(12, white(tc.base))
+			frame := TouchRing(tc.pixels, x, y, tc.offset)
+			want := filled(tc.pixels, white(tc.base))
 			for i, level := range tc.highlight {
 				want[i] = white(level)
 			}
@@ -178,24 +185,18 @@ func TestTouchRingRadialAndAngularFeedback(t *testing.T) {
 		})
 	}
 	// Corners lie outside the inscribed touch circle and stay at edge brightness.
-	corner := TouchRing(12, 1, 0)
+	corner := TouchRing(12, 1, 0, 15)
 	if corner[1] != white(255) {
 		t.Fatalf("corner should be edge-localized: %v", corner)
 	}
-	if got := TouchRing(1, 0.5, 0); !slices.Equal(got, filled(1, white(255))) {
+	if got := TouchRing(1, 0.5, 0, 15); !slices.Equal(got, filled(1, white(255))) {
 		t.Fatalf("single-pixel ring: %v", got)
-	}
-	north := TouchRing(24, 0.5, 0)
-	wantNorth := filled(24, white(0))
-	wantNorth[23] = white(255)
-	if !slices.Equal(north, wantNorth) {
-		t.Fatalf("24-pixel north: %v", north)
 	}
 	for _, tc := range []struct {
 		pixels int
 		x, y   float64
 	}{{0, 0.5, 0.5}, {-1, 0.5, 0.5}, {12, math.NaN(), 0}, {12, 0, math.NaN()}, {12, 1.1, 0}, {12, 0, -0.1}, {12, math.Inf(1), 0}} {
-		if TouchRing(tc.pixels, tc.x, tc.y) != nil {
+		if TouchRing(tc.pixels, tc.x, tc.y, 15) != nil {
 			t.Fatalf("invalid touch accepted: %+v", tc)
 		}
 	}

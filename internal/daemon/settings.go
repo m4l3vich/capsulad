@@ -523,19 +523,36 @@ func (d *Daemon) nextMicIndicatorGenerationLocked() uint64 {
 	return d.micGen
 }
 
+// muteDimRingPixels renders the dimmed microphone indication as two pairs
+// symmetric around 12:00. With pixel 0 centered at 12:00, the pairs flank
+// pixel 0 at indices 1/n-1 and 2/n-2. With a half-step offset (Fat's 12:30
+// pixel 0), 12:00 lies between the last pixel and pixel 0, so the pairs are
+// 0/n-1 and 1/n-2.
+func muteDimRingPixels(pixels int, offsetDegrees, level float64) []backend.RGB {
+	out := make([]backend.RGB, pixels)
+	if pixels < 4 {
+		return out
+	}
+	innerA, innerB := 1, pixels-1
+	outerA, outerB := 2, pixels-2
+	if offsetDegrees >= 180/float64(pixels) {
+		innerA, innerB = 0, pixels-1
+		outerA, outerB = 1, pixels-2
+	}
+	red := backend.RGB{R: 255}
+	out[innerA] = scaleColor(red, 0.5*level)
+	out[innerB] = out[innerA]
+	out[outerA] = scaleColor(red, 0.25*level)
+	out[outerB] = out[outerA]
+	return out
+}
+
 func (d *Daemon) setMicRingLevelLocked(level, fadeIn float64) error {
 	d.micRingLevel = level
 	var frame presentations.Content
 	if d.micRingDimmed {
-		// The rear pattern is symmetric about 12 o'clock, between the
-		// last pixel and pixel zero. Scale both pairs during unmute.
 		n := int(d.resources[d.micIndicator.ResourceID].GetRing().GetPixelCount())
-		pixels := make([]backend.RGB, n)
-		red := backend.RGB{R: 255}
-		pixels[0] = scaleColor(red, 0.5*level)
-		pixels[n-1] = pixels[0]
-		pixels[1] = scaleColor(red, 0.25*level)
-		pixels[n-2] = pixels[1]
+		pixels := muteDimRingPixels(n, d.profile().LED.RingPixelZeroOffsetDegrees, level)
 		frame = presentations.RingFrame(pixels)
 	} else {
 		params := cloneParams(d.micParams)

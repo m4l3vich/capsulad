@@ -109,15 +109,18 @@ func PixelCheck(pixels int, elapsedNS uint64) (frame []capsulad.RGB, step int, a
 }
 
 // TouchRing maps normalized panel coordinates to a radial white highlight.
-// Physical pixel zero is 15 degrees clockwise from north; indices run clockwise.
-func TouchRing(pixels int, x, y float64) []capsulad.RGB {
+// Physical pixel zero is pixelZeroOffsetDegrees clockwise from north: 0 on
+// Capsula Mini (pixel 0 centered at 12:00), 15 on Fat Capsula (12:30).
+// Indices run clockwise.
+func TouchRing(pixels int, x, y, pixelZeroOffsetDegrees float64) []capsulad.RGB {
 	if pixels <= 0 || math.IsNaN(x) || math.IsNaN(y) || x < 0 || x > 1 || y < 0 || y > 1 {
 		return nil
 	}
 	frame := make([]capsulad.RGB, pixels)
 	dx, dy := x-0.5, y-0.5
 	radius := math.Min(1, 2*math.Hypot(dx, dy))
-	position := (math.Atan2(dx, -dy) - math.Pi/12) * float64(pixels) / (2 * math.Pi)
+	offset := pixelZeroOffsetDegrees * math.Pi / 180
+	position := (math.Atan2(dx, -dy) - offset) * float64(pixels) / (2 * math.Pi)
 	position = math.Mod(position, float64(pixels))
 	if position < 0 {
 		position += float64(pixels)

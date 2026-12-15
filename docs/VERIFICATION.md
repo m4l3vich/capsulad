@@ -190,10 +190,14 @@ jailbroken stock Rockchip image. Generic device observations and their proof lev
 ### Display, ring and brightness
 
 - Channel counts and both channel maps match the device tree and render correctly on hardware: the
-  clock face is correct, ring travel is clockwise, and RGB order is correct. The operator reports
-  that physical pixel 0 on both Mini and Fat is centered at 12:30, exactly 15° clockwise from
-  12:00, which lies between pixels 11 and 0. This position report is not a new electrical or
-  optical test; a logical top reference is distinct from the LED center. All 30 segment channels
+  clock face is correct, ring travel is clockwise, and RGB order is correct. On a live RK3308
+  Capsula Mini, driving one logical pixel at a time through the daemon's WS2812 encoder and
+  channel map (`capsulad-cli platform ledtest -ring`) placed logical pixel 0 at 12:00 and pixel 1
+  at 1:00 (operator visual, not photometry). Capsula Mini therefore uses 12:00 alignment: pixel 0
+  is centered at 12:00 and indices increase clockwise. On Fat Capsula the operator report places
+  pixel 0 at 12:30, exactly 15° clockwise from 12:00, with 12:00 between pixels 11 and 0. These
+  position reports are not electrical or optical measurements; a logical top reference is distinct
+  from the LED center on a ring with a half-step offset. All 30 segment channels
   lit produce "88:88" (optical). The maps are in
   [HARDWARE.md](HARDWARE.md#displays-and-led-ring).
 - The clock wrote a real segment frame; the ring's active window outside the current local time
@@ -914,17 +918,26 @@ recorded, and Capsule-15 remains unverified.
 **Mute dimming (host, simulator backend frames).** `TestFatMuteRingFrames` checks the Fat ring
 fade in and fade out, restoration of a selected blue baseline after the delay with the top light
 still red, and top indicator release on unmute. `TestMutedIndicatorLifetimeFollowsSettingsChange`
-checks Mini's inner rear pair (logical pixels 11 and 0) at half intensity, the flanking pair
-(pixels 10 and 1) at quarter intensity, live policy changes and release on unmute.
+checks Mini's inner pair (logical pixels 11 and 1) at half intensity, the outer pair
+(pixels 10 and 2) at quarter intensity, live policy changes and release on unmute.
 This does not measure optical brightness or timing on either speaker.
 
 **Mini mute dimming (RK3308 stock, driver submission).** On Buildroot 2022.11.1,
 development build `1.0.0-100-g8b77056-dirty-mini-mute4` booted with the microphone still muted
 and the existing 60-second dim delay. The output log recorded the bright bottom pixels and the
 start of the fade after the delay. A ring brightness change forced a successful write of the
-steady dimmed frame: red 128 at logical pixels 11 and 0, red 64 at 10 and 1, all others off.
-The same frame was written again after restoring brightness to 0.82. This verifies driver
+then-current dimmed frame: red 128 at logical pixels 11 and 0, red 64 at 10 and 1, all others off.
+The same frame was written again after restoring brightness to 0.82. That observation predates
+the Mini 12:00 alignment correction; the current frame (red 128 at 11 and 1, red 64 at 10 and 2)
+is covered by host tests and has not yet been observed on the speaker. This verifies driver
 submission, not the physical position or optical brightness of the LEDs.
+
+Build `1.0.0-101-g0a59814-dirty-mini-ring1200` was later deployed to the same RK3308 Mini through
+the stock boot service over network ADB: the health gate passed, `settings.json` and the
+60-second dim delay were unchanged, and the clock plus all four external app runs reached
+`APP_READY`. Its restart log recorded the bright Mini mute frame (red 255 at logical pixels 5–7)
+after the startup ring introduction; the new dimmed frame has not yet been visually confirmed on
+the panel.
 
 **Indicator backend writer (Capsule-14, digital read-back).** A cross-compiled
 `TestLiveIndicator` from `internal/backend/rockchip` drove the real LED-class channels with

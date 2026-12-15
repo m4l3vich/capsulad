@@ -85,4 +85,7 @@ func TestAmlogicRingSelectionData(t *testing.T) {
 	if stock.SPIDevPath != "" || stock.TopLEDsPath != "/dev/topleds" {
 		t.Fatalf("stock ring paths = %q/%q", stock.TopLEDsPath, stock.SPIDevPath)
 	}
+	if alpine.RingPixelZeroOffsetDegrees != 0 || stock.RingPixelZeroOffsetDegrees != 0 {
+		t.Fatalf("Amlogic Mini ring pixel-zero offsets = %v/%v, want 0 (12:00)", stock.RingPixelZeroOffsetDegrees, alpine.RingPixelZeroOffsetDegrees)
+	}
 }

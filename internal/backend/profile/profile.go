@@ -110,6 +110,11 @@ type LED struct {
 	StockAssistantSpeaking     string
 	StockAssistantError        string
 
+	// RingPixelZeroOffsetDegrees is the clockwise angle of logical ring
+	// pixel 0 from 12:00: 0 centers pixel 0 at 12:00 (Capsula Mini), 15
+	// centers it at 12:30 (Fat Capsula).
+	RingPixelZeroOffsetDegrees float64
+
 	WS2812Channels    int
 	WS2812Pixels      int
 	MultiCtrlChannels int
@@ -464,6 +469,7 @@ var RK3308FatStock = Profile{
 		StockAssistantSpeaking:     "/usr/share/voice-agent/led/speaking.json",
 		StockAssistantError:        "/usr/share/voice-agent/led/speaking_error.json",
 		WS2812Channels:             36,
+		RingPixelZeroOffsetDegrees: 15,
 		WS2812Pixels:               12,
 		MultiCtrlChannels:          0,
 		SegmentDigits:              0,

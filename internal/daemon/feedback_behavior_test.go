@@ -381,7 +381,7 @@ func TestMutedIndicatorLifetimeFollowsSettingsChange(t *testing.T) {
 }
 
 func matchesMiniDimMuteRing(frame backend.RingFrame) bool {
-	want := [12]backend.RGB{0: {R: 128}, 1: {R: 64}, 10: {R: 64}, 11: {R: 128}}
+	want := [12]backend.RGB{1: {R: 128}, 2: {R: 64}, 10: {R: 64}, 11: {R: 128}}
 	if len(frame.Pixels) != len(want) {
 		return false
 	}
@@ -391,6 +391,26 @@ func matchesMiniDimMuteRing(frame backend.RingFrame) bool {
 		}
 	}
 	return true
+}
+
+func TestMuteDimRingPixelsAlignment(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		offset float64
+		want   [12]backend.RGB
+	}{
+		{"Mini pixel zero at 12:00", 0, [12]backend.RGB{1: {R: 128}, 2: {R: 64}, 10: {R: 64}, 11: {R: 128}}},
+		{"half-step offset pixel zero at 12:30", 15, [12]backend.RGB{0: {R: 128}, 1: {R: 64}, 10: {R: 64}, 11: {R: 128}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := muteDimRingPixels(12, tc.offset, 1)
+			for i, px := range got {
+				if px != tc.want[i] {
+					t.Fatalf("pixel %d = %+v, want %+v", i, px, tc.want[i])
+				}
+			}
+		})
+	}
 }
 
 // TestRapidMuteToggleKeepsIndication covers unmuting and muting again before

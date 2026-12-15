@@ -37,19 +37,19 @@ func TestRK3308Rev4StockLiterals(t *testing.T) {
 			CaptureChannels:  1,
 		},
 		LED: LED{
-			TopLEDsPath:       "/dev/topleds",
-			MultiCtrlPath:     "/dev/led_multi_ctrl",
-			SysfsClassDir:     "/sys/class/leds",
-			DefaultPath:       "/dev/led_multi_ctrl",
-			WS2812Channels:    36,
-			WS2812Pixels:      12,
-			MultiCtrlChannels: 30,
-			SegmentDigits:     4,
-			SegmentsPerDigit:  7,
-			Gamma:             2.2,
-			StockVolumeAnimation:     "/usr/share/voice-agent/led/volume.json",
-			StockVolumeMuteAnimation: "/usr/share/voice-agent/led/volume_mute.json",
-			StockVolumeFrameEntries:  12,
+			TopLEDsPath:                  "/dev/topleds",
+			MultiCtrlPath:                "/dev/led_multi_ctrl",
+			SysfsClassDir:                "/sys/class/leds",
+			DefaultPath:                  "/dev/led_multi_ctrl",
+			WS2812Channels:               36,
+			WS2812Pixels:                 12,
+			MultiCtrlChannels:            30,
+			SegmentDigits:                4,
+			SegmentsPerDigit:             7,
+			Gamma:                        2.2,
+			StockVolumeAnimation:         "/usr/share/voice-agent/led/volume.json",
+			StockVolumeMuteAnimation:     "/usr/share/voice-agent/led/volume_mute.json",
+			StockVolumeFrameEntries:      12,
 			StockAssistantListening:      "/usr/share/voice-agent/led/listening.json",
 			StockAssistantListeningStart: "/usr/share/voice-agent/led/listening_start.json",
 			StockAssistantFrameEntries:   12,
@@ -158,12 +158,18 @@ func TestStockRingAssetsAreProfileSpecific(t *testing.T) {
 	if mini.StockAssistantFrameEntries != 12 {
 		t.Fatalf("Mini assistant frame entries = %d, want 12", mini.StockAssistantFrameEntries)
 	}
+	if mini.RingPixelZeroOffsetDegrees != 0 {
+		t.Fatalf("Mini ring pixel-zero offset = %v, want 0 (12:00)", mini.RingPixelZeroOffsetDegrees)
+	}
 	fat := RK3308FatStock.LED
 	if fat.StockVolumeAnimation == "" || fat.StockVolumeMuteAnimation == "" || fat.StockVolumeFrameEntries != 13 {
 		t.Fatalf("Fat volume ring = %+v", fat)
 	}
 	if fat.StockAssistantFrameEntries != 13 {
 		t.Fatalf("Fat assistant frame entries = %d, want 13", fat.StockAssistantFrameEntries)
+	}
+	if fat.RingPixelZeroOffsetDegrees != 15 {
+		t.Fatalf("Fat ring pixel-zero offset = %v, want 15 (12:30)", fat.RingPixelZeroOffsetDegrees)
 	}
 	if fat.StockAssistantListeningStart != "" {
 		t.Fatalf("Fat gained a listening intro %q", fat.StockAssistantListeningStart)

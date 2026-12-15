@@ -39,6 +39,24 @@ func TestCapabilitySelection(t *testing.T) {
 	}
 }
 
+func TestRingPixelZeroOffsetDegrees(t *testing.T) {
+	for _, tc := range []struct {
+		platform string
+		want     float64
+	}{
+		{"CAPSULA_MINI_ROCKCHIP_STOCK", 0},
+		{"CAPSULA_MINI_AMLOGIC_STOCK", 0},
+		{"CAPSULA_MINI_AMLOGIC_ALPINE", 0},
+		{"FAT_CAPSULA_STOCK", 15},
+		{"TARGET_PLATFORM_UNSPECIFIED", 0},
+		{"", 0},
+	} {
+		if got := ringPixelZeroOffsetDegrees(tc.platform); got != tc.want {
+			t.Fatalf("%s offset = %v, want %v", tc.platform, got, tc.want)
+		}
+	}
+}
+
 func TestReportToneFailureWithoutRing(t *testing.T) {
 	a := &app{}
 	a.reportToneFailure("microphone capture unavailable: %v", fmt.Errorf("denied"))
@@ -50,8 +68,8 @@ func TestReportToneFailureWithoutRing(t *testing.T) {
 func TestMuteModeAndSafety(t *testing.T) {
 	for _, tc := range []struct {
 		values []appSettingState
-		want bool
-		bad bool
+		want   bool
+		bad    bool
 	}{
 		{nil, false, false},
 		{[]appSettingState{{Key: "mute_observe", ValueJSON: "false", HasValue: true}}, false, false},
@@ -64,7 +82,7 @@ func TestMuteModeAndSafety(t *testing.T) {
 		}
 	}
 	for _, tc := range []struct {
-		state capsulad.AudioState
+		state   capsulad.AudioState
 		allowed bool
 	}{
 		{capsulad.AudioState{}, true},
@@ -85,10 +103,10 @@ func TestTwoFingerTapSwitch(t *testing.T) {
 		return capsulad.RawTouchContact{ContactID: id, Touching: down, XNormalized: x, YNormalized: .5}
 	}
 	for _, tc := range []struct {
-		name string
+		name   string
 		events [][]capsulad.RawTouchContact
-		delay time.Duration
-		want bool
+		delay  time.Duration
+		want   bool
 	}{
 		{"chord", [][]capsulad.RawTouchContact{{contact(1, true, .4)}, {contact(2, true, .6)}, {contact(1, false, .4)}, {contact(2, false, .6)}}, time.Millisecond, true},
 		{"sequential", [][]capsulad.RawTouchContact{{contact(1, true, .4)}, {contact(1, false, .4)}, {contact(2, true, .6)}, {contact(2, false, .6)}}, time.Millisecond, false},
@@ -114,7 +132,9 @@ func TestPressFrame(t *testing.T) {
 	for _, pressed := range []bool{false, true} {
 		for _, pixel := range pressFrame(3, pressed) {
 			want := uint8(0)
-			if pressed { want = 255 }
+			if pressed {
+				want = 255
+			}
 			if pixel != (capsulad.RGB{R: want, G: want, B: want}) {
 				t.Fatalf("pressed %v: pixel %+v", pressed, pixel)
 			}
