@@ -4,21 +4,16 @@ import (
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path"
 	"strings"
 	"testing"
 )
 
-// sourceDist is the checked-in Vite bundle (dist/). The daemon embeds the
-// compressed copy in distgz/; TestEmbeddedDistMatchesSource proves the two
-// are byte-identical once decoded, so these checks hold for what ships.
-var sourceDist = os.DirFS(".")
-
 // The SPA ships a generated subset of Material Symbols Rounded. Guard the
 // embedded tree against reintroducing a full family (the bundle previously
 // carried rounded, outlined and sharp, 13 MB total) or a stale CSS/hash pair.
 func TestEmbeddedDistShipsOneIconSubset(t *testing.T) {
+	sourceDist := decodedDist(t)
 	fonts, err := fs.Glob(sourceDist, "dist/assets/*.woff2")
 	if err != nil {
 		t.Fatal(err)
@@ -81,6 +76,7 @@ func TestEmbeddedDistShipsOneIconSubset(t *testing.T) {
 // The embedded dist must ship and serve the full third-party license texts
 // and reference each one in THIRD-PARTY.md.
 func TestEmbeddedDistServesLicenses(t *testing.T) {
+	sourceDist := decodedDist(t)
 	notice, err := fs.ReadFile(sourceDist, "dist/THIRD-PARTY.md")
 	if err != nil {
 		t.Fatalf("embedded dist has no third-party notice: %v", err)

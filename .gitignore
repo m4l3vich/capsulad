@@ -9,6 +9,7 @@ __pycache__/
 sdk/native/target/
 sdk/rust/target/
 web/node_modules/
+/internal/webui/dist/
 apps/dumbassistant/dumbassistant
 /capsulad
 /capsulad-cli

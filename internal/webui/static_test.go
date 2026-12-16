@@ -11,27 +11,14 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/fstest"
 )
 
-// The embedded distgz/ tree must decode to exactly the checked-in dist/ tree,
-// file for file: a `make web` rebuild without `go generate ./internal/webui`
-// fails here instead of shipping a stale UI.
-func TestEmbeddedDistMatchesSource(t *testing.T) {
-	source := map[string][]byte{}
-	err := fs.WalkDir(os.DirFS("dist"), ".", func(name string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return err
-		}
-		data, err := os.ReadFile("dist/" + name)
-		source[name] = data
-		return err
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	embedded := map[string][]byte{}
-	compressed, total := 0, 0
-	err = fs.WalkDir(distFS, distRoot, func(name string, d fs.DirEntry, err error) error {
+// Decode the shipped assets independently of the HTTP handler and Vite.
+func decodedDist(t *testing.T) fstest.MapFS {
+	t.Helper()
+	embedded := fstest.MapFS{}
+	err := fs.WalkDir(distFS, distRoot, func(name string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return err
 		}
@@ -39,8 +26,7 @@ func TestEmbeddedDistMatchesSource(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		served := strings.TrimPrefix(name, distRoot+"/")
-		compressed += len(data)
+		served := "dist/" + strings.TrimPrefix(name, distRoot+"/")
 		if strings.HasSuffix(served, ".gz") {
 			served = strings.TrimSuffix(served, ".gz")
 			zr, err := gzip.NewReader(bytes.NewReader(data))
@@ -54,36 +40,46 @@ func TestEmbeddedDistMatchesSource(t *testing.T) {
 		if _, dup := embedded[served]; dup {
 			t.Fatalf("%s is embedded both compressed and plain", served)
 		}
-		embedded[served] = data
+		embedded[served] = &fstest.MapFile{Data: data}
 		return nil
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	for name, want := range source {
-		total += len(want)
-		got, ok := embedded[name]
-		if !ok {
-			t.Errorf("dist/%s is not embedded; run go generate ./internal/webui", name)
-			continue
+	return embedded
+}
+
+func TestEmbeddedDistMatchesSource(t *testing.T) {
+	if _, err := os.Stat("dist"); os.IsNotExist(err) {
+		t.Skip("run make web to compare Vite output with the embedded bundle")
+	}
+	embedded := decodedDist(t)
+	err := fs.WalkDir(os.DirFS("."), "dist", func(name string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
 		}
-		if !bytes.Equal(got, want) {
-			t.Errorf("embedded %s differs from dist/%s; run go generate ./internal/webui", name, name)
+		want, err := os.ReadFile(name)
+		if err != nil {
+			return err
 		}
+		if got := embedded[name]; got == nil || !bytes.Equal(got.Data, want) {
+			t.Errorf("missing or stale embedded asset for %s; run go generate ./internal/webui", name)
+		}
+		delete(embedded, name)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 	for name := range embedded {
-		if _, ok := source[name]; !ok {
-			t.Errorf("embedded %s has no source in dist/; run go generate ./internal/webui", name)
-		}
+		t.Errorf("embedded asset has no source at %s; run go generate ./internal/webui", name)
 	}
-	t.Logf("bundle: %d bytes in dist/, %d bytes embedded", total, compressed)
 }
 
 // legacyStatic is the handler the daemon used before the bundle was embedded
 // compressed: http.FileServer over the plain tree. It is the oracle for
 // "served behavior is unchanged apart from the transfer encoding".
-func legacyStatic() http.Handler {
-	sub := os.DirFS("dist")
+func legacyStatic(sub fs.FS) http.Handler {
 	files := http.FileServer(http.FS(sub))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
@@ -133,7 +129,11 @@ func decodedBody(t *testing.T, rec *httptest.ResponseRecorder) []byte {
 // out gzip-encoded (with Vary) only to the client that accepts it.
 func TestStaticMatchesLegacyForBothEncodings(t *testing.T) {
 	var paths []string
-	err := fs.WalkDir(os.DirFS("dist"), ".", func(name string, d fs.DirEntry, err error) error {
+	sub, err := fs.Sub(decodedDist(t), "dist")
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = fs.WalkDir(sub, ".", func(name string, d fs.DirEntry, err error) error {
 		if err == nil && !d.IsDir() {
 			paths = append(paths, "/"+name)
 		}
@@ -159,7 +159,7 @@ func TestStaticMatchesLegacyForBothEncodings(t *testing.T) {
 		{"range identity", http.MethodGet, map[string]string{"Range": "bytes=10-99"}},
 	}
 	handler := (&Server{}).static()
-	legacy := legacyStatic()
+	legacy := legacyStatic(sub)
 	gzipped := 0
 	for _, p := range paths {
 		for _, v := range variants {

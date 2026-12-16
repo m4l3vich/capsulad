@@ -2,8 +2,8 @@
 // daemon embeds.
 //
 // The Vite build (`make web`) writes the reviewable bundle to
-// internal/webui/dist; that tree stays checked in and is what CI compares
-// after a rebuild. The daemon embeds internal/webui/distgz instead: every file
+// internal/webui/dist, which Git ignores. CI checks the rebuilt tree that
+// the daemon embeds, internal/webui/distgz: every file
 // gzip-compressed at the best level with an empty header (no name, zero
 // mtime), or copied as-is when gzip would not save at least 10% (already
 // compressed fonts). Running it needs only Go, never Node:

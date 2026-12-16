@@ -215,13 +215,13 @@ the `capsulad` (light) and `capsulad-dark` themes are byte-for-byte the same tok
 outputs; add a class used by a settings document to the config's safelist when the checked-in
 build must keep emitting it.
 
-The checked-in `internal/webui/dist` is the reviewable bundle; the daemon embeds its
-compressed copy `internal/webui/distgz` (also checked in), so an ordinary Go build needs no Node
+Vite writes the ignored `internal/webui/dist` directory. The daemon embeds its
+checked-in compressed copy `internal/webui/distgz`, so an ordinary Go build needs no Node
 toolchain. `go generate ./internal/webui` (the last step of `make web`) derives `distgz` with
 Go alone: each file gzip-compressed at the best level with an empty header, or copied unchanged
 when gzip saves less than 10% (the icon font). The output is deterministic for a Go release, and
-`TestEmbeddedDistMatchesSource` fails when `distgz` does not decode to exactly `dist`, so a
-rebuilt bundle that was not regenerated is caught by `make test`. The 1,255,369-byte bundle
+`TestEmbeddedDistMatchesSource` compares the decoded assets with `dist` when present.
+CI runs this comparison after `make web`. The 1,255,369-byte bundle
 embeds as 421,065 bytes. The daemon sends a stored-gzip file as-is with `Content-Encoding: gzip`
 and `Vary: Accept-Encoding` when the request accepts gzip, and decodes it while streaming for a
 client that does not; status, `Content-Type`, `Cache-Control`, the `/index.html` redirect, the
@@ -1197,7 +1197,8 @@ toolchain):
 ```sh
 make web
 npm --prefix web test
-git status --porcelain --untracked-files=all -- internal/webui/dist internal/webui/distgz internal/appui/assets/kit.css
+go test ./internal/webui -run '^TestEmbeddedDistMatchesSource$'
+git status --porcelain --untracked-files=all -- internal/webui/distgz internal/appui/assets/kit.css
 ```
 
 The final command should print nothing. `-count=1` disables Go's test-result cache for a repeat

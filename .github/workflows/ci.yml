@@ -62,7 +62,8 @@ jobs:
         run: npm --prefix web test
       - name: Checked-in UI artifacts are current
         run: |
-          changes=$(git status --porcelain --untracked-files=all -- internal/webui/dist internal/webui/distgz internal/appui/assets/kit.css)
+          go test ./internal/webui -run '^TestEmbeddedDistMatchesSource$'
+          changes=$(git status --porcelain --untracked-files=all -- internal/webui/distgz internal/appui/assets/kit.css)
           if [ -n "$changes" ]; then
             printf '%s\n' "$changes"
             exit 1
