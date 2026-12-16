@@ -1,6 +1,6 @@
 // The cadence.v2 session messages this client speaks. Field numbers, names and
 // wire types are the upstream device-link definition
-// (https://git.shino.boo/devilreef/cadence/, proto/cadence/v2/session.proto);
+// (https://github.com/devilreef/cadence/, proto/cadence/v2/session.proto);
 // messages this client never sends or reads are omitted, which protobuf treats
 // as unknown fields. Do not renumber: an interop change here breaks the wire.
 

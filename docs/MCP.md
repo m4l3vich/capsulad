@@ -357,7 +357,7 @@ curl -sk -X DELETE https://capsula.local:8443/mcp \
 ```
 
 For a self-hosted Cadence server, a Cadence administrator registers this endpoint as a
-[`mcp-http` provider](https://git.shino.boo/devilreef/cadence/-/blob/9a6b257fd6e21b8f0e725461af332489fb11e383/deploy/server/README.md#L1301-L1339)
+[`mcp-http` provider](https://github.com/devilreef/cadence/-/blob/9a6b257fd6e21b8f0e725461af332489fb11e383/deploy/server/README.md#L1301-L1339)
 with an `Authorization: Bearer <assistant-key>` header, adds the provider to the server's
 `mcp` list, and explicitly enables the desired tools for the device. A Cadence device-link
 token does not register providers, and the speaker client does not register one on enrollment.

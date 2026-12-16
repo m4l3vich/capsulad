@@ -66,7 +66,7 @@ No source from that project is vendored here; the detection and training evidenc
 **Cadence** — the voice-assistant platform Cadence Client (`apps/cadence`) speaks to (device link
 protocol `cadence/v2`: WebSocket `GET /v2/device`, protobuf `Envelope` frames, bearer device
 token, Opus 16 kHz mono uplink, Opus reply and announcement streams; enrollment at
-`POST /v2/enroll`). Source: https://git.shino.boo/devilreef/cadence/ (self-hosted, GitLab).
+`POST /v2/enroll`). Source: https://github.com/devilreef/cadence/ (self-hosted, GitLab).
 The client implements the wire protocol against that upstream definition; no upstream source code
 is vendored and no vendor binary is redistributed. Its protobuf files are an independently written
 subset of cadence.v2 (same field numbers and enums), and its `.binpb` test vectors are

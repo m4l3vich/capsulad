@@ -5,7 +5,7 @@ You just need Docker, some patience and this folder (capsulad-cadence-server) on
 ## Deploying the Cadence Server
 Build the `cadence-server` and `cadence-dashboard` images from sources:
 ```sh
-git clone https://git.shino.boo/devilreef/cadence
+git clone https://github.com/devilreef/cadence
 cd cadence && mkdir ../cadence-src && git archive HEAD | tar -x -C ../cadence-src
 docker build -f server/Dockerfile --build-arg VERSION=$(git rev-parse --short HEAD) -t cadence-server:local ../cadence-src
 docker build -f deploy/dashboard/Dockerfile -t cadence-dashboard:local .
@@ -48,7 +48,7 @@ Install "Cadence Client" app to your `capsulad` device, open its settings and fo
 It's as easy as running the building commands again:
 ```sh
 # Build again
-git clone https://git.shino.boo/devilreef/cadence
+git clone https://github.com/devilreef/cadence
 cd cadence && mkdir ../cadence-src && git archive HEAD | tar -x -C ../cadence-src
 docker build -f server/Dockerfile --build-arg VERSION=$(git rev-parse --short HEAD) -t cadence-server:local ../cadence-src
 docker build -f deploy/dashboard/Dockerfile -t cadence-dashboard:local .

@@ -41,7 +41,7 @@ Download and launch the capsulad installer binary and follow the instructions.
 - **Canonical** — the `ubuntu-sounds` 0.3 set used for the framework's UI cues (`internal/sounds`), licensed CC BY-SA. The licence text is [internal/sounds/COPYING](internal/sounds/COPYING) and the files are unmodified.
 - **Hardware sources** — the Amlogic A113X facts come from cmp18's published survey (debianlive.ru, 2026-08-23), `ryysel/capsula-mini-airplay2`, `ryysel/marusya-hw` and `byrbyrka/capsula-mini-tweaker`; [docs/HARDWARE.md](docs/HARDWARE.md) names them and marks what is third-party evidence rather than a measurement in this repository.
 - **station-wakeword** ([https://github.com/tangenx/station-wakeword](https://github.com/tangenx/station-wakeword)) — reference material for the station wake-word work that the personal wake-word pipeline was developed and validated against. No source from that project is vendored here; the detection and training evidence is in [docs/WAKEWORD.md](docs/WAKEWORD.md). The author is also my dear friend so that's nice.
-- **Cadence** — the voice-assistant platform Cadence Client (`apps/cadence`) speaks to (device link protocol `cadence/v2`: WebSocket `GET /v2/device`, protobuf `Envelope` frames, bearer device token, Opus 16 kHz mono uplink, Opus reply and announcement streams; enrollment at `POST /v2/enroll`). Source: [https://git.shino.boo/devilreef/cadence/](https://git.shino.boo/devilreef/cadence/) (self-hosted, GitLab). The author is also my dear friend too! I have at least two friend so that's very nice.
+- **Cadence** — the voice-assistant platform Cadence Client (`apps/cadence`) speaks to (device link protocol `cadence/v2`: WebSocket `GET /v2/device`, protobuf `Envelope` frames, bearer device token, Opus 16 kHz mono uplink, Opus reply and announcement streams; enrollment at `POST /v2/enroll`). Source: [https://github.com/devilreef/cadence/](https://github.com/devilreef/cadence/) (self-hosted, GitLab). The author is also my dear friend too! I have at least two friend so that's very nice.
 # First-party apps
 The `capsulad` comes with two built-in apps:
 - **Clock** — reimplementation of stock segment display clock.
@@ -58,7 +58,7 @@ There is also some optional apps you can choose to install during `capsulad` set
 ## Voice assistants
 - **Marusia** — a reimplementation of the default assistant on Capsula speakers.
 - **Dumb Assistant** — it pretends to listen to you, but always plays back only a single customisable WAV file in response.
-- **Cadence Client** — a client for https://git.shino.boo/devilreef/cadence, a highly customisable AI voice agent. It is very cumbersome to deploy the server, so here's a [simple guide](deploy/capsulad-cadence-server/README.md) on how to do that.
+- **Cadence Client** — a client for https://github.com/devilreef/cadence, a highly customisable AI voice agent. It is very cumbersome to deploy the server, so here's a [simple guide](deploy/capsulad-cadence-server/README.md) on how to do that.
 - **OpenCapsula Client** — a client for https://github.com/yawaflua/OpenCapsule, a known AI voice agent implementation for VK Capsulas.
 # Smart home
 - **Home Assistant integration** — expose the Capsula's hardware to your Home Assistant server via MQTT.

@@ -5,7 +5,7 @@
 ## Развёртывание сервера Cadence
 Соберите Docker-образы `cadence-server` и `cadence-dashboard` из исходников:
 ```sh
-git clone https://git.shino.boo/devilreef/cadence
+git clone https://github.com/devilreef/cadence
 cd cadence && mkdir ../cadence-src && git archive HEAD | tar -x -C ../cadence-src
 docker build -f server/Dockerfile --build-arg VERSION=$(git rev-parse --short HEAD) -t cadence-server:local ../cadence-src
 docker build -f deploy/dashboard/Dockerfile -t cadence-dashboard:local .
@@ -48,7 +48,7 @@ sh ./setup/make-password.sh
 Проще некуда, просто выполните эти команды еще раз:
 ```sh
 # Снова собрать образы
-git clone https://git.shino.boo/devilreef/cadence
+git clone https://github.com/devilreef/cadence
 cd cadence && mkdir ../cadence-src && git archive HEAD | tar -x -C ../cadence-src
 docker build -f server/Dockerfile --build-arg VERSION=$(git rev-parse --short HEAD) -t cadence-server:local ../cadence-src
 docker build -f deploy/dashboard/Dockerfile -t cadence-dashboard:local .

@@ -65,7 +65,7 @@ of this page documents the protocol and implementation for maintainers.
     enabled by default.
 
 Cadence Client is an optional first-party assistant for capsulad and a **client
-of a self-hosted [Cadence](https://git.shino.boo/devilreef/cadence/) server**.
+of a self-hosted [Cadence](https://github.com/devilreef/cadence/) server**.
 It claims the `voice_assistant` role and drives the normal assistant turn: the
 framework's wake/touch activation opens the microphone, the ring is the visible
 capture indication, the microphone is streamed to the Cadence server as Opus,
