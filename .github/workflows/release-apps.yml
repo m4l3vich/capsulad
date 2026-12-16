@@ -90,10 +90,10 @@ jobs:
           if [ -n "$CORE" ]; then
             args+=(--core "$CORE")
           fi
-          tools/release.sh apps --libc gnu --platform rockchip-stock "${args[@]}"
-          tools/release.sh apps --libc gnu --platform fat-capsula-stock "${args[@]}"
-          tools/release.sh apps --libc gnu --platform amlogic-stock "${args[@]}"
-          tools/release.sh apps --libc musl --platform amlogic-alpine "${args[@]}"
+          tools/release.sh apps --libc gnu --platform mini-rockchip-stock "${args[@]}"
+          tools/release.sh apps --libc gnu --platform fat-rockchip-stock "${args[@]}"
+          tools/release.sh apps --libc gnu --platform mini-amlogic-stock "${args[@]}"
+          tools/release.sh apps --libc musl --platform mini-amlogic-alpine "${args[@]}"
       - name: Verify app channel
         env:
           VERSION: ${{ needs.meta.outputs.version }}
@@ -102,7 +102,7 @@ jobs:
           set -euo pipefail
           jq -e --arg v "$VERSION" \
             '.schema == 1 and .version == $v and
-             (.firmwares | keys | sort) == ["amlogic-alpine","amlogic-stock","fat-capsula-stock","rockchip-stock"]' \
+             (.firmwares | keys | sort) == ["fat-rockchip-stock","mini-amlogic-alpine","mini-amlogic-stock","mini-rockchip-stock"]' \
             dist/apps.json
           jq -e '[.firmwares[].apps | length == 10] | all' dist/apps.json
           if [ -n "$CORE" ]; then

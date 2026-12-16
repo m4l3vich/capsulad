@@ -9,10 +9,10 @@ import (
 func TestBoardCompatible(t *testing.T) {
 	root := t.TempDir()
 	// missing compatible: offline fixture accepted for both
-	if err := BoardCompatible("fat-capsula-stock", root); err != nil {
+	if err := BoardCompatible("fat-rockchip-stock", root); err != nil {
 		t.Fatalf("missing compat Fat: %v", err)
 	}
-	if err := BoardCompatible("rockchip-stock", root); err != nil {
+	if err := BoardCompatible("mini-rockchip-stock", root); err != nil {
 		t.Fatalf("missing compat Mini: %v", err)
 	}
 	// write exact Fat compatible
@@ -29,10 +29,10 @@ func TestBoardCompatible(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "etc/os-release"), []byte("ID=buildroot\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := BoardCompatible("fat-capsula-stock", root); err != nil {
+	if err := BoardCompatible("fat-rockchip-stock", root); err != nil {
 		t.Fatalf("Fat on Fat: %v", err)
 	}
-	if err := BoardCompatible("rockchip-stock", root); err == nil {
+	if err := BoardCompatible("mini-rockchip-stock", root); err == nil {
 		t.Fatal("Mini on Fat accepted")
 	}
 }

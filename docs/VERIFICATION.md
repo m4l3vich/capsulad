@@ -423,7 +423,7 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
   script restores the replaced daemon and restarts the previous stack; `-restart never` is
   refused. No migration script has been run on a speaker. The revised installer paths have
   not been retested on a speaker.
-- `make installer-artifacts PLATFORM=rockchip-stock` on macOS finished the GNU core
+- `make installer-artifacts PLATFORM=mini-rockchip-stock` on macOS finished the GNU core
   build and Docker accepted the AirPlay build platform. The bounded check stopped
   during AirPlay's dependency download; final offline artifact staging was not verified.
 - A browser run against a simulator daemon verified the EN/RU language switch, locale-sensitive
@@ -591,7 +591,7 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
   `build/apps` archives through the release `stage-apps` tool; a signed-in curl session against
   the daemon with `-catalog-fixture` listed 12 offers with package-provided names from
   `apps-meta.json`, and installing `org.capsulad.simon` through the catalog endpoint returned its
-  ID and version. The daemon refused the same flags with `-platform rockchip-stock`
+  ID and version. The daemon refused the same flags with `-platform mini-rockchip-stock`
   ("only available with -platform simulator") and without `-dev-admin`. This is host fixture
   evidence for catalog listing, local archive verification and installation; it is not a live
   GitHub fetch or a browser rendering.
@@ -819,7 +819,7 @@ and simulator display frames cannot certify physical audio drain, suspend or pow
     confirm the sandbox resolver, allocate a LAN-reachable TCP/UDP listener (including the 5353 and
     Web UI port refusals and the 16-listener cap), and publish/browse an mDNS instance visible to a
     second LAN browser.
-11. **Amlogic A113X bring-up.** Run `-platform amlogic-stock` and `-platform amlogic-alpine` on a
+11. **Amlogic A113X bring-up.** Run `-platform mini-amlogic-stock` and `-platform mini-amlogic-alpine` on a
     unit; record the ring channel count and one rendered frame, which clock panel is fitted
     (IS31FL3236A or AW21036) and which panel interface exists, the real sink/source and mixer
     names, capture latency, the stock ambient-brightness response, whether `/dev/watchdog` can be

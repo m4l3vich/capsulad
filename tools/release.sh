@@ -53,20 +53,20 @@ default_version() {
 
 platform_libc() {
     case "$1" in
-    rockchip-stock) echo gnu ;;
-    fat-capsula-stock) echo gnu ;;
-    amlogic-stock) echo gnu ;;
-    amlogic-alpine) echo musl ;;
+    mini-rockchip-stock) echo gnu ;;
+    fat-rockchip-stock) echo gnu ;;
+    mini-amlogic-stock) echo gnu ;;
+    mini-amlogic-alpine) echo musl ;;
     *) return 1 ;;
     esac
 }
 
 boot_hook() {
     case "$1" in
-    rockchip-stock) echo deploy/rockchip-stock/S99capsulad.sh ;;
-    fat-capsula-stock) echo deploy/fat-capsula-stock/S99capsulad.sh ;;
-    amlogic-alpine) echo deploy/amlogic-alpine/capsulad ;;
-    *) echo deploy/amlogic-stock/S99capsulad.sh ;;
+    mini-rockchip-stock) echo deploy/mini-rockchip-stock/S99capsulad.sh ;;
+    fat-rockchip-stock) echo deploy/fat-rockchip-stock/S99capsulad.sh ;;
+    mini-amlogic-alpine) echo deploy/mini-amlogic-alpine/capsulad ;;
+    *) echo deploy/mini-amlogic-stock/S99capsulad.sh ;;
     esac
 }
 
@@ -173,7 +173,7 @@ core)
     hook=$(boot_hook "$PLATFORM")
     cp "$ROOT/$hook" "$tmp/bundle/boot/$(basename "$hook")"
     chmod 0755 "$tmp/bundle/boot/$(basename "$hook")"
-    if [ "$PLATFORM" != amlogic-alpine ]; then
+    if [ "$PLATFORM" != mini-amlogic-alpine ]; then
         cp "$ROOT/deploy/S99sysmon.sh" "$tmp/bundle/boot/S99sysmon.sh"
         chmod 0755 "$tmp/bundle/boot/S99sysmon.sh"
     fi

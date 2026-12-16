@@ -26,7 +26,7 @@ func BoardCompatible(platform string, rootPrefix string) error {
 		}
 	}
 	switch platform {
-	case "fat-capsula-stock", "fat-capsula":
+	case "fat-rockchip-stock", "fat-capsula":
 		if !fat {
 			return fmt.Errorf("platform %q requires the exact Fat Capsula compatible rockchip,rk3308-evb-dmic-pdm-v13", platform)
 		}
@@ -37,7 +37,7 @@ func BoardCompatible(platform string, rootPrefix string) error {
 		if osReleaseID(string(osr)) != "buildroot" {
 			return fmt.Errorf("platform %q requires Buildroot stock userland", platform)
 		}
-	case "rockchip-stock", "rockchip":
+	case "mini-rockchip-stock", "rockchip":
 		if fat {
 			return fmt.Errorf("platform %q does not match Fat Capsula hardware", platform)
 		}

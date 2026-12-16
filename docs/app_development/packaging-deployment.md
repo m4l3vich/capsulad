@@ -109,11 +109,11 @@ GOOS=linux GOARCH=arm64 TARGET_ABI=linux-musl CC=aarch64-linux-musl-gcc make dum
 
 # Native runtime for the same target must be built for that ABI.
 GOOS=linux GOARCH=arm64 NATIVE_TARGET=aarch64-unknown-linux-gnu make deploy-bundle
-GOOS=linux GOARCH=arm64 DEPLOY_PLATFORM=amlogic-alpine make deploy-bundle
+GOOS=linux GOARCH=arm64 DEPLOY_PLATFORM=mini-amlogic-alpine make deploy-bundle
 ```
 
 `make deploy-bundle` derives `TARGET_ABI` from `DEPLOY_PLATFORM` (`linux-musl` for
-`amlogic-alpine`, `linux-gnu` otherwise) and refuses a native app archive whose manifest `abi`
+`mini-amlogic-alpine`, `linux-gnu` otherwise) and refuses a native app archive whose manifest `abi`
 does not name the bundle's libc, so a glibc package cannot ride an Alpine bundle. The refusal
 applies to `entrypoint.runtime = "native"` archives: QuickJS and MicroPython packages are
 libc-independent and carry no `abi`, and an archive declaring an unknown runtime is refused.

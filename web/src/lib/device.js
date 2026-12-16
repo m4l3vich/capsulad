@@ -23,7 +23,7 @@ function socBrand(soc) {
  */
 function softwareType(device) {
   const platform = String(device?.targetPlatform || '')
-  if (platform === 'CAPSULA_MINI_ROCKCHIP_STOCK' || platform === 'CAPSULA_MINI_AMLOGIC_STOCK' || platform === 'FAT_CAPSULA_STOCK') {
+  if (platform === 'CAPSULA_MINI_ROCKCHIP_STOCK' || platform === 'CAPSULA_MINI_AMLOGIC_STOCK' || platform === 'FAT_ROCKCHIP_STOCK') {
     return t('device.stock')
   }
   if (platform === 'CAPSULA_MINI_AMLOGIC_ALPINE') return t('device.alpine')

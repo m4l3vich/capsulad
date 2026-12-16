@@ -1,6 +1,7 @@
 package bootrestart
 
 import (
+	"capsulad/internal/platformslug"
 	"fmt"
 	"os"
 	"os/exec"
@@ -43,12 +44,12 @@ func Env(dataDir string) []string {
 // platform. It accepts both deploy platform names and backend platform
 // constants. An empty/unknown platform is not a managed target.
 func InitScriptForPlatform(platform string) string {
-	switch strings.ToLower(strings.TrimSpace(platform)) {
-	case "amlogic-alpine", "capsula_mini_amlogic_alpine", "capsula-mini-amlogic-alpine":
+	switch platformslug.Canonical(strings.ToLower(strings.TrimSpace(platform))) {
+	case "mini-amlogic-alpine", "capsula_mini_amlogic_alpine", "capsula-mini-amlogic-alpine":
 		return "/etc/init.d/capsulad"
-	case "amlogic-stock", "capsula_mini_amlogic_stock", "capsula-mini-amlogic-stock",
-		"rockchip-stock", "rockchip", "capsula_mini_rockchip_stock", "capsula-mini-rockchip-stock",
-		"fat-capsula-stock", "fat_capsula_stock":
+	case "mini-amlogic-stock", "capsula_mini_amlogic_stock", "capsula-mini-amlogic-stock",
+		"mini-rockchip-stock", "rockchip", "capsula_mini_rockchip_stock", "capsula-mini-rockchip-stock",
+		"fat-rockchip-stock", "fat_rockchip_stock":
 		return "/etc/init.d/S99capsulad.sh"
 	}
 	return ""

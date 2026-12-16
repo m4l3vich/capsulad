@@ -300,7 +300,7 @@ const s16le = "PCM_S16LE"
 // framework hard-coded before the profile existed.
 var RK3308Rev4Stock = Profile{
 	ID:       "rk3308-capsula-mini-rev4-stock",
-	Platform: "rockchip-stock",
+	Platform: "mini-rockchip-stock",
 
 	Model: Model{
 		BoardRevision:      "Capsula-mini-4",
@@ -424,8 +424,8 @@ var RK3308Rev4Stock = Profile{
 // jailbroken stock Buildroot image. It has no microphone gate GPIO, segment
 // display or Mini ring path. Its LED-class ring uses a separate channel map.
 var RK3308FatStock = Profile{
-	ID:       "rk3308-fat-capsula-stock",
-	Platform: "fat-capsula-stock",
+	ID:       "rk3308-fat-rockchip-stock",
+	Platform: "fat-rockchip-stock",
 
 	Model: Model{
 		BoardRevision:      "Capsule-14",

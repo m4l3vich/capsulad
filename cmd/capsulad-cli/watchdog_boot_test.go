@@ -14,7 +14,7 @@ import (
 // that window and reset the board. The daemon's watchdog supervisor asks for
 // the handback itself, so the hook only has to launch it.
 func TestBootHookKeepsFeederUntilTheDaemonStarts(t *testing.T) {
-	for _, platform := range []string{"rockchip-stock", "fat-capsula-stock", "amlogic-stock"} {
+	for _, platform := range []string{"mini-rockchip-stock", "fat-rockchip-stock", "mini-amlogic-stock"} {
 		t.Run(platform, func(t *testing.T) {
 			body, err := os.ReadFile(filepath.Join("..", "..", "deploy", platform, "S99capsulad.sh"))
 			if err != nil {

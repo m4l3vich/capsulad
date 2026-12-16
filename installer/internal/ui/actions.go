@@ -1014,10 +1014,10 @@ func requireFatCapsulaBundle(selected bool, manifest *release.Manifest) error {
 		return nil
 	}
 	if manifest == nil {
-		return errors.New("Fat Capsula requires a release manifest with a fat-capsula-stock bundle")
+		return errors.New("Fat Capsula requires a release manifest with a fat-rockchip-stock bundle")
 	}
 	if _, ok := manifest.Firmwares[string(device.PlatformFatCapsulaStock)]; !ok {
-		return errors.New("the selected release has no Fat Capsula bundle; use an offline release tree that includes fat-capsula-stock")
+		return errors.New("the selected release has no Fat Capsula bundle; use an offline release tree that includes fat-rockchip-stock")
 	}
 	return nil
 }

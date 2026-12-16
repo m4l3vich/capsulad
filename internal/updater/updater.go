@@ -38,13 +38,13 @@ func Identity(ctx context.Context, conn *grpc.ClientConn, dataDir string) (strin
 	var platform string
 	switch info.GetTargetPlatform() {
 	case frameworkv1.TargetPlatform_CAPSULA_MINI_ROCKCHIP_STOCK:
-		platform = "rockchip-stock"
-	case frameworkv1.TargetPlatform_FAT_CAPSULA_STOCK:
-		platform = "fat-capsula-stock"
+		platform = "mini-rockchip-stock"
+	case frameworkv1.TargetPlatform_FAT_ROCKCHIP_STOCK:
+		platform = "fat-rockchip-stock"
 	case frameworkv1.TargetPlatform_CAPSULA_MINI_AMLOGIC_STOCK:
-		platform = "amlogic-stock"
+		platform = "mini-amlogic-stock"
 	case frameworkv1.TargetPlatform_CAPSULA_MINI_AMLOGIC_ALPINE:
-		platform = "amlogic-alpine"
+		platform = "mini-amlogic-alpine"
 	default:
 		return "", "", errors.New("updates require a supported managed board")
 	}

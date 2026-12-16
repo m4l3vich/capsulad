@@ -454,16 +454,16 @@ func profileOrDefault(p *profile.Profile, platform string) *profile.Profile {
 		return p
 	}
 	switch platform {
-	case "rockchip-stock", "rockchip":
+	case "mini-rockchip-stock", "rockchip":
 		v := profile.RK3308Rev4Stock
 		return &v
-	case "fat-capsula-stock", "fat-capsula":
+	case "fat-rockchip-stock", "fat-capsula":
 		v := profile.RK3308FatStock
 		return &v
-	case "amlogic-stock":
+	case "mini-amlogic-stock":
 		v := profile.AmlogicA113XStock
 		return &v
-	case "amlogic-alpine":
+	case "mini-amlogic-alpine":
 		v := profile.AmlogicA113XAlpine
 		return &v
 	}
@@ -603,7 +603,7 @@ func New(parent context.Context, cfg Config) (*Daemon, error) {
 	switch cfg.Platform {
 	case "simulator", "":
 		d.dev = backend.NewSimulator(backend.SimulatorOptions{DeviceID: cfg.DeviceID, Model: cfg.DeviceModel})
-	case "rockchip-stock", "rockchip", "fat-capsula-stock", "fat-capsula", "amlogic-stock", "amlogic-alpine":
+	case "mini-rockchip-stock", "rockchip", "fat-rockchip-stock", "fat-capsula", "mini-amlogic-stock", "mini-amlogic-alpine":
 		if cfg.NewBackend == nil {
 			logs.Close()
 			cancel()
@@ -624,7 +624,7 @@ func New(parent context.Context, cfg Config) (*Daemon, error) {
 	default:
 		logs.Close()
 		cancel()
-		return nil, fmt.Errorf("unknown platform %q (simulator, rockchip-stock, fat-capsula-stock, amlogic-stock, amlogic-alpine)", cfg.Platform)
+		return nil, fmt.Errorf("unknown platform %q (simulator, mini-rockchip-stock, fat-rockchip-stock, mini-amlogic-stock, mini-amlogic-alpine)", cfg.Platform)
 	}
 
 	if cfg.Platform == "simulator" {
@@ -1399,7 +1399,7 @@ func (d *Daemon) platformProto() frameworkv1.TargetPlatform {
 	case backend.PlatformRockchipStock:
 		return frameworkv1.TargetPlatform_CAPSULA_MINI_ROCKCHIP_STOCK
 	case backend.PlatformFatCapsulaStock:
-		return frameworkv1.TargetPlatform_FAT_CAPSULA_STOCK
+		return frameworkv1.TargetPlatform_FAT_ROCKCHIP_STOCK
 	case backend.PlatformAmlogicStock:
 		return frameworkv1.TargetPlatform_CAPSULA_MINI_AMLOGIC_STOCK
 	case backend.PlatformAmlogicAlpine:

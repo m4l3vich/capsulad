@@ -46,7 +46,7 @@ overview is in [ARCHITECTURE.md](ARCHITECTURE.md), the application contract is t
 | `interpreter` | pinned QuickJS/MicroPython hosts, script SDKs, samples and smoke test |
 | `apps/dumbassistant`, `apps/marusia`, `apps/cadence`, `apps/opencapsula` | the four optional assistants |
 | `apps/simon`, `apps/soundboard`, `apps/hardwaretest`, `apps/pa`, `apps/radio`, `apps/homeassistant`, `apps/airplay` | first-party app packages. Each package root `README.md` is also the app's packaged user guide |
-| `deploy/rockchip-stock`, `deploy/amlogic-stock`, `deploy/amlogic-alpine` | boot hooks and bring-up scripts per platform |
+| `deploy/mini-rockchip-stock`, `deploy/mini-amlogic-stock`, `deploy/mini-amlogic-alpine` | boot hooks and bring-up scripts per platform |
 | `installer` | the separate host module for the cross-platform terminal installer |
 | `proto` | framework and standard contract schemas (media, clock, ring, web) |
 | `docs` | architecture, application manual, development, verification, online provenance, behavior, hardware, wakeword and glossary |
@@ -106,10 +106,10 @@ confirmation; direct non-interactive CLI installs require `-allow-unattested`. S
 ### Local builds for the installer
 
 ```sh
-make installer-artifacts PLATFORM=rockchip-stock
+make installer-artifacts PLATFORM=mini-rockchip-stock
 ```
 
-Use `rockchip-stock`, `amlogic-stock`, `amlogic-alpine` or `fat-capsula-stock`.
+Use `mini-rockchip-stock`, `mini-amlogic-stock`, `mini-amlogic-alpine` or `fat-rockchip-stock`.
 The target derives the libc from the speaker platform (`musl` for Alpine, `gnu`
 for stock) and takes `PROFILE=release` (default) or `PROFILE=debug`. It requires
 Docker with `linux/arm64` support for the core and app builds, including AirPlay,
@@ -623,7 +623,7 @@ or flash the device.
 2. **Get the matching release bundle.** From the
    [latest core release](https://github.com/m4l3vich/capsulad/releases/latest),
    download `release.json`. Under `firmwares`, select the detected platform:
-   `rockchip-stock`, `amlogic-stock`, `fat-capsula-stock`, or `amlogic-alpine`.
+   `mini-rockchip-stock`, `mini-amlogic-stock`, `fat-rockchip-stock`, or `mini-amlogic-alpine`.
    Download its `bundle.path` from that same release tag and verify the archive
    against `bundle.sha256` before extracting it. Use the `capsulad-cli` inside
    that bundle, not a local build or the CLI from another release.
@@ -1063,13 +1063,13 @@ Platform selection:
 | `-platform` | Backend | Notes |
 |---|---|---|
 | `simulator` (default) | in-memory simulator | neutral `profile.Simulator`: no device paths or watchdog |
-| `rockchip-stock` (alias `rockchip`) | RK3308 stock backend | hardware profile; the stock watchdog opener is wired by `cmd/capsulad` |
-| `amlogic-stock` | Amlogic A113X stock backend | stock Buildroot, glibc 2.28; the clock panel's vendor ABI is unrecovered and reports `UNVERIFIED` |
-| `amlogic-alpine` | Amlogic A113X Alpine backend | Alpine, musl; the panel and ring are probed, not assumed |
-| `fat-capsula-stock` | Fat Capsula stock backend | RK3308 `rockchip,rk3308-evb-dmic-pdm-v13`, jailbroken stock only, glibc 2.33; no Alpine path, segment display or mic GPIO gate; Capsule-14 switch, touch and LED mappings are operator-observed, assumed on hardware-matched Capsule-15 but unverified there |
+| `mini-rockchip-stock` (alias `rockchip`) | RK3308 stock backend | hardware profile; the stock watchdog opener is wired by `cmd/capsulad` |
+| `mini-amlogic-stock` | Amlogic A113X stock backend | stock Buildroot, glibc 2.28; the clock panel's vendor ABI is unrecovered and reports `UNVERIFIED` |
+| `mini-amlogic-alpine` | Amlogic A113X Alpine backend | Alpine, musl; the panel and ring are probed, not assumed |
+| `fat-rockchip-stock` | Fat Capsula stock backend | RK3308 `rockchip,rk3308-evb-dmic-pdm-v13`, jailbroken stock only, glibc 2.33; no Alpine path, segment display or mic GPIO gate; Capsule-14 switch, touch and LED mappings are operator-observed, assumed on hardware-matched Capsule-15 but unverified there |
 
-Any other `-platform` value fails with `unknown platform ... (simulator, rockchip-stock,
-amlogic-stock, amlogic-alpine)`. See [Amlogic A113X targets](#amlogic-a113x-targets) for the
+Any other `-platform` value fails with `unknown platform ... (simulator, mini-rockchip-stock,
+mini-amlogic-stock, mini-amlogic-alpine)`. See [Amlogic A113X targets](#amlogic-a113x-targets) for the
 cross-build and boot-hook details.
 
 ## Tests
@@ -1410,8 +1410,8 @@ administrative plumbing, not an application-facing API.
 ## Amlogic A113X targets
 
 The Amlogic A113X board runs two supported userlands, and the same binaries serve both:
-`-platform amlogic-stock` (jailbroken stock Buildroot, glibc 2.28) and
-`-platform amlogic-alpine` (Alpine 3.24.1, musl 1.2.6, kernel 6.18). The profile carries the boot service, hook name,
+`-platform mini-amlogic-stock` (jailbroken stock Buildroot, glibc 2.28) and
+`-platform mini-amlogic-alpine` (Alpine 3.24.1, musl 1.2.6, kernel 6.18). The profile carries the boot service, hook name,
 audio path, panel naming and free-space floors; the composition root only wires
 `profile.AmlogicA113XStock` / `profile.AmlogicA113XAlpine` into `backend/amlogic`.
 
@@ -1423,7 +1423,7 @@ make daemon GOOS=linux GOARCH=arm64
 # load there. Build the runtime against buster (archived repos) with the helper;
 # it verifies the symbol ceiling and writes build/lib + metadata.
 sh tools/build-native-glibc228.sh
-make deploy-bundle DEPLOY_PLATFORM=amlogic-stock BUNDLE_NATIVE=0   # lib/ already staged
+make deploy-bundle DEPLOY_PLATFORM=mini-amlogic-stock BUNDLE_NATIVE=0   # lib/ already staged
 
 # Native SDK: the Rust target follows the libc the image actually has.
 # DEPLOY_PLATFORM also defaults NATIVE_TARGET (gnu for stock, musl for Alpine),
@@ -1432,11 +1432,11 @@ make native GOOS=linux GOARCH=arm64 NATIVE_TARGET=aarch64-unknown-linux-gnu   # 
 make native GOOS=linux GOARCH=arm64 NATIVE_TARGET=aarch64-unknown-linux-musl  # Alpine
 
 # Bundle with the matching boot hook, then deploy with the matching -platform.
-make deploy-bundle DEPLOY_PLATFORM=amlogic-stock
-capsulad-cli deploy build/deploy-bundle.tar.gz -platform amlogic-stock
+make deploy-bundle DEPLOY_PLATFORM=mini-amlogic-stock
+capsulad-cli deploy build/deploy-bundle.tar.gz -platform mini-amlogic-stock
 
-make deploy-bundle DEPLOY_PLATFORM=amlogic-alpine
-capsulad-cli deploy build/deploy-bundle.tar.gz -platform amlogic-alpine
+make deploy-bundle DEPLOY_PLATFORM=mini-amlogic-alpine
+capsulad-cli deploy build/deploy-bundle.tar.gz -platform mini-amlogic-alpine
 ```
 
 `-platform` on `deploy` selects the boot service (`/etc/init.d/S99sysmon.sh` on stock,
@@ -1451,7 +1451,7 @@ An app's manifest `entrypoint.abi` must therefore agree with the binary. `apps/c
 compiler to `aarch64-linux-musl-gcc`, writes `abi = "linux-musl"` into the staged manifest, and
 `make check-abi` reads the binary's ELF interpreter and refuses a package whose libc disagrees.
 
-The bundle gate is libc-aware: with `DEPLOY_PLATFORM=amlogic-alpine` (or `amlogic-stock`) it
+The bundle gate is libc-aware: with `DEPLOY_PLATFORM=mini-amlogic-alpine` (or `mini-amlogic-stock`) it
 requires `lib/libcapsulad.so` and runs `tools/check-native-libc.sh`, which reads the ELF dynamic
 section (`DT_NEEDED` via `readelf`, or an ELF-capable `objdump`) and rejects a runtime linked against
 the other libc, or a static one with no libc dependency. It never guesses from a string inside the
@@ -1478,7 +1478,7 @@ Verified in an arm64 Alpine container: `tools/check-native-libc.sh` reports `lib
 shows `/lib/ld-musl-aarch64.so.1`, and a C `dlopen("libcapsulad.so.1")` + `dlsym("capsulad_abi_major")`
 smoke loads the runtime and resolves the symbol. Host proof only: no device ran it.
 
-App packages are built per target: `make deploy-bundle DEPLOY_PLATFORM=amlogic-alpine` exports
+App packages are built per target: `make deploy-bundle DEPLOY_PLATFORM=mini-amlogic-alpine` exports
 `TARGET_ABI=linux-musl` (and `linux-gnu` otherwise), each native app build stages that value in its
 manifest `abi`, and the bundle refuses an archive with `entrypoint.runtime = "native"` whose `abi`
 does not name the target libc. QuickJS and MicroPython archives are libc-independent, so they pass
@@ -1489,12 +1489,12 @@ runtime-free bundle (static Go/script apps), but it is not the Alpine default. T
 
 Boot hooks:
 
-- Stock: `deploy/amlogic-stock/S99sysmon.sh`, installed over the already-expanded vendor
+- Stock: `deploy/mini-amlogic-stock/S99sysmon.sh`, installed over the already-expanded vendor
   supervisor script of the same name. `rcS` expands the list before the overlay pivots, so a new
   overlay-only name never runs; replacing an expanded name does. `S99btctl.sh` (btctl) is untouched;
   `disable` restores the stock `S99sysmon.sh` byte-for-byte (embedded copy verified against the
   extracted image) and `enable` restores the wrapper.
-- Alpine: `deploy/amlogic-alpine/capsulad` is an OpenRC service. Install it as
+- Alpine: `deploy/mini-amlogic-alpine/capsulad` is an OpenRC service. Install it as
   `/etc/init.d/capsulad` and `rc-update add capsulad default`. The deploy CLI's
   `-init-script /etc/init.d/capsulad` uses OpenRC's `start`/`stop`/`restart`.
 

@@ -998,7 +998,7 @@ func (a *app) targetPlatform(ctx context.Context) string {
 // angle of logical pixel 0 clockwise from top. Mini centers pixel 0 at 12:00;
 // Fat Capsula centers it at 12:30.
 func ringPixelZeroOffsetDegrees(targetPlatform string) float64 {
-	if targetPlatform == "FAT_CAPSULA_STOCK" {
+	if targetPlatform == "FAT_ROCKCHIP_STOCK" {
 		return 15
 	}
 	return 0

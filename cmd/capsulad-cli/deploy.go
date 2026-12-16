@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"capsulad/internal/platformslug"
 	"compress/gzip"
 	"context"
 	"encoding/json"
@@ -96,11 +97,11 @@ var migrationTimeout = 5 * time.Minute
 // bundle format is identical on every target; only the boot service, the hook
 // name and the free-space floors differ.
 var deployProfiles = map[string]profile.Profile{
-	"rockchip-stock":    profile.RK3308Rev4Stock,
-	"rockchip":          profile.RK3308Rev4Stock,
-	"fat-capsula-stock": profile.RK3308FatStock,
-	"amlogic-stock":     profile.AmlogicA113XStock,
-	"amlogic-alpine":    profile.AmlogicA113XAlpine,
+	"mini-rockchip-stock": profile.RK3308Rev4Stock,
+	"rockchip":            profile.RK3308Rev4Stock,
+	"fat-rockchip-stock":  profile.RK3308FatStock,
+	"mini-amlogic-stock":  profile.AmlogicA113XStock,
+	"mini-amlogic-alpine": profile.AmlogicA113XAlpine,
 }
 
 // selectDeployProfile points the package-level deployment contract at one
@@ -164,12 +165,12 @@ func guardLiveBoard(platform, initScript, dataDir, restart string, dryRun bool) 
 
 func boardFamilyMismatch(platform, compat string) error {
 	if strings.Contains(compat, "rk3308") || strings.Contains(compat, "rockchip") {
-		if platform != "rockchip-stock" && platform != "rockchip" && platform != "fat-capsula-stock" {
+		if platform != "mini-rockchip-stock" && platform != "rockchip" && platform != "fat-rockchip-stock" {
 			return fmt.Errorf("-platform %s does not match this Rockchip board", platform)
 		}
 	}
 	if strings.Contains(compat, "amlogic") || strings.Contains(compat, "a113x") || strings.Contains(compat, "meson") {
-		if platform != "amlogic-stock" && platform != "amlogic-alpine" {
+		if platform != "mini-amlogic-stock" && platform != "mini-amlogic-alpine" {
 			return fmt.Errorf("-platform %s does not match this Amlogic board", platform)
 		}
 	}
@@ -179,7 +180,7 @@ func boardFamilyMismatch(platform, compat string) error {
 func selectDeployProfile(platform string) (profile.Profile, error) {
 	p, ok := deployProfiles[platform]
 	if !ok {
-		return profile.Profile{}, fmt.Errorf("-platform must be rockchip-stock, fat-capsula-stock, amlogic-stock or amlogic-alpine, got %q", platform)
+		return profile.Profile{}, fmt.Errorf("-platform must be mini-rockchip-stock, fat-rockchip-stock, mini-amlogic-stock or mini-amlogic-alpine, got %q", platform)
 	}
 	dep := p.Deploy
 	deployProfile = dep
@@ -202,7 +203,7 @@ func selectDeployProfile(platform string) (profile.Profile, error) {
 // created with. Both the `-platform X` and `-platform=X` forms are accepted,
 // and a missing value is a parse error the flag set reports later.
 func platformFlag(args []string) string {
-	platform := "rockchip-stock"
+	platform := "mini-rockchip-stock"
 	for i := 0; i < len(args); i++ {
 		switch {
 		case args[i] == "-platform" || args[i] == "--platform":
@@ -291,12 +292,12 @@ func runDeploy(args []string, dataDir, socket string) error {
 func runDeployWithCheck(args []string, dataDir, socket string, preflight func(string) error, preAccept func() error) (result error) {
 	// The platform decides the boot service, the hook name and the space floors,
 	// and it has to be known before -init-script gets its default value.
-	platform := platformFlag(args)
+	platform := platformslug.Canonical(platformFlag(args))
 	if _, err := selectDeployProfile(platform); err != nil {
 		return err
 	}
 	fs := flag.NewFlagSet("deploy", flag.ContinueOnError)
-	platformName := fs.String("platform", platform, "deployment target: rockchip-stock, amlogic-stock or amlogic-alpine")
+	platformName := fs.String("platform", platform, "deployment target: mini-rockchip-stock, fat-rockchip-stock, mini-amlogic-stock or mini-amlogic-alpine")
 	initScript := fs.String("init-script", defaultInitScript, "boot service invoked to stop and restart the daemon")
 	restartMode := fs.String("restart", "auto", "restart policy: auto, always or never")
 	dryRun := fs.Bool("dry-run", false, "print the plan without changing installed state")
@@ -312,7 +313,7 @@ func runDeployWithCheck(args []string, dataDir, socket string, preflight func(st
 		if deployProfile.DataPartitionMiB > 0 {
 			dataPartition = fmt.Sprintf("the %.1f MiB data partition", deployProfile.DataPartitionMiB)
 		}
-		fmt.Fprintf(fs.Output(), `usage: capsulad-cli deploy PATH [-platform rockchip-stock|fat-capsula-stock|amlogic-stock|amlogic-alpine] [-init-script PATH] [-restart auto|always|never] [-dry-run] [-staging DIR] [-timeout DURATION]
+		fmt.Fprintf(fs.Output(), `usage: capsulad-cli deploy PATH [-platform mini-rockchip-stock|fat-rockchip-stock|mini-amlogic-stock|mini-amlogic-alpine] [-init-script PATH] [-restart auto|always|never] [-dry-run] [-staging DIR] [-timeout DURATION]
 
 PATH is a bundle directory or a .tar.gz containing:
   capsulad              daemon binary (installed as <data-dir>/capsulad, 0755)
@@ -342,12 +343,13 @@ Flags:
 		return err
 	}
 	if len(positional) != 1 {
-		return fmt.Errorf("usage: capsulad-cli deploy PATH [-platform rockchip-stock|fat-capsula-stock|amlogic-stock|amlogic-alpine] [-init-script PATH] [-restart auto|always|never] [-dry-run] [-staging DIR] [-timeout DURATION]")
+		return fmt.Errorf("usage: capsulad-cli deploy PATH [-platform mini-rockchip-stock|fat-rockchip-stock|mini-amlogic-stock|mini-amlogic-alpine] [-init-script PATH] [-restart auto|always|never] [-dry-run] [-staging DIR] [-timeout DURATION]")
 	}
 	if *discardArchive && *dryRun {
 		return fmt.Errorf("-discard-staged-archive cannot be used with -dry-run")
 	}
 	// The parsed value is authoritative; the pre-scan only seeded the defaults.
+	*platformName = platformslug.Canonical(*platformName)
 	if _, err := selectDeployProfile(*platformName); err != nil {
 		return err
 	}
@@ -361,7 +363,7 @@ Flags:
 	if err != nil {
 		return fmt.Errorf("resolve data directory: %w", err)
 	}
-	if *platformName != "amlogic-alpine" && liveDeployment(*platformName, *initScript, resolvedDataDir, *restartMode, *dryRun) {
+	if *platformName != "mini-amlogic-alpine" && liveDeployment(*platformName, *initScript, resolvedDataDir, *restartMode, *dryRun) {
 		if resolvedDataDir != "/data/capsulad" || filepath.Clean(*initScript) != "/etc/init.d/S99capsulad.sh" {
 			return fmt.Errorf("live stock deployment requires -data-dir /data/capsulad and -init-script /etc/init.d/S99capsulad.sh; restore legacy installations before deploying")
 		}
@@ -382,7 +384,7 @@ Flags:
 		if err != nil {
 			return err
 		}
-	} else if *platformName != "amlogic-alpine" && isCanonicalDataDir(resolvedDataDir) {
+	} else if *platformName != "mini-amlogic-alpine" && isCanonicalDataDir(resolvedDataDir) {
 		if err := refuseLegacyRoots("/data/capsdemo", "/data/local/capsulad"); err != nil {
 			return err
 		}
@@ -573,7 +575,7 @@ func (d *deployment) prepare() error {
 			return err
 		}
 	}
-	if d.platform != "amlogic-alpine" && (d.bootSrc != "" || d.dispatcherSrc != "") && (d.bootSrc == "" || d.dispatcherSrc == "") {
+	if d.platform != "mini-amlogic-alpine" && (d.bootSrc != "" || d.dispatcherSrc != "") && (d.bootSrc == "" || d.dispatcherSrc == "") {
 		return fmt.Errorf("stock deployment requires both boot/S99capsulad.sh and boot/S99sysmon.sh; legacy bundles are not supported")
 	}
 
@@ -594,7 +596,7 @@ func (d *deployment) prepare() error {
 		return fmt.Errorf("bundle migration script %s requires a daemon restart so it runs with the daemon stopped", d.migrationSrc)
 	}
 	if d.needRestart {
-		if err := requireBootService(d.initScript); err != nil && !(d.platform != "amlogic-alpine" && d.bootSrc != "" && errors.Is(err, fs.ErrNotExist)) {
+		if err := requireBootService(d.initScript); err != nil && !(d.platform != "mini-amlogic-alpine" && d.bootSrc != "" && errors.Is(err, fs.ErrNotExist)) {
 			if !d.dryRun {
 				return err
 			}
@@ -974,7 +976,7 @@ func (d *deployment) scanBundle() error {
 				}
 				d.bootSrc = hook
 			}
-			if d.platform != "amlogic-alpine" {
+			if d.platform != "mini-amlogic-alpine" {
 				dispatcher := filepath.Join(p, "S99sysmon.sh")
 				if info, err := os.Lstat(dispatcher); err == nil {
 					if !info.Mode().IsRegular() {
@@ -997,10 +999,10 @@ func (d *deployment) scanBundle() error {
 				if entry.Type()&os.ModeSymlink != 0 {
 					return fmt.Errorf("bundle boot entry %q: symlinks are not supported; copy the target into the bundle instead", bootPath)
 				}
-				if d.platform != "amlogic-alpine" && entry.Name() == "S99btctl.sh" {
+				if d.platform != "mini-amlogic-alpine" && entry.Name() == "S99btctl.sh" {
 					return fmt.Errorf("legacy stock boot hook %s is not supported; use a bundle with the canonical service and dispatcher", bootPath)
 				}
-				if entry.Name() != bootHookName && !(d.platform != "amlogic-alpine" && entry.Name() == "S99sysmon.sh") {
+				if entry.Name() != bootHookName && !(d.platform != "mini-amlogic-alpine" && entry.Name() == "S99sysmon.sh") {
 					fmt.Fprintf(os.Stderr, "deploy: ignoring unknown boot entry %q\n", bootPath)
 				}
 			}
@@ -1183,7 +1185,7 @@ func (d *deployment) apply() error {
 			return fmt.Errorf("vendor supervisor %s is a capsulad dispatcher, not a recoverable original; restore the exact stock script from a trusted backup", candidate)
 		}
 	}
-	if d.needRestart && d.platform != "amlogic-alpine" && d.bootSrc != "" {
+	if d.needRestart && d.platform != "mini-amlogic-alpine" && d.bootSrc != "" {
 		if _, err := os.Lstat(d.initScript); errors.Is(err, fs.ErrNotExist) {
 			d.freshService = true
 		} else if err != nil {
@@ -1402,11 +1404,11 @@ func (d *deployment) apply() error {
 				}
 			}
 			_, markerErr := os.Stat(filepath.Join(d.dataDir, "boot", "disabled"))
-			if fresh && d.platform != "amlogic-alpine" && d.hook != nil && markerErr != nil && !errors.Is(markerErr, fs.ErrNotExist) {
+			if fresh && d.platform != "mini-amlogic-alpine" && d.hook != nil && markerErr != nil && !errors.Is(markerErr, fs.ErrNotExist) {
 				d.keepStaging = true
 				return fmt.Errorf("%w; cannot determine vendor handback state: %v; backups retained", err, markerErr)
 			}
-			if fresh && d.platform != "amlogic-alpine" && d.hook != nil && errors.Is(markerErr, fs.ErrNotExist) {
+			if fresh && d.platform != "mini-amlogic-alpine" && d.hook != nil && errors.Is(markerErr, fs.ErrNotExist) {
 				// Hand the watchdog and vendor scripts back before restoring
 				// the stock no-op hook.
 				if handbackErr := runBootService(d.initScript, "handback", d.dataDir, bootServiceTimeout); handbackErr != nil {

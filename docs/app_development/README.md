@@ -38,10 +38,10 @@ when told. The platform handles installation, sandboxing, identity, routing and 
 
 | Target | Platform value | Notes |
 |---|---|---|
-| Capsula Mini, Rockchip stock firmware | `rockchip-stock` | RK3308. aarch64, glibc 2.33. Kernel supports mount-namespace sandboxing only. |
-| Fat Capsula, jailbroken stock firmware (Capsule-14 operator-tested; Capsule-15 hardware-match gated, not verified) | `fat-capsula-stock` | RK3308 `rockchip,rk3308-evb-dmic-pdm-v13`, aarch64, glibc 2.33. No Alpine path, segment display or built-in Clock. No known software-controlled microphone GPIO gate. Query resources rather than assuming availability. |
-| Capsula Mini, Amlogic A113X stock firmware | `amlogic-stock` | aarch64, **glibc 2.28**. Same framework contract; the clock panel's vendor ABI is unrecovered, so it reports `UNVERIFIED`. |
-| Capsula Mini, Amlogic A113X on Alpine Linux | `amlogic-alpine` | aarch64, musl. Package ABIs must contain `musl`; a glibc-linked native package is rejected at install/launch. |
+| Capsula Mini, Rockchip stock firmware | `mini-rockchip-stock` | RK3308. aarch64, glibc 2.33. Kernel supports mount-namespace sandboxing only. |
+| Fat Capsula, jailbroken stock firmware (Capsule-14 operator-tested; Capsule-15 hardware-match gated, not verified) | `fat-rockchip-stock` | RK3308 `rockchip,rk3308-evb-dmic-pdm-v13`, aarch64, glibc 2.33. No Alpine path, segment display or built-in Clock. No known software-controlled microphone GPIO gate. Query resources rather than assuming availability. |
+| Capsula Mini, Amlogic A113X stock firmware | `mini-amlogic-stock` | aarch64, **glibc 2.28**. Same framework contract; the clock panel's vendor ABI is unrecovered, so it reports `UNVERIFIED`. |
+| Capsula Mini, Amlogic A113X on Alpine Linux | `mini-amlogic-alpine` | aarch64, musl. Package ABIs must contain `musl`; a glibc-linked native package is rejected at install/launch. |
 | Host simulator | `simulator` | Full virtual segment display, LED ring, top indicator, five-key panel, microphone and speaker. Runs on a development host, accepts every package a device accepts. |
 
 On Fat Capsula, the ring resource uses only channels 1–36. The separate top
@@ -59,8 +59,8 @@ board has the hardware: `ListResources` and `subsystem_backends` are authoritati
 Amlogic clock panel legitimately reports `UNVERIFIED` until its driver ABI is recovered.
 
 The three hardware profiles are held as inert data in `internal/backend/profile`; board paths and
-quirks live in `internal/backend/rockchip`, `internal/backend/amlogic` and `deploy/rockchip-stock`,
-`deploy/amlogic-stock`, `deploy/amlogic-alpine`. An app sees the same contract on the simulator,
+quirks live in `internal/backend/rockchip`, `internal/backend/amlogic` and `deploy/mini-rockchip-stock`,
+`deploy/mini-amlogic-stock`, `deploy/mini-amlogic-alpine`. An app sees the same contract on the simulator,
 whose profile names no device nodes.
 
 A device advertises only what its backend implements: query `DeviceService.ListResources`

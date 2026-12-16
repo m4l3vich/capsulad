@@ -5,6 +5,7 @@ package firstparty
 
 import (
 	"bytes"
+	"capsulad/internal/platformslug"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -90,7 +91,7 @@ type AppsMeta struct {
 
 func knownPlatform(s string) bool {
 	switch s {
-	case "rockchip-stock", "fat-capsula-stock", "amlogic-stock", "amlogic-alpine":
+	case "mini-rockchip-stock", "fat-rockchip-stock", "mini-amlogic-stock", "mini-amlogic-alpine":
 		return true
 	}
 	return false
@@ -106,13 +107,13 @@ func NormalizePlatform(platform string) (string, error) {
 func releasePlatform(platform string) (string, error) {
 	switch platform {
 	case "CAPSULA_MINI_ROCKCHIP_STOCK":
-		return "rockchip-stock", nil
-	case "FAT_CAPSULA_STOCK":
-		return "fat-capsula-stock", nil
+		return "mini-rockchip-stock", nil
+	case "FAT_ROCKCHIP_STOCK":
+		return "fat-rockchip-stock", nil
 	case "CAPSULA_MINI_AMLOGIC_STOCK":
-		return "amlogic-stock", nil
+		return "mini-amlogic-stock", nil
 	case "CAPSULA_MINI_AMLOGIC_ALPINE":
-		return "amlogic-alpine", nil
+		return "mini-amlogic-alpine", nil
 	default:
 		if knownPlatform(platform) {
 			return platform, nil
@@ -162,6 +163,20 @@ func decode(data []byte, v any) error {
 	}
 	return nil
 }
+func normalizeFirmwareKeys[T any](entries map[string]T) error {
+	for name, entry := range entries {
+		key := platformslug.Canonical(name)
+		if key == name {
+			continue
+		}
+		if _, exists := entries[key]; exists {
+			return fmt.Errorf("duplicate firmware %q", key)
+		}
+		entries[key] = entry
+		delete(entries, name)
+	}
+	return nil
+}
 func ParseCore(data []byte) (*CoreManifest, error) {
 	var m CoreManifest
 	if err := decode(data, &m); err != nil {
@@ -169,6 +184,9 @@ func ParseCore(data []byte) (*CoreManifest, error) {
 	}
 	if m.Schema != 1 || strings.TrimSpace(m.Version) == "" || len(m.Firmwares) == 0 {
 		return nil, fmt.Errorf("invalid core manifest")
+	}
+	if err := normalizeFirmwareKeys(m.Firmwares); err != nil {
+		return nil, err
 	}
 	for name, p := range m.Firmwares {
 		if !knownPlatform(name) {
@@ -190,6 +208,9 @@ func ParseApps(data []byte) (*AppsManifest, error) {
 	}
 	if m.Schema != 1 || strings.TrimSpace(m.Version) == "" || len(m.Firmwares) == 0 {
 		return nil, fmt.Errorf("invalid app manifest")
+	}
+	if err := normalizeFirmwareKeys(m.Firmwares); err != nil {
+		return nil, err
 	}
 	for name, p := range m.Firmwares {
 		if !knownPlatform(name) {

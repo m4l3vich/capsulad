@@ -14,12 +14,12 @@ func TestCatalogFixtureIsDevelopmentOnly(t *testing.T) {
 	}{
 		{
 			name: "device platform",
-			cfg:  Config{Platform: "rockchip-stock", CatalogFixtureDir: "fixture", DevAdminSocket: "admin.sock", CatalogPlatform: "rockchip-stock"},
+			cfg:  Config{Platform: "mini-rockchip-stock", CatalogFixtureDir: "fixture", DevAdminSocket: "admin.sock", CatalogPlatform: "mini-rockchip-stock"},
 			want: "only available with -platform simulator",
 		},
 		{
 			name: "without dev admin",
-			cfg:  Config{Platform: "simulator", CatalogFixtureDir: "fixture", CatalogPlatform: "rockchip-stock"},
+			cfg:  Config{Platform: "simulator", CatalogFixtureDir: "fixture", CatalogPlatform: "mini-rockchip-stock"},
 			want: "requires -dev-admin",
 		},
 		{
@@ -34,7 +34,7 @@ func TestCatalogFixtureIsDevelopmentOnly(t *testing.T) {
 		},
 		{
 			name: "platform without fixture",
-			cfg:  Config{Platform: "simulator", DevAdminSocket: "admin.sock", CatalogPlatform: "rockchip-stock"},
+			cfg:  Config{Platform: "simulator", DevAdminSocket: "admin.sock", CatalogPlatform: "mini-rockchip-stock"},
 			want: "requires -catalog-fixture",
 		},
 	} {

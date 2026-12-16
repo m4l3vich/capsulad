@@ -32,7 +32,7 @@ chmod 0755 "$work/lib/capsulad-waketrain"
 # Paths contain no spaces (mktemp under TMPDIR), so unquoted expansion is the
 # intended word split.
 # shellcheck disable=SC2086
-MAKE_ARGS="BUNDLE_NATIVE=0 DEPLOY_PLATFORM=rockchip-stock BINDIR=$work/bin DEPLOYDIR=$work/bundle DEPLOY_TARBALL=$work/bundle.tar.gz LIBDIR=$work/lib INCLUDEDIR=$work/include APPDIR=$work/apps"
+MAKE_ARGS="BUNDLE_NATIVE=0 DEPLOY_PLATFORM=mini-rockchip-stock BINDIR=$work/bin DEPLOYDIR=$work/bundle DEPLOY_TARBALL=$work/bundle.tar.gz LIBDIR=$work/lib INCLUDEDIR=$work/include APPDIR=$work/apps"
 
 assemble() {
 	make -o capsulad -o capsulad-cli -o capsulad-waketrain deploy-bundle $MAKE_ARGS "$@"

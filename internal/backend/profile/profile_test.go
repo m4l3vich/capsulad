@@ -12,7 +12,7 @@ import (
 func TestRK3308Rev4StockLiterals(t *testing.T) {
 	want := Profile{
 		ID:       "rk3308-capsula-mini-rev4-stock",
-		Platform: "rockchip-stock",
+		Platform: "mini-rockchip-stock",
 		Model: Model{
 			BoardRevision:      "Capsula-mini-4",
 			ModelFallback:      "Capsula Mini Rockchip (model probe unavailable)",

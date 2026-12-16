@@ -21,17 +21,17 @@ set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 OUT=${1:-build/catalog-fixture}
 if [ $# -gt 0 ]; then shift; fi
-PLATFORM=${PLATFORM:-rockchip-stock}
+PLATFORM=${PLATFORM:-mini-rockchip-stock}
 VERSION=${VERSION:-dev}
 LIBC=${LIBC:-gnu}
 CORE=${CORE:-0.0.0}
 
 case "$PLATFORM" in
-    rockchip-stock) DAEMON_PLATFORM=CAPSULA_MINI_ROCKCHIP_STOCK ;;
-    fat-capsula-stock) DAEMON_PLATFORM=FAT_CAPSULA_STOCK ;;
-    amlogic-stock) DAEMON_PLATFORM=CAPSULA_MINI_AMLOGIC_STOCK ;;
-    amlogic-alpine) DAEMON_PLATFORM=CAPSULA_MINI_AMLOGIC_ALPINE ;;
-    *) echo "unknown PLATFORM $PLATFORM (rockchip-stock, fat-capsula-stock, amlogic-stock, amlogic-alpine)" >&2; exit 1 ;;
+    mini-rockchip-stock) DAEMON_PLATFORM=CAPSULA_MINI_ROCKCHIP_STOCK ;;
+    fat-rockchip-stock) DAEMON_PLATFORM=FAT_ROCKCHIP_STOCK ;;
+    mini-amlogic-stock) DAEMON_PLATFORM=CAPSULA_MINI_AMLOGIC_STOCK ;;
+    mini-amlogic-alpine) DAEMON_PLATFORM=CAPSULA_MINI_AMLOGIC_ALPINE ;;
+    *) echo "unknown PLATFORM $PLATFORM (mini-rockchip-stock, fat-rockchip-stock, mini-amlogic-stock, mini-amlogic-alpine)" >&2; exit 1 ;;
 esac
 
 if [ "$#" -eq 0 ]; then

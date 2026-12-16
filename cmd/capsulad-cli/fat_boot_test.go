@@ -9,7 +9,7 @@ import (
 )
 
 func TestStockVendorBackupFailureDoesNotRetireOrPublishPartial(t *testing.T) {
-	for _, platform := range []string{"fat-capsula-stock", "rockchip-stock"} {
+	for _, platform := range []string{"fat-rockchip-stock", "mini-rockchip-stock"} {
 		t.Run(platform, func(t *testing.T) {
 			body, err := os.ReadFile(filepath.Join("..", "..", "deploy", platform, "S99capsulad.sh"))
 			if err != nil {
@@ -45,7 +45,7 @@ func TestStockVendorBackupFailureDoesNotRetireOrPublishPartial(t *testing.T) {
 }
 
 func TestFatRestoreVendorUsesStockImageOnlyWhenNeeded(t *testing.T) {
-	body, err := os.ReadFile("../../deploy/fat-capsula-stock/S99capsulad.sh")
+	body, err := os.ReadFile("../../deploy/fat-rockchip-stock/S99capsulad.sh")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,7 +119,7 @@ func TestStockDispatcherSourcedAndExecuted(t *testing.T) {
 // Exercise the actual hook with only utilities observed on the stock board.
 // In particular, sed is not present on Capsule-14.
 func TestFatBootHookPreflightOnStockPath(t *testing.T) {
-	body, err := os.ReadFile("../../deploy/fat-capsula-stock/S99capsulad.sh")
+	body, err := os.ReadFile("../../deploy/fat-rockchip-stock/S99capsulad.sh")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -218,7 +218,7 @@ func TestFatFreshHealthFailureHandsBackVendorBeforeRollback(t *testing.T) {
 	sameFilesystemHook(t, false)
 	oldOS := runtimeGOOS
 	runtimeGOOS = "darwin"
-	t.Cleanup(func() { runtimeGOOS = oldOS; _, _ = selectDeployProfile("rockchip-stock") })
+	t.Cleanup(func() { runtimeGOOS = oldOS; _, _ = selectDeployProfile("mini-rockchip-stock") })
 	root, data, bundle := t.TempDir(), t.TempDir(), t.TempDir()
 	initDir, bin := filepath.Join(root, "init"), filepath.Join(root, "bin")
 	profileDir, usrBin := filepath.Join(root, "profile.d"), filepath.Join(root, "usr-bin")
@@ -243,7 +243,7 @@ func TestFatFreshHealthFailureHandsBackVendorBeforeRollback(t *testing.T) {
 	supervisor := "#!/bin/sh\necho supervisor >> " + events + "\n"
 	writeTestFile(t, initDir, "S97voice-agent.sh", voice, 0755)
 	writeTestFile(t, initDir, "S99sysmon.sh", supervisor, 0755)
-	body, err := os.ReadFile("../../deploy/fat-capsula-stock/S99capsulad.sh")
+	body, err := os.ReadFile("../../deploy/fat-rockchip-stock/S99capsulad.sh")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -254,7 +254,7 @@ func TestFatFreshHealthFailureHandsBackVendorBeforeRollback(t *testing.T) {
 	daemon := "#!/bin/sh\ncase \"$1\" in\n-version) echo 'capsulad test'; exit 0;;\n-health) if [ ! -f " + count + " ]; then echo 1 > " + count + "; exit 1; fi; if [ \"$(cat " + count + ")\" = 1 ]; then echo 2 > " + count + "; exit 0; fi; exit 1;;\nesac\nexit 0\n"
 	writeTestFile(t, bundle, "capsulad", daemon, 0755)
 	_, err = captureStdout(t, func() error {
-		return runDeploy([]string{bundle, "-platform", "fat-capsula-stock", "-init-script", filepath.Join(initDir, "S99capsulad.sh"), "-timeout", "100ms"}, data, "")
+		return runDeploy([]string{bundle, "-platform", "fat-rockchip-stock", "-init-script", filepath.Join(initDir, "S99capsulad.sh"), "-timeout", "100ms"}, data, "")
 	})
 	if err == nil || !strings.Contains(err.Error(), "did not become healthy") {
 		t.Fatalf("deploy error: %v", err)

@@ -27,20 +27,20 @@ func TestManagedUpdateWorker(t *testing.T) {
 		wantCalls                                                              int
 		wantState                                                              string
 	}{
-		{"verified", "1.2.0", "bundle", "rockchip-stock", "rockchip-stock", "1.2.0", false, false, 1, "succeeded"},
-		{"stale version", "1.1.0", "bundle", "rockchip-stock", "rockchip-stock", "1.2.0", false, false, 0, "failed"},
-		{"changed bytes", "1.2.0", "tamper", "rockchip-stock", "rockchip-stock", "1.2.0", false, false, 0, "failed"},
-		{"unmanaged identity", "1.2.0", "bundle", "", "rockchip-stock", "1.2.0", true, false, 0, "failed"},
-		{"wrong board", "1.2.0", "bundle", "fat-capsula-stock", "rockchip-stock", "1.2.0", false, false, 0, "failed"},
-		{"deploy failure", "1.2.0", "bundle", "rockchip-stock", "rockchip-stock", "1.2.0", false, true, 1, "failed"},
-		{"health version mismatch", "1.2.0", "bundle", "rockchip-stock", "rockchip-stock", "1.0.0", false, false, 1, "failed"},
-		{"health board mismatch", "1.2.0", "bundle", "rockchip-stock", "fat-capsula-stock", "1.2.0", false, false, 1, "failed"},
+		{"verified", "1.2.0", "bundle", "mini-rockchip-stock", "mini-rockchip-stock", "1.2.0", false, false, 1, "succeeded"},
+		{"stale version", "1.1.0", "bundle", "mini-rockchip-stock", "mini-rockchip-stock", "1.2.0", false, false, 0, "failed"},
+		{"changed bytes", "1.2.0", "tamper", "mini-rockchip-stock", "mini-rockchip-stock", "1.2.0", false, false, 0, "failed"},
+		{"unmanaged identity", "1.2.0", "bundle", "", "mini-rockchip-stock", "1.2.0", true, false, 0, "failed"},
+		{"wrong board", "1.2.0", "bundle", "fat-rockchip-stock", "mini-rockchip-stock", "1.2.0", false, false, 0, "failed"},
+		{"deploy failure", "1.2.0", "bundle", "mini-rockchip-stock", "mini-rockchip-stock", "1.2.0", false, true, 1, "failed"},
+		{"health version mismatch", "1.2.0", "bundle", "mini-rockchip-stock", "mini-rockchip-stock", "1.0.0", false, false, 1, "failed"},
+		{"health board mismatch", "1.2.0", "bundle", "mini-rockchip-stock", "fat-rockchip-stock", "1.2.0", false, false, 1, "failed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			stage := t.TempDir()
 			sum := sha256.Sum256([]byte("bundle"))
-			manifest := fmt.Sprintf(`{"schema":1,"version":"1.2.0","firmwares":{"rockchip-stock":{"label":"Mini","bundle":{"path":"bundle.tar.gz","size":6,"sha256":"%x"},"apps":[]}}}`, sum)
+			manifest := fmt.Sprintf(`{"schema":1,"version":"1.2.0","firmwares":{"mini-rockchip-stock":{"label":"Mini","bundle":{"path":"bundle.tar.gz","size":6,"sha256":"%x"},"apps":[]}}}`, sum)
 			client := firstparty.NewClientWithTransport(updateTransport(func(r *http.Request) (*http.Response, error) {
 				body := tc.payload
 				if strings.HasSuffix(r.URL.Path, "/release.json") {
@@ -64,7 +64,7 @@ func TestManagedUpdateWorker(t *testing.T) {
 				deploy: func(path, platform, fromVersion, toVersion string) error {
 					calls++
 					b, err := os.ReadFile(path)
-					if err != nil || string(b) != "bundle" || platform != "rockchip-stock" {
+					if err != nil || string(b) != "bundle" || platform != "mini-rockchip-stock" {
 						t.Fatalf("deploy got %q %q: %v", b, platform, err)
 					}
 					if fromVersion != "1.0.0" || toVersion != tc.requested {

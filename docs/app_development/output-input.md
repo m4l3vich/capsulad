@@ -54,7 +54,7 @@ On Capsula Mini (and the host simulator), physical pixel 0 is centered at 12:00 
 increase clockwise, so logical pixel 1 is at 1:00 on a 12-pixel ring. On Fat Capsula, physical
 pixel 0 is centered at 12:30, exactly 15° clockwise from 12:00, and 12:00 lies between pixels 11
 and 0; indices still increase clockwise. `DeviceService.GetInfo.target_platform` reports
-`FAT_CAPSULA_STOCK` for Fat; other targets use the Mini alignment. An animation's logical top
+`FAT_ROCKCHIP_STOCK` for Fat; other targets use the Mini alignment. An animation's logical top
 reference should not be confused with a different physical LED center; these alignments are
 observed placement, not electrical or optical measurements.
 

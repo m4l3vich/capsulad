@@ -169,11 +169,11 @@ Commands:
   auth key revoke NAME           revoke an API key
   auth status                    show password/API-key/certificate status
   platform inspect -root DIR     inspect an extracted firmware tree offline (detects
-                                 rockchip-stock, amlogic-stock or amlogic-alpine)
+                                 mini-rockchip-stock, fat-rockchip-stock, mini-amlogic-stock or mini-amlogic-alpine)
   platform ledtest [flags]       drive the display channels directly (bring-up)
   dev <wakeword|gesture|key|raw|state>  simulator injection (development)
 
-Deploy flags: -platform rockchip-stock|amlogic-stock|amlogic-alpine, -init-script PATH,
+Deploy flags: -platform mini-rockchip-stock|fat-rockchip-stock|mini-amlogic-stock|mini-amlogic-alpine, -init-script PATH,
 -restart auto|always|never, -dry-run, -staging DIR, -timeout D. The platform selects the
 boot service, the hook name and the space floors; the bundle layout is identical.
 The bundle is staged under the temporary directory (or -staging), never inside

@@ -18,7 +18,7 @@ import (
 func main() {
 	out := flag.String("out", "", "release tree root (release.json and <platform>/ live here)")
 	version := flag.String("version", "", "release version written to release.json")
-	platform := flag.String("platform", "", "rockchip-stock, fat-capsula-stock, amlogic-stock or amlogic-alpine")
+	platform := flag.String("platform", "", "mini-rockchip-stock, fat-rockchip-stock, mini-amlogic-stock or mini-amlogic-alpine")
 	bundle := flag.String("bundle", "", "deployment bundle .tar.gz for this platform")
 	apps := flag.String("apps", "", "comma-separated app .tar.gz files for this platform (optional)")
 	flat := flag.Bool("flat", false, "write GitHub-release assets with a platform__ filename prefix")

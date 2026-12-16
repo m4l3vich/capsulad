@@ -49,9 +49,9 @@ paths, stock supplicant files, vendor processes or watchdog opener.
 | Selection | Backend | Status |
 |---|---|---|
 | `-platform simulator` (default) | in-memory simulator | supported |
-| `-platform rockchip-stock` (alias `rockchip`) | RK3308 stock backend | supported; unvalidated vendor paths report `PARTIAL`/`UNVERIFIED` |
-| `-platform amlogic-stock` | Amlogic A113X stock backend | supported; the clock panel is `UNVERIFIED` because its vendor ABI is unrecovered |
-| `-platform amlogic-alpine` | Amlogic A113X Alpine backend | supported; the panel and ring are probed, not assumed |
+| `-platform mini-rockchip-stock` (alias `rockchip`) | RK3308 stock backend | supported; unvalidated vendor paths report `PARTIAL`/`UNVERIFIED` |
+| `-platform mini-amlogic-stock` | Amlogic A113X stock backend | supported; the clock panel is `UNVERIFIED` because its vendor ABI is unrecovered |
+| `-platform mini-amlogic-alpine` | Amlogic A113X Alpine backend | supported; the panel and ring are probed, not assumed |
 | `CAPSULA_MINI_AMLOGIC_STOCK`, `CAPSULA_MINI_AMLOGIC_ALPINE` | the two Amlogic backends | reported by the daemon as platform enum values |
 
 ## Displays and LED ring
@@ -272,7 +272,7 @@ alongside them works — the driver does not enforce exclusive ownership — but
 stock agent until it is stopped as well. When the vendor assistant does not start, the nodes have
 one writer.
 
-`capsulad -platform rockchip-stock` starts on the stock image and reports `mode=mountns`; the built-in
+`capsulad -platform mini-rockchip-stock` starts on the stock image and reports `mode=mountns`; the built-in
 clock and ring system apps drive `display.segment.front` and the LED ring without separately
 installed clock or ring packages.
 
@@ -813,16 +813,16 @@ reports a missing node, so `-watchdog auto` arms when the module loads.
 
 ### Deployment and boot
 
-- **Stock.** `deploy/amlogic-stock/S99capsulad.sh` is the canonical service;
+- **Stock.** `deploy/mini-amlogic-stock/S99capsulad.sh` is the canonical service;
   `S99sysmon.sh` is the pre-listed dispatcher needed because rcS expands its
   boot list before the overlay pivot. The vendor Bluetooth script is untouched.
   The exact vendor supervisor is saved before takeover and invoked on disable
   or health failure. The data directory is `/data/capsulad`; legacy roots are
   refused rather than renamed while their watchdog feeder may be active.
-- **Alpine.** `deploy/amlogic-alpine/capsulad` is an OpenRC service installed as
+- **Alpine.** `deploy/mini-amlogic-alpine/capsulad` is an OpenRC service installed as
   `/etc/init.d/capsulad`; enable it with `rc-update add capsulad default`. Data directory:
   `/var/lib/capsulad`.
-- `make deploy-bundle DEPLOY_PLATFORM=amlogic-stock` (or `amlogic-alpine`) copies the matching hook
+- `make deploy-bundle DEPLOY_PLATFORM=mini-amlogic-stock` (or `mini-amlogic-alpine`) copies the matching hook
   into `boot/`; pass the same value to `capsulad-cli deploy -platform`. The bundle layout, limits and
   rollback path are identical on every target; only the boot service, hook name and free-space
   floors come from the profile.
@@ -842,8 +842,8 @@ profile accepts only ABIs containing `musl`. A glibc-linked native app package i
 by the existing architecture gate, not by a second rule. `make daemon GOOS=linux GOARCH=arm64`
 cross-builds both binaries. The native SDK needs its own Rust target:
 `aarch64-unknown-linux-gnu` for stock, `aarch64-unknown-linux-musl` for Alpine. `make deploy-bundle
-DEPLOY_PLATFORM=amlogic-alpine` defaults `NATIVE_TARGET` to the musl triple and refuses to assemble a
-bundle whose `lib/libcapsulad.so` does not look musl-linked (the reverse for `amlogic-stock`), so a
+DEPLOY_PLATFORM=mini-amlogic-alpine` defaults `NATIVE_TARGET` to the musl triple and refuses to assemble a
+bundle whose `lib/libcapsulad.so` does not look musl-linked (the reverse for `mini-amlogic-stock`), so a
 glibc runtime cannot be installed on Alpine by accident.
 
 For Amlogic stock the glibc runtime must be linked against the image's glibc 2.28. A newer build

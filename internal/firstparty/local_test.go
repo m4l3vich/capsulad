@@ -15,7 +15,7 @@ import (
 func writeFixture(t *testing.T, dir, archive string) string {
 	t.Helper()
 	sum := sha256.Sum256([]byte(archive))
-	apps := fmt.Sprintf(`{"schema":1,"version":"20261123","core":"1.0.0","firmwares":{"rockchip-stock":{"apps":[{"id":"org.capsulad.airplay","version":"1.1.0","path":"airplay.tar.gz","size":%d,"sha256":"%x"}]}}}`, len(archive), sum)
+	apps := fmt.Sprintf(`{"schema":1,"version":"20261123","core":"1.0.0","firmwares":{"mini-rockchip-stock":{"apps":[{"id":"org.capsulad.airplay","version":"1.1.0","path":"airplay.tar.gz","size":%d,"sha256":"%x"}]}}}`, len(archive), sum)
 	meta := `{"schema":1,"apps":{"org.capsulad.airplay":{"name":"AirPlay 2 receiver","description":"Receiver"}}}`
 	if err := os.WriteFile(filepath.Join(dir, "apps.json"), []byte(apps), 0o644); err != nil {
 		t.Fatal(err)
@@ -46,7 +46,7 @@ func TestLocalClientServesFixture(t *testing.T) {
 	if err := c.Download(ctx, offers[0].File, &out); err != nil || out.String() != "package bytes" {
 		t.Fatalf("download %q: %v", out.String(), err)
 	}
-	if _, err := c.Apps(ctx, "rockchip-stock", "0.9.0"); !errors.Is(err, ErrIncompatible) {
+	if _, err := c.Apps(ctx, "mini-rockchip-stock", "0.9.0"); !errors.Is(err, ErrIncompatible) {
 		t.Fatalf("incompatible core error = %v", err)
 	}
 	if _, err := c.Apps(ctx, "simulator", "1.0.0"); !errors.Is(err, ErrUnavailable) {
@@ -58,7 +58,7 @@ func TestLocalClientRejectsChangedArchive(t *testing.T) {
 	dir := t.TempDir()
 	sum := writeFixture(t, dir, "package bytes")
 	c := NewLocalClient(dir)
-	offers, err := c.Apps(context.Background(), "rockchip-stock", "1.0.0")
+	offers, err := c.Apps(context.Background(), "mini-rockchip-stock", "1.0.0")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -73,14 +73,14 @@ func TestLocalClientRejectsChangedArchive(t *testing.T) {
 func TestLocalClientRequiresValidManifest(t *testing.T) {
 	dir := t.TempDir()
 	c := NewLocalClient(dir)
-	if _, err := c.Apps(context.Background(), "rockchip-stock", "1.0.0"); err == nil || !strings.Contains(err.Error(), "catalog fixture") {
+	if _, err := c.Apps(context.Background(), "mini-rockchip-stock", "1.0.0"); err == nil || !strings.Contains(err.Error(), "catalog fixture") {
 		t.Fatalf("missing manifest error = %v", err)
 	}
-	apps := `{"schema":1,"version":"1","core":"1.0.0","firmwares":{"rockchip-stock":{"apps":[{"id":"org.capsulad.airplay","version":"1.1.0","path":"../airplay.tar.gz","size":1,"sha256":"` + strings.Repeat("0", 64) + `"}]}}}`
+	apps := `{"schema":1,"version":"1","core":"1.0.0","firmwares":{"mini-rockchip-stock":{"apps":[{"id":"org.capsulad.airplay","version":"1.1.0","path":"../airplay.tar.gz","size":1,"sha256":"` + strings.Repeat("0", 64) + `"}]}}}`
 	if err := os.WriteFile(filepath.Join(dir, "apps.json"), []byte(apps), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.Apps(context.Background(), "rockchip-stock", "1.0.0"); err == nil {
+	if _, err := c.Apps(context.Background(), "mini-rockchip-stock", "1.0.0"); err == nil {
 		t.Fatal("unsafe path accepted")
 	}
 }

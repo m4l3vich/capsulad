@@ -18,7 +18,7 @@ description="Capsula Mini appliance daemon"
 
 : "${CAPSULAD_DATA_DIR:=/var/lib/capsulad}"
 command="${CAPSULAD_DATA_DIR}/capsulad"
-command_args="-platform amlogic-alpine -data-dir ${CAPSULAD_DATA_DIR} -web-addr 0.0.0.0:8443"
+command_args="-platform mini-amlogic-alpine -data-dir ${CAPSULAD_DATA_DIR} -web-addr 0.0.0.0:8443"
 export CAPSULAD_DATA_DIR CAPSULAD_SERVICE_HOOK="/etc/init.d/capsulad"
 command_background=true
 pidfile="/run/capsulad.pid"

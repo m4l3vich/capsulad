@@ -45,6 +45,9 @@ func LoadApps(data []byte) (*AppsManifest, error) {
 		}
 		return nil, fmt.Errorf("app manifest: trailing data: %w", err)
 	}
+	if err := normalizeFirmwareKeys(m.Firmwares); err != nil {
+		return nil, err
+	}
 	if err := m.Validate(); err != nil {
 		return nil, err
 	}

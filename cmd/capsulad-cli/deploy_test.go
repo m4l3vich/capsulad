@@ -128,10 +128,10 @@ func TestStockLegacyMigration(t *testing.T) {
 		platform string
 		reject   bool
 	}{
-		{"rockchip-stock", false},
-		{"fat-capsula-stock", false},
-		{"amlogic-stock", false},
-		{"fat-capsula-stock", true},
+		{"mini-rockchip-stock", false},
+		{"fat-rockchip-stock", false},
+		{"mini-amlogic-stock", false},
+		{"fat-rockchip-stock", true},
 	} {
 		t.Run(fmt.Sprintf("%s/reject=%t", tc.platform, tc.reject), func(t *testing.T) {
 			sameFilesystemHook(t, false)
@@ -1631,7 +1631,7 @@ printf 'migration %s %s %s->%s\n' "$CAPSULAD_DATA_DIR" "$CAPSULAD_PLATFORM" "$CA
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "stop\nmigration " + dataDir + " rockchip-stock 1.0.0->1.2.0\nrestart\n"
+	want := "stop\nmigration " + dataDir + " mini-rockchip-stock 1.0.0->1.2.0\nrestart\n"
 	if string(logged) != want {
 		t.Fatalf("calls = %q, want %q", logged, want)
 	}
@@ -2441,15 +2441,15 @@ func TestGuardLiveBoardPolicy(t *testing.T) {
 	defer func() { runtimeGOOS = old }()
 
 	// Live missing DT is rejected.
-	if err := guardLiveBoard("fat-capsula-stock", "/etc/init.d/S99btctl.sh", "/data/capsdemo", "auto", false); err == nil {
+	if err := guardLiveBoard("fat-rockchip-stock", "/etc/init.d/S99btctl.sh", "/data/capsdemo", "auto", false); err == nil {
 		t.Fatal("live missing DT accepted")
 	}
 	// Dry-run is always safe.
-	if err := guardLiveBoard("fat-capsula-stock", "/etc/init.d/S99btctl.sh", "/data/capsdemo", "auto", true); err != nil {
+	if err := guardLiveBoard("fat-rockchip-stock", "/etc/init.d/S99btctl.sh", "/data/capsdemo", "auto", true); err != nil {
 		t.Fatalf("dry-run rejected: %v", err)
 	}
 	// Explicit noncanonical offline paths with restart=never are safe.
-	if err := guardLiveBoard("rockchip-stock", "/tmp/S99btctl.sh", "/tmp/data", "never", false); err != nil {
+	if err := guardLiveBoard("mini-rockchip-stock", "/tmp/S99btctl.sh", "/tmp/data", "never", false); err != nil {
 		t.Fatalf("offline safe rejected: %v", err)
 	}
 }
@@ -2459,11 +2459,11 @@ func TestBoardFamilyMismatch(t *testing.T) {
 		name, platform, compat string
 		fail                   bool
 	}{
-		{"fat on amlogic", "fat-capsula-stock", "amlogic,a113x", true},
-		{"amlogic on rockchip", "amlogic-stock", "rockchip,rk3308", true},
-		{"fat on fat", "fat-capsula-stock", "rockchip,rk3308-evb-dmic-pdm-v13", false},
-		{"rockchip on rockchip", "rockchip-stock", "rockchip,rk3308", false},
-		{"amlogic on amlogic", "amlogic-stock", "amlogic,a113x", false},
+		{"fat on amlogic", "fat-rockchip-stock", "amlogic,a113x", true},
+		{"amlogic on rockchip", "mini-amlogic-stock", "rockchip,rk3308", true},
+		{"fat on fat", "fat-rockchip-stock", "rockchip,rk3308-evb-dmic-pdm-v13", false},
+		{"rockchip on rockchip", "mini-rockchip-stock", "rockchip,rk3308", false},
+		{"amlogic on amlogic", "mini-amlogic-stock", "amlogic,a113x", false},
 	}
 	for _, c := range cases {
 		err := boardFamilyMismatch(c.platform, c.compat)

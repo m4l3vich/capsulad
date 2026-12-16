@@ -117,7 +117,7 @@ func ConfigFor(p profile.Profile) Config {
 		InputKeymapCompatible: p.Input.KeymapCompatible,
 		InputRotateTouch:      p.Input.RotateTouch,
 		Platform: func() backend.Platform {
-			if p.Platform == "fat-capsula-stock" {
+			if p.Platform == "fat-rockchip-stock" {
 				return backend.PlatformFatCapsulaStock
 			}
 			return backend.PlatformRockchipStock
@@ -140,9 +140,9 @@ type Backend struct {
 }
 
 func New(cfg Config) (*Backend, error) {
-	platform := "rockchip-stock"
+	platform := "mini-rockchip-stock"
 	if cfg.Platform == backend.PlatformFatCapsulaStock {
-		platform = "fat-capsula-stock"
+		platform = "fat-rockchip-stock"
 	}
 	if err := BoardCompatible(platform, cfg.RootPrefix); err != nil {
 		return nil, err

@@ -16,7 +16,7 @@ Proof levels used below: **probe** (kernel/device state), **backend inference**
 Fat Capsula support is scoped to jailbroken stock firmware only. The exact
 device-tree compatible `rockchip,rk3308-evb-dmic-pdm-v13` must be matched
 before the generic `rockchip,rk3308` fallback; otherwise this board would be
-misdetected as Capsula Mini `rockchip-stock`. The Mini fallback also reintroduces
+misdetected as Capsula Mini `mini-rockchip-stock`. The Mini fallback also reintroduces
 Mini microphone GPIO 21 when `MicEnableGPIO <= 0` and may infer a segment
 display from the AW2013 misc node, so Fat needs explicit absent-output and
 absent-gate handling (no mic GPIO, no segment display, no `/dev/topleds`).

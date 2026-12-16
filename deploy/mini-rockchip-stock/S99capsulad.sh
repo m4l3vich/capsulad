@@ -287,7 +287,7 @@ start() {
     # handback itself: releasing it here leaves only the hardware timeout to
     # cover a cold daemon start, which can reset the board during a deployment.
     log "starting $CAPSULAD"
-    CAPSULAD_DATA_DIR="$DIR" CAPSULAD_SERVICE_HOOK="$SELF" nohup "$CAPSULAD" -platform rockchip-stock -data-dir "$DIR" \
+    CAPSULAD_DATA_DIR="$DIR" CAPSULAD_SERVICE_HOOK="$SELF" nohup "$CAPSULAD" -platform mini-rockchip-stock -data-dir "$DIR" \
         -web-addr 0.0.0.0:8443 >>"$BOOTLOG" 2>&1 &
     if wait_up; then
         log "daemon healthy"

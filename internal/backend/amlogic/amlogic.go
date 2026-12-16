@@ -149,7 +149,7 @@ func ConfigFor(p profile.Profile) Config {
 		InputKeyOverrides:     mergeKeys(p.Input.KeyOverrides),
 	}
 	switch p.Platform {
-	case "amlogic-alpine":
+	case "mini-amlogic-alpine":
 		cfg.Platform = backend.PlatformAmlogicAlpine
 		cfg.AudioBackend = "alsa"
 	default:

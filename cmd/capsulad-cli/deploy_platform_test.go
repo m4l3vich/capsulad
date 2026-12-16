@@ -11,17 +11,17 @@ import (
 // contract: the boot service, the hook name and the space floors change, while
 // the bundle limits stay the same because the bundle format is identical.
 func TestSelectDeployProfileSwitchesTheContract(t *testing.T) {
-	defer selectDeployProfile("rockchip-stock")
+	defer selectDeployProfile("mini-rockchip-stock")
 
 	for _, tc := range []struct {
 		platform string
 		init     string
 		hook     string
 	}{
-		{"rockchip-stock", profile.RK3308Rev4Stock.Deploy.InitScript, profile.RK3308Rev4Stock.Deploy.BootHookName},
+		{"mini-rockchip-stock", profile.RK3308Rev4Stock.Deploy.InitScript, profile.RK3308Rev4Stock.Deploy.BootHookName},
 		{"rockchip", profile.RK3308Rev4Stock.Deploy.InitScript, profile.RK3308Rev4Stock.Deploy.BootHookName},
-		{"amlogic-stock", "/etc/init.d/S99capsulad.sh", "S99capsulad.sh"},
-		{"amlogic-alpine", "/etc/init.d/capsulad", "capsulad"},
+		{"mini-amlogic-stock", "/etc/init.d/S99capsulad.sh", "S99capsulad.sh"},
+		{"mini-amlogic-alpine", "/etc/init.d/capsulad", "capsulad"},
 	} {
 		if _, err := selectDeployProfile(tc.platform); err != nil {
 			t.Fatalf("%s: %v", tc.platform, err)
@@ -49,10 +49,10 @@ func TestPlatformFlagReadsBothForms(t *testing.T) {
 		args []string
 		want string
 	}{
-		{nil, "rockchip-stock"},
-		{[]string{"bundle", "-platform", "amlogic-stock"}, "amlogic-stock"},
-		{[]string{"-platform=amlogic-alpine", "bundle"}, "amlogic-alpine"},
-		{[]string{"bundle", "--platform=amlogic-stock", "-dry-run"}, "amlogic-stock"},
+		{nil, "mini-rockchip-stock"},
+		{[]string{"bundle", "-platform", "mini-amlogic-stock"}, "mini-amlogic-stock"},
+		{[]string{"-platform=mini-amlogic-alpine", "bundle"}, "mini-amlogic-alpine"},
+		{[]string{"bundle", "--platform=mini-amlogic-stock", "-dry-run"}, "mini-amlogic-stock"},
 	} {
 		if got := platformFlag(tc.args); got != tc.want {
 			t.Fatalf("platformFlag(%v) = %q, want %q", tc.args, got, tc.want)

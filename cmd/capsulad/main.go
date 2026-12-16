@@ -2,6 +2,7 @@
 package main
 
 import (
+	"capsulad/internal/platformslug"
 	"context"
 	"flag"
 	"fmt"
@@ -79,7 +80,7 @@ func main() {
 	cfg.ProvenanceVerifier = provenance.DefaultOrigin
 	rk := profile.RK3308Rev4Stock
 	fs := flag.NewFlagSet("capsulad", flag.ExitOnError)
-	fs.StringVar(&cfg.Platform, "platform", "simulator", "target platform: simulator, rockchip-stock, fat-capsula-stock, amlogic-stock, amlogic-alpine")
+	fs.StringVar(&cfg.Platform, "platform", "simulator", "target platform: simulator, mini-rockchip-stock, fat-rockchip-stock, mini-amlogic-stock, mini-amlogic-alpine")
 	fs.StringVar(&cfg.DataDir, "data-dir", os.Getenv("CAPSULAD_DATA_DIR"), "durable state directory (default .capsulad; production: /var/lib/capsulad)")
 	fs.StringVar(&cfg.RunDir, "run-dir", "", "runtime directory (default <data-dir>/run)")
 	fs.StringVar(&cfg.SocketPath, "socket", "", "framework Unix socket (default <run-dir>/hal.sock)")
@@ -108,6 +109,7 @@ func main() {
 	showVersion := fs.Bool("version", false, "print version and exit")
 	health := fs.Bool("health", false, "check a running daemon and exit 0 when it serves the framework API")
 	fs.Parse(os.Args[1:])
+	cfg.Platform = platformslug.Canonical(cfg.Platform)
 	if *showVersion {
 		fmt.Printf("capsulad %s (sdk %s)\n", version.Version, version.SDKVersion)
 		return
@@ -117,7 +119,7 @@ func main() {
 	}
 	selected := profile.Simulator
 	switch cfg.Platform {
-	case "rockchip-stock", "rockchip":
+	case "mini-rockchip-stock", "rockchip":
 		selected = rk
 		cfg.WatchdogOpen = hardwareWatchdog(profile.RK3308Rev4Stock.Watchdog.DefaultTimeout)
 		cfg.NewBackend = func(p profile.Profile, warnf, infof func(string, ...any)) (backend.Backend, error) {
@@ -126,7 +128,7 @@ func main() {
 			rc.Infof = infof
 			return rockchip.New(rc)
 		}
-	case "fat-capsula-stock", "fat-capsula":
+	case "fat-rockchip-stock", "fat-capsula":
 		selected = profile.RK3308FatStock
 		cfg.WatchdogOpen = hardwareWatchdog(profile.RK3308FatStock.Watchdog.DefaultTimeout)
 		cfg.NewBackend = func(p profile.Profile, warnf, infof func(string, ...any)) (backend.Backend, error) {
@@ -135,11 +137,11 @@ func main() {
 			rc.Infof = infof
 			return rockchip.New(rc)
 		}
-	case "amlogic-stock":
+	case "mini-amlogic-stock":
 		selected = profile.AmlogicA113XStock
 		cfg.WatchdogOpen = hardwareWatchdog(profile.AmlogicA113XStock.Watchdog.DefaultTimeout)
 		cfg.NewBackend = amlogicBackend
-	case "amlogic-alpine":
+	case "mini-amlogic-alpine":
 		// The supplied DTB has amlogic,meson-gxbb-wdt and the kernel builds the
 		// driver with WATCHDOG_SYSFS; the module may be absent at boot, which the
 		// supervisor reports and retries instead of claiming protection.

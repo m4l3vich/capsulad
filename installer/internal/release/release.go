@@ -28,14 +28,14 @@ const ManifestFile = "release.json"
 
 // Platforms lists every firmware platform a release may carry, in the order
 // the installer presents them.
-var Platforms = []string{"rockchip-stock", "fat-capsula-stock", "amlogic-stock", "amlogic-alpine"}
+var Platforms = []string{"mini-rockchip-stock", "fat-rockchip-stock", "mini-amlogic-stock", "mini-amlogic-alpine"}
 
 // Labels are the human names used when a manifest does not carry one.
 var Labels = map[string]string{
-	"rockchip-stock":     "Jailbroken stock (Rockchip RK3308)",
-	"fat-capsula-stock":  "Jailbroken stock (Fat Capsula RK3308)",
-	"amlogic-stock":  "Jailbroken stock (Amlogic A113X)",
-	"amlogic-alpine": "Alpine Linux (Amlogic A113X)",
+	"mini-rockchip-stock": "Jailbroken stock (Rockchip RK3308)",
+	"fat-rockchip-stock":  "Jailbroken stock (Fat Capsula RK3308)",
+	"mini-amlogic-stock":  "Jailbroken stock (Amlogic A113X)",
+	"mini-amlogic-alpine": "Alpine Linux (Amlogic A113X)",
 }
 
 // File is a regular artifact addressed relative to the release root.
@@ -84,10 +84,30 @@ func Load(data []byte) (*Manifest, error) {
 		}
 		return nil, fmt.Errorf("release manifest: trailing data: %w", err)
 	}
+	if err := normalizeFirmwareKeys(m.Firmwares); err != nil {
+		return nil, err
+	}
 	if err := m.Validate(); err != nil {
 		return nil, err
 	}
 	return &m, nil
+}
+
+func normalizeFirmwareKeys[T any](entries map[string]T) error {
+	for name, entry := range entries {
+		switch name {
+		case "rockchip-stock", "amlogic-stock", "amlogic-alpine":
+		default:
+			continue
+		}
+		key := "mini-" + name
+		if _, exists := entries[key]; exists {
+			return fmt.Errorf("duplicate firmware %q", key)
+		}
+		entries[key] = entry
+		delete(entries, name)
+	}
+	return nil
 }
 
 // LoadFile reads a manifest from disk.

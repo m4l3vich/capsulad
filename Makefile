@@ -115,15 +115,15 @@ endif
 # Deployment target assembled into the bundle. The bundle layout is identical
 # on every target; only the boot hook file differs. `capsulad-cli deploy
 # -platform <target>` must be given the matching value.
-DEPLOY_PLATFORM ?= rockchip-stock
-ifeq ($(DEPLOY_PLATFORM),fat-capsula-stock)
-BOOT_HOOK_SRC := deploy/fat-capsula-stock/S99capsulad.sh
-else ifeq ($(DEPLOY_PLATFORM),amlogic-stock)
-BOOT_HOOK_SRC := deploy/amlogic-stock/S99capsulad.sh
-else ifeq ($(DEPLOY_PLATFORM),amlogic-alpine)
-BOOT_HOOK_SRC := deploy/amlogic-alpine/capsulad
+DEPLOY_PLATFORM ?= mini-rockchip-stock
+ifeq ($(DEPLOY_PLATFORM),fat-rockchip-stock)
+BOOT_HOOK_SRC := deploy/fat-rockchip-stock/S99capsulad.sh
+else ifeq ($(DEPLOY_PLATFORM),mini-amlogic-stock)
+BOOT_HOOK_SRC := deploy/mini-amlogic-stock/S99capsulad.sh
+else ifeq ($(DEPLOY_PLATFORM),mini-amlogic-alpine)
+BOOT_HOOK_SRC := deploy/mini-amlogic-alpine/capsulad
 else
-BOOT_HOOK_SRC := deploy/rockchip-stock/S99capsulad.sh
+BOOT_HOOK_SRC := deploy/mini-rockchip-stock/S99capsulad.sh
 endif
 BOOT_HOOK_NAME := $(notdir $(BOOT_HOOK_SRC))
 
@@ -132,7 +132,7 @@ BOOT_HOOK_NAME := $(notdir $(BOOT_HOOK_SRC))
 # for a Linux target: a host (darwin) package is not labelled or ELF-gated as a
 # Linux artifact, preserving the existing development behaviour.
 ifeq ($(GOOS),linux)
-ifeq ($(DEPLOY_PLATFORM),amlogic-alpine)
+ifeq ($(DEPLOY_PLATFORM),mini-amlogic-alpine)
 TARGET_ABI ?= linux-musl
 else
 TARGET_ABI ?= linux-gnu
@@ -144,9 +144,9 @@ endif
 # Highest GLIBC symbol version the target accepts; exported to the app packager
 # only for a Linux target (a host package has no glibc ceiling and no ELF gate).
 ifeq ($(GOOS),linux)
-ifeq ($(DEPLOY_PLATFORM),amlogic-stock)
+ifeq ($(DEPLOY_PLATFORM),mini-amlogic-stock)
 MAX_GLIBC ?= 2.28
-else ifeq ($(DEPLOY_PLATFORM),amlogic-alpine)
+else ifeq ($(DEPLOY_PLATFORM),mini-amlogic-alpine)
 MAX_GLIBC ?=
 else
 MAX_GLIBC ?= 2.33
@@ -163,9 +163,9 @@ endif
 # cannot silently carry a runtime built for the wrong libc. An explicit
 # NATIVE_TARGET still wins.
 ifeq ($(NATIVE_TARGET),)
-ifeq ($(DEPLOY_PLATFORM),amlogic-alpine)
+ifeq ($(DEPLOY_PLATFORM),mini-amlogic-alpine)
 NATIVE_TARGET := aarch64-unknown-linux-musl
-else ifeq ($(DEPLOY_PLATFORM),amlogic-stock)
+else ifeq ($(DEPLOY_PLATFORM),mini-amlogic-stock)
 NATIVE_TARGET := aarch64-unknown-linux-gnu
 endif
 endif
@@ -304,8 +304,8 @@ capsulad-cli-host:
 # by the app build targets (`make dumbassistant`, `make product-apps`); assembly only
 # copies the ready-made .tar.gz files, so nothing is ever packaged for or on the
 # device.
-# DEPLOY_PLATFORM selects the boot hook (rockchip-stock, fat-capsula-stock, amlogic-stock or
-# amlogic-alpine); pass the same value to `capsulad-cli deploy -platform`.
+# DEPLOY_PLATFORM selects the boot hook (mini-rockchip-stock, fat-rockchip-stock, mini-amlogic-stock or
+# mini-amlogic-alpine); pass the same value to `capsulad-cli deploy -platform`.
 # Native runtime symlinks are rebuilt from capsulad-native.json during deploy;
 # the bundle carries only the regular runtime files so its tarball is extractable.
 deploy-bundle: capsulad capsulad-waketrain $(CLI_PREREQ) $(NATIVE_PREREQ)
@@ -330,7 +330,7 @@ endif
 	done
 	@if [ -d $(INCLUDEDIR)/capsulad ]; then cp -R $(INCLUDEDIR)/capsulad $(DEPLOYDIR)/lib/include/; fi
 	cp $(BOOT_HOOK_SRC) $(DEPLOYDIR)/boot/$(BOOT_HOOK_NAME)
-	$(if $(filter-out amlogic-alpine,$(DEPLOY_PLATFORM)),cp deploy/S99sysmon.sh $(DEPLOYDIR)/boot/S99sysmon.sh,true)
+	$(if $(filter-out mini-amlogic-alpine,$(DEPLOY_PLATFORM)),cp deploy/S99sysmon.sh $(DEPLOYDIR)/boot/S99sysmon.sh,true)
 	@if [ -n "$(MIGRATION_SCRIPT)" ]; then \
 		[ -f "$(MIGRATION_SCRIPT)" ] || { \
 			echo "error: MIGRATION_SCRIPT=$(MIGRATION_SCRIPT) is not a regular file" >&2; \

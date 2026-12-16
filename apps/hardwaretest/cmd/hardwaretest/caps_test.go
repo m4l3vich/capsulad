@@ -47,7 +47,7 @@ func TestRingPixelZeroOffsetDegrees(t *testing.T) {
 		{"CAPSULA_MINI_ROCKCHIP_STOCK", 0},
 		{"CAPSULA_MINI_AMLOGIC_STOCK", 0},
 		{"CAPSULA_MINI_AMLOGIC_ALPINE", 0},
-		{"FAT_CAPSULA_STOCK", 15},
+		{"FAT_ROCKCHIP_STOCK", 15},
 		{"TARGET_PLATFORM_UNSPECIFIED", 0},
 		{"", 0},
 	} {

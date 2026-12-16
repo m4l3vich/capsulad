@@ -43,7 +43,7 @@ func TestCatalogAuthenticatedInstall(t *testing.T) {
 	env.srv.Platform = "CAPSULA_MINI_ROCKCHIP_STOCK"
 	archive := "official package bytes"
 	sum := sha256.Sum256([]byte(archive))
-	manifest := fmt.Sprintf(`{"schema":1,"version":"1","core":"0.0.1","firmwares":{"rockchip-stock":{"apps":[{"id":"org.capsulad.airplay","version":"1.1.0","path":"airplay.tar.gz","size":%d,"sha256":"%x"}]}}}`, len(archive), sum)
+	manifest := fmt.Sprintf(`{"schema":1,"version":"1","core":"0.0.1","firmwares":{"mini-rockchip-stock":{"apps":[{"id":"org.capsulad.airplay","version":"1.1.0","path":"airplay.tar.gz","size":%d,"sha256":"%x"}]}}}`, len(archive), sum)
 	meta := `{"schema":1,"apps":{"org.capsulad.airplay":{"name":"AirPlay 2 receiver"}}}`
 	env.srv.catalogClient = firstparty.NewClientWithTransport(catalogTransport(func(r *http.Request) (*http.Response, error) {
 		body := archive
@@ -113,7 +113,7 @@ func TestCatalogAuthenticatedInstall(t *testing.T) {
 
 func TestCatalogFixtureServesLocalChannel(t *testing.T) {
 	dir := t.TempDir()
-	apps := `{"schema":1,"version":"1","core":"0.0.1","firmwares":{"rockchip-stock":{"apps":[{"id":"org.capsulad.airplay","version":"1.1.0","path":"airplay.tar.gz","size":1,"sha256":"` + strings.Repeat("0", 64) + `"}]}}}`
+	apps := `{"schema":1,"version":"1","core":"0.0.1","firmwares":{"mini-rockchip-stock":{"apps":[{"id":"org.capsulad.airplay","version":"1.1.0","path":"airplay.tar.gz","size":1,"sha256":"` + strings.Repeat("0", 64) + `"}]}}}`
 	meta := `{"schema":1,"apps":{"org.capsulad.airplay":{"name":"AirPlay 2 receiver"}}}`
 	if err := os.WriteFile(filepath.Join(dir, "apps.json"), []byte(apps), 0o644); err != nil {
 		t.Fatal(err)
@@ -121,7 +121,7 @@ func TestCatalogFixtureServesLocalChannel(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "apps-meta.json"), []byte(meta), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	s := &Server{Platform: "simulator", CatalogFixtureDir: dir, CatalogPlatform: "rockchip-stock"}
+	s := &Server{Platform: "simulator", CatalogFixtureDir: dir, CatalogPlatform: "mini-rockchip-stock"}
 	w := httptest.NewRecorder()
 	s.appCatalog(w, httptest.NewRequest(http.MethodGet, "/api/apps/catalog", nil))
 	if w.Code != http.StatusOK {

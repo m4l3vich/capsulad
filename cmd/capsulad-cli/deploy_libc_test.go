@@ -10,8 +10,8 @@ import (
 // A bundle whose runtime is not an ELF, or whose symlink escapes the bundle,
 // must be refused before the daemon is stopped.
 func TestCheckNativeLibcRejectsBadRuntimes(t *testing.T) {
-	defer selectDeployProfile("rockchip-stock")
-	if _, err := selectDeployProfile("amlogic-alpine"); err != nil {
+	defer selectDeployProfile("mini-rockchip-stock")
+	if _, err := selectDeployProfile("mini-amlogic-alpine"); err != nil {
 		t.Fatal(err)
 	}
 	root := t.TempDir()

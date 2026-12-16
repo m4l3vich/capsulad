@@ -71,7 +71,7 @@ controlling the speaker's physical level. It is not a manifest permission; see
 | `firmware` | string | Firmware description. |
 | `daemon_version` | string | Running `capsulad` version. |
 | `boot_id` | string | Boot identity; changes on restart. |
-| `target_platform` | enum | `CAPSULA_MINI_ROCKCHIP_STOCK`, `CAPSULA_MINI_AMLOGIC_STOCK`, `CAPSULA_MINI_AMLOGIC_ALPINE` or `FAT_CAPSULA_STOCK`, or `TARGET_PLATFORM_UNSPECIFIED` for the simulator. The Amlogic values are reported when the daemon runs `-platform amlogic-stock` or `-platform amlogic-alpine`; each board's subsystem backends and statuses differ, so read `subsystem_backends` rather than inferring capability from this enum. |
+| `target_platform` | enum | `CAPSULA_MINI_ROCKCHIP_STOCK`, `CAPSULA_MINI_AMLOGIC_STOCK`, `CAPSULA_MINI_AMLOGIC_ALPINE` or `FAT_ROCKCHIP_STOCK`, or `TARGET_PLATFORM_UNSPECIFIED` for the simulator. The Amlogic values are reported when the daemon runs `-platform mini-amlogic-stock` or `-platform mini-amlogic-alpine`; each board's subsystem backends and statuses differ, so read `subsystem_backends` rather than inferring capability from this enum. |
 | `subsystem_backends` | `BackendAvailability[]` | `{subsystem, backend_id, status, detail}`; status is `BACKEND_AVAILABLE`, `BACKEND_PARTIAL`, `BACKEND_UNAVAILABLE` or `BACKEND_UNVERIFIED`. |
 | `hardware_serial` | string | The SoC serial as the host kernel reports it (`/proc/cpuinfo` `Serial` on ARM), read once by the daemon at startup. Empty when the host cannot report it. It is not a secret and it is not the vendor-compatible `device_id`. |
 

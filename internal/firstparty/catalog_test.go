@@ -20,8 +20,8 @@ func response(r *http.Request, code int, body string) *http.Response {
 func fixtureClient(t *testing.T, artifact string) *Client {
 	t.Helper()
 	sum := sha256.Sum256([]byte(artifact))
-	core := fmt.Sprintf(`{"schema":1,"version":"1.2.0","firmwares":{"rockchip-stock":{"label":"Mini","bundle":{"path":"bundle.tar.gz","size":%d,"sha256":"%x"},"apps":[]}}}`, len(artifact), sum)
-	apps := fmt.Sprintf(`{"schema":1,"version":"20261123","core":"1.0.0","firmwares":{"rockchip-stock":{"apps":[{"id":"org.capsulad.airplay","version":"1.1.0","path":"gnu__airplay.tar.gz","size":%d,"sha256":"%x"}]}}}`, len(artifact), sum)
+	core := fmt.Sprintf(`{"schema":1,"version":"1.2.0","firmwares":{"mini-rockchip-stock":{"label":"Mini","bundle":{"path":"bundle.tar.gz","size":%d,"sha256":"%x"},"apps":[]}}}`, len(artifact), sum)
+	apps := fmt.Sprintf(`{"schema":1,"version":"20261123","core":"1.0.0","firmwares":{"mini-rockchip-stock":{"apps":[{"id":"org.capsulad.airplay","version":"1.1.0","path":"gnu__airplay.tar.gz","size":%d,"sha256":"%x"}]}}}`, len(artifact), sum)
 	meta := `{"schema":1,"apps":{"org.capsulad.airplay":{"name":"AirPlay 2 receiver","description":"Receiver"}}}`
 	return NewClientWithTransport(fixtureTransport(func(r *http.Request) (*http.Response, error) {
 		if r.URL.Scheme != "https" || r.URL.Host != "github.com" {
@@ -42,7 +42,7 @@ func fixtureClient(t *testing.T, artifact string) *Client {
 func TestOffersAndVerifiedDownloads(t *testing.T) {
 	ctx := context.Background()
 	c := fixtureClient(t, "bundle")
-	offer, err := c.Core(ctx, "rockchip-stock", "1.1.0")
+	offer, err := c.Core(ctx, "mini-rockchip-stock", "1.1.0")
 	if err != nil || !offer.Available || offer.Latest != "1.2.0" {
 		t.Fatalf("offer %+v: %v", offer, err)
 	}
@@ -50,17 +50,17 @@ func TestOffersAndVerifiedDownloads(t *testing.T) {
 	if err := c.Download(ctx, offer.File, &out); err != nil || out.String() != "bundle" {
 		t.Fatalf("download %q: %v", out.String(), err)
 	}
-	offer, err = c.Core(ctx, "rockchip-stock", "1.3.0")
+	offer, err = c.Core(ctx, "mini-rockchip-stock", "1.3.0")
 	if err != nil || offer.Available {
 		t.Fatalf("downgrade offer %+v: %v", offer, err)
 	}
-	if _, err := c.Core(ctx, "fat-capsula-stock", "1.0.0"); err == nil {
+	if _, err := c.Core(ctx, "fat-rockchip-stock", "1.0.0"); err == nil {
 		t.Fatal("missing firmware accepted")
 	}
-	if _, err := c.Core(ctx, "rockchip-stock", "dev"); err == nil {
+	if _, err := c.Core(ctx, "mini-rockchip-stock", "dev"); err == nil {
 		t.Fatal("unknown current version accepted")
 	}
-	apps, err := c.Apps(ctx, "rockchip-stock", "1.0.0")
+	apps, err := c.Apps(ctx, "mini-rockchip-stock", "1.0.0")
 	if err != nil || len(apps) != 1 || apps[0].ID != "org.capsulad.airplay" || apps[0].Name != "AirPlay 2 receiver" {
 		t.Fatalf("apps %+v: %v", apps, err)
 	}
@@ -68,7 +68,7 @@ func TestOffersAndVerifiedDownloads(t *testing.T) {
 	if err := c.Download(ctx, apps[0].File, &out); err != nil || out.String() != "bundle" {
 		t.Fatalf("app download %q: %v", out.String(), err)
 	}
-	if _, err := c.Apps(ctx, "rockchip-stock", "0.9.0"); err == nil {
+	if _, err := c.Apps(ctx, "mini-rockchip-stock", "0.9.0"); err == nil {
 		t.Fatal("incompatible core accepted")
 	}
 	if err := c.Download(ctx, PinnedFile{}, &out); err == nil {
@@ -76,14 +76,14 @@ func TestOffersAndVerifiedDownloads(t *testing.T) {
 	}
 }
 func TestAppsMetadataIsAdvisory(t *testing.T) {
-	apps := fmt.Sprintf(`{"schema":1,"version":"20261123","core":"1.0.0","firmwares":{"rockchip-stock":{"apps":[{"id":"org.capsulad.airplay","version":"1.1.0","path":"gnu__airplay.tar.gz","size":%d,"sha256":"%s"}]}}}`, len("bundle"), strings.Repeat("0", 64))
+	apps := fmt.Sprintf(`{"schema":1,"version":"20261123","core":"1.0.0","firmwares":{"mini-rockchip-stock":{"apps":[{"id":"org.capsulad.airplay","version":"1.1.0","path":"gnu__airplay.tar.gz","size":%d,"sha256":"%s"}]}}}`, len("bundle"), strings.Repeat("0", 64))
 	c := NewClientWithTransport(fixtureTransport(func(r *http.Request) (*http.Response, error) {
 		if strings.HasSuffix(r.URL.Path, "/apps.json") {
 			return response(r, 200, apps), nil
 		}
 		return response(r, 404, "missing"), nil
 	}))
-	offers, err := c.Apps(context.Background(), "rockchip-stock", "1.0.0")
+	offers, err := c.Apps(context.Background(), "mini-rockchip-stock", "1.0.0")
 	if err != nil || len(offers) != 1 || offers[0].Name != "" {
 		t.Fatalf("offers %+v: %v", offers, err)
 	}
@@ -91,10 +91,10 @@ func TestAppsMetadataIsAdvisory(t *testing.T) {
 
 func TestReleasePlatformIdentifiers(t *testing.T) {
 	for _, tc := range []struct{ platform, slug string }{
-		{"CAPSULA_MINI_ROCKCHIP_STOCK", "rockchip-stock"},
-		{"FAT_CAPSULA_STOCK", "fat-capsula-stock"},
-		{"CAPSULA_MINI_AMLOGIC_STOCK", "amlogic-stock"},
-		{"CAPSULA_MINI_AMLOGIC_ALPINE", "amlogic-alpine"},
+		{"CAPSULA_MINI_ROCKCHIP_STOCK", "mini-rockchip-stock"},
+		{"FAT_ROCKCHIP_STOCK", "fat-rockchip-stock"},
+		{"CAPSULA_MINI_AMLOGIC_STOCK", "mini-amlogic-stock"},
+		{"CAPSULA_MINI_AMLOGIC_ALPINE", "mini-amlogic-alpine"},
 	} {
 		got, err := releasePlatform(tc.platform)
 		if err != nil || got != tc.slug {
@@ -112,7 +112,7 @@ func TestReleasePlatformIdentifiers(t *testing.T) {
 func TestDownloadRejectsChangedBytesAndRedirect(t *testing.T) {
 	ctx := context.Background()
 	c := fixtureClient(t, "bundle")
-	offer, err := c.Core(ctx, "rockchip-stock", "1.0.0")
+	offer, err := c.Core(ctx, "mini-rockchip-stock", "1.0.0")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -130,7 +130,7 @@ func TestDownloadRejectsChangedBytesAndRedirect(t *testing.T) {
 	}
 }
 func TestManifestValidationAndVersions(t *testing.T) {
-	if _, err := ParseApps([]byte(`{"schema":1,"version":"1","firmwares":{"rockchip-stock":{"apps":[]}},"extra":1}`)); err == nil {
+	if _, err := ParseApps([]byte(`{"schema":1,"version":"1","firmwares":{"mini-rockchip-stock":{"apps":[]}},"extra":1}`)); err == nil {
 		t.Fatal("unknown field accepted")
 	}
 	if _, err := ParseAppsMeta([]byte(`{"schema":2,"apps":{}}`)); err == nil {

@@ -182,7 +182,7 @@ start() {
     # reclaims it; releasing here can exceed the hardware timeout while a cold
     # daemon is still starting.
     log "starting $CAPSULAD"
-    CAPSULAD_DATA_DIR="$DIR" CAPSULAD_SERVICE_HOOK="$SELF" nohup "$CAPSULAD" -platform amlogic-stock -data-dir "$DIR" \
+    CAPSULAD_DATA_DIR="$DIR" CAPSULAD_SERVICE_HOOK="$SELF" nohup "$CAPSULAD" -platform mini-amlogic-stock -data-dir "$DIR" \
         -web-addr 0.0.0.0:8443 >>"$BOOTLOG" 2>&1 &
     if wait_up; then
         log "daemon healthy"

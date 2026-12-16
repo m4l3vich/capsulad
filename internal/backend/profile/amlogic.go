@@ -27,7 +27,7 @@ import "time"
 // AmlogicA113XStock is the jailbroken stock Buildroot image.
 var AmlogicA113XStock = Profile{
 	ID:       "amlogic-a113x-capsula-mini-stock",
-	Platform: "amlogic-stock",
+	Platform: "mini-amlogic-stock",
 
 	Model: Model{
 		BoardRevision: "Capsula-mini-6",
@@ -152,7 +152,7 @@ var AmlogicA113XStock = Profile{
 // AmlogicA113XAlpine is Alpine Linux 3.24 (musl) on the same A113X board.
 var AmlogicA113XAlpine = Profile{
 	ID:       "amlogic-a113x-capsula-mini-alpine",
-	Platform: "amlogic-alpine",
+	Platform: "mini-amlogic-alpine",
 
 	Model: Model{
 		BoardRevision: "Capsula-mini-6",

@@ -49,11 +49,11 @@ var (
 // Platform identifiers reported by the inspector. An image without a marker is
 // reported as unknown rather than assumed to be the Rockchip board.
 const (
-	PlatformRockchipStock  = "rockchip-stock"
-	PlatformFatCapsulaStock = "fat-capsula-stock"
-	PlatformAmlogicStock   = "amlogic-stock"
-	PlatformAmlogicAlpine = "amlogic-alpine"
-	PlatformUnknown       = "unknown"
+	PlatformRockchipStock   = "mini-rockchip-stock"
+	PlatformFatCapsulaStock = "fat-rockchip-stock"
+	PlatformAmlogicStock    = "mini-amlogic-stock"
+	PlatformAmlogicAlpine   = "mini-amlogic-alpine"
+	PlatformUnknown         = "unknown"
 )
 
 // detectPlatform classifies a rootfs by the init and userland files each

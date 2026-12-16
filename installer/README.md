@@ -49,7 +49,7 @@ go build -o ../build/installer/host/capsulad-installer .
 ```
 
 To update a speaker from your checkout rather than GitHub Releases, run
-`make installer-artifacts PLATFORM=rockchip-stock` from the repository root
+`make installer-artifacts PLATFORM=mini-rockchip-stock` from the repository root
 (substitute your [platform](../docs/DEVELOPMENT.md#local-builds-for-the-installer)).
 Then run the printed installer command. The target builds and stages the core
 and all ten optional apps locally; it does not connect to the speaker. Select
@@ -126,7 +126,7 @@ core `release.json` for compatibility with older combined releases.
    and press Enter or Space); ADB itself cannot authenticate the peer.
 5. **Discovery and backup** — after connecting, the installer reads
    `/etc/os-release`, `/proc/device-tree/compatible` and `uname -m`, maps them to
-   `rockchip-stock`, `amlogic-stock`, `amlogic-alpine` or `fat-capsula-stock`, and refuses a
+   `mini-rockchip-stock`, `mini-amlogic-stock`, `mini-amlogic-alpine` or `fat-rockchip-stock`, and refuses a
    contradiction with the selected firmware or product before backup. Fat Capsula requires
    the exact compatible `rockchip,rk3308-evb-dmic-pdm-v13` before the generic
    `rockchip,rk3308`; it is jailbroken stock firmware only (no Alpine path).
@@ -469,9 +469,9 @@ asset names use a platform prefix rather than a directory:
 
 ```text
 release.json
-rockchip-stock__deploy-bundle.tar.gz
-amlogic-stock__deploy-bundle.tar.gz
-amlogic-alpine__deploy-bundle.tar.gz
+mini-rockchip-stock__deploy-bundle.tar.gz
+mini-amlogic-stock__deploy-bundle.tar.gz
+mini-amlogic-alpine__deploy-bundle.tar.gz
 ```
 
 `release.json` schema 1:
@@ -481,10 +481,10 @@ amlogic-alpine__deploy-bundle.tar.gz
   "schema": 1,
   "version": "0.5.0",
   "firmwares": {
-    "rockchip-stock": {
+    "mini-rockchip-stock": {
       "label": "Jailbroken stock (Rockchip RK3308)",
       "bundle": {
-        "path": "rockchip-stock__deploy-bundle.tar.gz",
+        "path": "mini-rockchip-stock__deploy-bundle.tar.gz",
         "size": 40123456,
         "sha256": "<64 lowercase hex characters>"
       },
@@ -516,7 +516,7 @@ musl__org.capsulad.simon-1.2.0.tar.gz
   "version": "2026.11.23.1",
   "core": "0.5.0",
   "firmwares": {
-    "rockchip-stock": {
+    "mini-rockchip-stock": {
       "label": "Jailbroken stock (Rockchip RK3308)",
       "apps": [
         {
@@ -582,12 +582,12 @@ dropping other platforms. `-flat` writes GitHub-release asset names:
 ```sh
 cd installer
 go run ./cmd/stage-release -flat \
-  -out ../dist -version 0.5.0 -platform rockchip-stock \
+  -out ../dist -version 0.5.0 -platform mini-rockchip-stock \
   -bundle ../build/gnu/release/deploy-bundle.tar.gz
 
 go run ./cmd/stage-apps -flat \
   -out ../dist -version 2026.11.23.1 -core 0.5.0 \
-  -platform rockchip-stock -libc gnu \
+  -platform mini-rockchip-stock -libc gnu \
   -apps ../build/gnu/release/apps/org.capsulad.simon-1.2.0.tar.gz,...
 ```
 

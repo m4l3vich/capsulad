@@ -65,10 +65,10 @@ func TestManifestParseAndValidate(t *testing.T) {
 		"schema": 1,
 		"version": "1.2.3",
 		"firmwares": {
-			"rockchip-stock": {
+			"mini-rockchip-stock": {
 				"label": "stock",
-				"bundle": {"path":"rockchip-stock/deploy-bundle.tar.gz","size":10,"sha256":"` + sum + `"},
-				"apps": [{"id":"org.capsulad.simon","version":"0.1.0","path":"rockchip-stock/apps/org.capsulad.simon-0.1.0.tar.gz","size":4,"sha256":"` + sum + `"}]
+				"bundle": {"path":"mini-rockchip-stock/deploy-bundle.tar.gz","size":10,"sha256":"` + sum + `"},
+				"apps": [{"id":"org.capsulad.simon","version":"0.1.0","path":"mini-rockchip-stock/apps/org.capsulad.simon-0.1.0.tar.gz","size":4,"sha256":"` + sum + `"}]
 			}
 		}
 	}`)
@@ -79,10 +79,10 @@ func TestManifestParseAndValidate(t *testing.T) {
 	if m.Version != "1.2.3" {
 		t.Fatalf("version = %q", m.Version)
 	}
-	if _, err := m.App("rockchip-stock", "org.capsulad.simon"); err != nil {
+	if _, err := m.App("mini-rockchip-stock", "org.capsulad.simon"); err != nil {
 		t.Fatalf("App: %v", err)
 	}
-	if _, err := m.App("amlogic-alpine", "org.capsulad.simon"); err == nil {
+	if _, err := m.App("mini-amlogic-alpine", "org.capsulad.simon"); err == nil {
 		t.Fatal("expected a missing platform error")
 	}
 }
@@ -90,10 +90,10 @@ func TestManifestParseAndValidate(t *testing.T) {
 func TestManifestRejectsUnsafePathsAndSchema(t *testing.T) {
 	sum := hex.EncodeToString(make([]byte, 32))
 	for name, doc := range map[string]string{
-		"traversal": `{"schema":1,"version":"1","firmwares":{"rockchip-stock":{"bundle":{"path":"../x.tar.gz","size":1,"sha256":"` + sum + `"},"apps":[]}}}`,
-		"absolute":  `{"schema":1,"version":"1","firmwares":{"rockchip-stock":{"bundle":{"path":"/x.tar.gz","size":1,"sha256":"` + sum + `"},"apps":[]}}}`,
+		"traversal": `{"schema":1,"version":"1","firmwares":{"mini-rockchip-stock":{"bundle":{"path":"../x.tar.gz","size":1,"sha256":"` + sum + `"},"apps":[]}}}`,
+		"absolute":  `{"schema":1,"version":"1","firmwares":{"mini-rockchip-stock":{"bundle":{"path":"/x.tar.gz","size":1,"sha256":"` + sum + `"},"apps":[]}}}`,
 		"schema":    `{"schema":2,"version":"1","firmwares":{}}`,
-		"hash":      `{"schema":1,"version":"1","firmwares":{"rockchip-stock":{"bundle":{"path":"x.tar.gz","size":1,"sha256":"nope"},"apps":[]}}}`,
+		"hash":      `{"schema":1,"version":"1","firmwares":{"mini-rockchip-stock":{"bundle":{"path":"x.tar.gz","size":1,"sha256":"nope"},"apps":[]}}}`,
 	} {
 		if _, err := Load([]byte(doc)); err == nil {
 			t.Fatalf("%s: expected an error", name)
@@ -104,11 +104,11 @@ func TestManifestRejectsUnsafePathsAndSchema(t *testing.T) {
 func TestDiscoverLocalAndProvider(t *testing.T) {
 	root := t.TempDir()
 	bundleData := []byte("bundle-bytes")
-	writeArtifact(t, root, "rockchip-stock/deploy-bundle.tar.gz", bundleData)
+	writeArtifact(t, root, "mini-rockchip-stock/deploy-bundle.tar.gz", bundleData)
 	appData := []byte("app-bytes")
-	writeArtifact(t, root, "rockchip-stock/apps/org.capsulad.simon-0.1.0.tar.gz", appData)
-	writeArtifact(t, root, "amlogic-alpine/deploy-bundle.tar.gz", []byte("alpine"))
-	writeArtifact(t, root, "amlogic-alpine/apps/org.capsulad.pa-2.0.0.tar.gz", []byte("pa"))
+	writeArtifact(t, root, "mini-rockchip-stock/apps/org.capsulad.simon-0.1.0.tar.gz", appData)
+	writeArtifact(t, root, "mini-amlogic-alpine/deploy-bundle.tar.gz", []byte("alpine"))
+	writeArtifact(t, root, "mini-amlogic-alpine/apps/org.capsulad.pa-2.0.0.tar.gz", []byte("pa"))
 
 	m, err := LoadDir(root)
 	if err != nil {
@@ -117,7 +117,7 @@ func TestDiscoverLocalAndProvider(t *testing.T) {
 	if m.Version != "local" {
 		t.Fatalf("version = %q", m.Version)
 	}
-	p, err := m.For("rockchip-stock")
+	p, err := m.For("mini-rockchip-stock")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -128,7 +128,7 @@ func TestDiscoverLocalAndProvider(t *testing.T) {
 		t.Fatalf("apps = %+v", p.Apps)
 	}
 	prov := NewLocalProvider(root, m)
-	art, err := prov.App(context.Background(), "rockchip-stock", "org.capsulad.simon")
+	art, err := prov.App(context.Background(), "mini-rockchip-stock", "org.capsulad.simon")
 	if err != nil {
 		t.Fatalf("App: %v", err)
 	}
@@ -136,22 +136,22 @@ func TestDiscoverLocalAndProvider(t *testing.T) {
 		t.Fatal("empty artifact path")
 	}
 	// Corrupting the tree after discovery must be refused, not used.
-	if err := os.WriteFile(filepath.Join(root, "rockchip-stock/deploy-bundle.tar.gz"), []byte("tampered"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(root, "mini-rockchip-stock/deploy-bundle.tar.gz"), []byte("tampered"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := prov.Bundle(context.Background(), "rockchip-stock"); err == nil {
+	if _, err := prov.Bundle(context.Background(), "mini-rockchip-stock"); err == nil {
 		t.Fatal("expected a hash mismatch for a modified artifact")
 	}
 }
 
 func TestFetchOverTLSAndCache(t *testing.T) {
 	root := t.TempDir()
-	bundle := writeArtifact(t, root, "rockchip-stock/deploy-bundle.tar.gz", []byte("verified bundle"))
+	bundle := writeArtifact(t, root, "mini-rockchip-stock/deploy-bundle.tar.gz", []byte("verified bundle"))
 	manifest := &Manifest{
 		Schema:  Schema,
 		Version: "9.9.9",
 		Firmwares: map[string]Platform{
-			"rockchip-stock": {
+			"mini-rockchip-stock": {
 				Label:  "stock",
 				Bundle: bundle,
 				Apps:   []App{},
@@ -169,7 +169,7 @@ func TestFetchOverTLSAndCache(t *testing.T) {
 			w.Write(data)
 			return
 		}
-		if r.URL.Path == "/latest/download/rockchip-stock/deploy-bundle.tar.gz" {
+		if r.URL.Path == "/latest/download/mini-rockchip-stock/deploy-bundle.tar.gz" {
 			w.Write([]byte("verified bundle"))
 			return
 		}
@@ -183,7 +183,7 @@ func TestFetchOverTLSAndCache(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FetchManifest: %v", err)
 	}
-	path, err := f.Artifact(context.Background(), got.Version, got.Firmwares["rockchip-stock"].Bundle, BundleMaxBytes)
+	path, err := f.Artifact(context.Background(), got.Version, got.Firmwares["mini-rockchip-stock"].Bundle, BundleMaxBytes)
 	if err != nil {
 		t.Fatalf("Artifact: %v", err)
 	}
@@ -192,7 +192,7 @@ func TestFetchOverTLSAndCache(t *testing.T) {
 		t.Fatalf("downloaded %q", body)
 	}
 	before := requests
-	if _, err := f.Artifact(context.Background(), got.Version, got.Firmwares["rockchip-stock"].Bundle, BundleMaxBytes); err != nil {
+	if _, err := f.Artifact(context.Background(), got.Version, got.Firmwares["mini-rockchip-stock"].Bundle, BundleMaxBytes); err != nil {
 		t.Fatalf("cached Artifact: %v", err)
 	}
 	if requests != before {
@@ -235,12 +235,12 @@ func TestStageReleaseMergesPlatforms(t *testing.T) {
 	appA := filepath.Join(out, filepath.FromSlash(appARel.Path))
 	appB := filepath.Join(out, filepath.FromSlash(appBRel.Path))
 
-	if _, err := Stage(StageOptions{Out: out, Version: "1.0.0", Platform: "rockchip-stock", Bundle: bundle, Apps: []string{appA, appB}}); err != nil {
+	if _, err := Stage(StageOptions{Out: out, Version: "1.0.0", Platform: "mini-rockchip-stock", Bundle: bundle, Apps: []string{appA, appB}}); err != nil {
 		t.Fatalf("Stage rockchip: %v", err)
 	}
 	alpineRel := writeArtifact(t, out, "src2/deploy-bundle.tar.gz", []byte("alpine bundle"))
 	alpineBundle := filepath.Join(out, filepath.FromSlash(alpineRel.Path))
-	if _, err := Stage(StageOptions{Out: out, Version: "1.0.0", Platform: "amlogic-alpine", Bundle: alpineBundle, Apps: []string{appA}}); err != nil {
+	if _, err := Stage(StageOptions{Out: out, Version: "1.0.0", Platform: "mini-amlogic-alpine", Bundle: alpineBundle, Apps: []string{appA}}); err != nil {
 		t.Fatalf("Stage alpine: %v", err)
 	}
 	m, err := LoadFile(filepath.Join(out, ManifestFile))
@@ -250,27 +250,27 @@ func TestStageReleaseMergesPlatforms(t *testing.T) {
 	if len(m.Firmwares) != 2 {
 		t.Fatalf("firmwares = %v", m.Firmwares)
 	}
-	if len(m.Firmwares["rockchip-stock"].Apps) != 2 {
-		t.Fatalf("rockchip apps were dropped: %+v", m.Firmwares["rockchip-stock"].Apps)
+	if len(m.Firmwares["mini-rockchip-stock"].Apps) != 2 {
+		t.Fatalf("rockchip apps were dropped: %+v", m.Firmwares["mini-rockchip-stock"].Apps)
 	}
-	if _, err := os.Stat(filepath.Join(out, "amlogic-alpine/apps/org.capsulad.simon-0.1.0.tar.gz")); err != nil {
+	if _, err := os.Stat(filepath.Join(out, "mini-amlogic-alpine/apps/org.capsulad.simon-0.1.0.tar.gz")); err != nil {
 		t.Fatalf("staged app missing: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(out, "rockchip-stock/deploy-bundle.tar.gz")); err != nil {
+	if _, err := os.Stat(filepath.Join(out, "mini-rockchip-stock/deploy-bundle.tar.gz")); err != nil {
 		t.Fatalf("staged bundle missing: %v", err)
 	}
 
 	// A bundle-only platform is valid and writes an empty app array.
 	stockRel := writeArtifact(t, out, "src3/deploy-bundle.tar.gz", []byte("stock bundle"))
 	stockBundle := filepath.Join(out, filepath.FromSlash(stockRel.Path))
-	if _, err := Stage(StageOptions{Out: out, Version: "1.0.0", Platform: "amlogic-stock", Bundle: stockBundle}); err != nil {
+	if _, err := Stage(StageOptions{Out: out, Version: "1.0.0", Platform: "mini-amlogic-stock", Bundle: stockBundle}); err != nil {
 		t.Fatalf("Stage bundle-only: %v", err)
 	}
 	m, err = LoadFile(filepath.Join(out, ManifestFile))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if apps := m.Firmwares["amlogic-stock"].Apps; apps == nil || len(apps) != 0 {
+	if apps := m.Firmwares["mini-amlogic-stock"].Apps; apps == nil || len(apps) != 0 {
 		t.Fatalf("bundle-only apps = %#v", apps)
 	}
 }
@@ -283,22 +283,22 @@ func TestStageReleaseFlatAssets(t *testing.T) {
 	app := filepath.Join(out, filepath.FromSlash(appRel.Path))
 
 	m, err := Stage(StageOptions{
-		Out: out, Version: "1.0.0", Platform: "rockchip-stock",
+		Out: out, Version: "1.0.0", Platform: "mini-rockchip-stock",
 		Bundle: bundle, Apps: []string{app}, Flat: true,
 	})
 	if err != nil {
 		t.Fatalf("Stage flat: %v", err)
 	}
-	entry := m.Firmwares["rockchip-stock"]
-	if got := entry.Bundle.Path; got != "rockchip-stock__deploy-bundle.tar.gz" {
+	entry := m.Firmwares["mini-rockchip-stock"]
+	if got := entry.Bundle.Path; got != "mini-rockchip-stock__deploy-bundle.tar.gz" {
 		t.Fatalf("bundle path = %q", got)
 	}
-	if len(entry.Apps) != 1 || entry.Apps[0].Path != "rockchip-stock__org.capsulad.simon-0.1.0.tar.gz" {
+	if len(entry.Apps) != 1 || entry.Apps[0].Path != "mini-rockchip-stock__org.capsulad.simon-0.1.0.tar.gz" {
 		t.Fatalf("apps = %+v", entry.Apps)
 	}
 	for _, name := range []string{
-		"rockchip-stock__deploy-bundle.tar.gz",
-		"rockchip-stock__org.capsulad.simon-0.1.0.tar.gz",
+		"mini-rockchip-stock__deploy-bundle.tar.gz",
+		"mini-rockchip-stock__org.capsulad.simon-0.1.0.tar.gz",
 	} {
 		if err := CheckRelativePath(name); err != nil {
 			t.Fatalf("%s: %v", name, err)
@@ -307,7 +307,7 @@ func TestStageReleaseFlatAssets(t *testing.T) {
 			t.Fatalf("%s missing: %v", name, err)
 		}
 	}
-	if _, err := os.Stat(filepath.Join(out, "rockchip-stock")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(out, "mini-rockchip-stock")); !os.IsNotExist(err) {
 		t.Fatalf("flat stage created a directory: %v", err)
 	}
 	if _, err := LoadFile(filepath.Join(out, ManifestFile)); err != nil {
@@ -322,7 +322,7 @@ func TestStageAppsFlatAndSharedGNU(t *testing.T) {
 
 	m, err := StageApps(StageAppsOptions{
 		Out: out, Version: "apps-2026.11.23", Core: "0.5.0",
-		Platform: "rockchip-stock", Libc: "gnu", Apps: []string{app}, Flat: true,
+		Platform: "mini-rockchip-stock", Libc: "gnu", Apps: []string{app}, Flat: true,
 	})
 	if err != nil {
 		t.Fatalf("StageApps rockchip: %v", err)
@@ -330,7 +330,7 @@ func TestStageAppsFlatAndSharedGNU(t *testing.T) {
 	if m.Core != "0.5.0" || m.Version != "apps-2026.11.23" {
 		t.Fatalf("manifest = %+v", m)
 	}
-	entry := m.Firmwares["rockchip-stock"]
+	entry := m.Firmwares["mini-rockchip-stock"]
 	if len(entry.Apps) != 1 || entry.Apps[0].Path != "gnu__org.capsulad.simon-0.1.0.tar.gz" {
 		t.Fatalf("apps = %+v", entry.Apps)
 	}
@@ -341,9 +341,9 @@ func TestStageAppsFlatAndSharedGNU(t *testing.T) {
 	// The second gnu stock platform references the same asset.
 	if _, err := StageApps(StageAppsOptions{
 		Out: out, Version: "apps-2026.11.23", Core: "0.5.0",
-		Platform: "amlogic-stock", Libc: "gnu", Apps: []string{app}, Flat: true,
+		Platform: "mini-amlogic-stock", Libc: "gnu", Apps: []string{app}, Flat: true,
 	}); err != nil {
-		t.Fatalf("StageApps amlogic-stock: %v", err)
+		t.Fatalf("StageApps mini-amlogic-stock: %v", err)
 	}
 	m, err = LoadAppsFile(filepath.Join(out, AppsFile))
 	if err != nil {
@@ -352,12 +352,12 @@ func TestStageAppsFlatAndSharedGNU(t *testing.T) {
 	if len(m.Firmwares) != 2 {
 		t.Fatalf("firmwares = %+v", m.Firmwares)
 	}
-	for _, platform := range []string{"rockchip-stock", "amlogic-stock"} {
+	for _, platform := range []string{"mini-rockchip-stock", "mini-amlogic-stock"} {
 		if got := m.Firmwares[platform].Apps[0].Path; got != "gnu__org.capsulad.simon-0.1.0.tar.gz" {
 			t.Fatalf("%s path = %q", platform, got)
 		}
 	}
-	if _, err := os.Stat(filepath.Join(out, "rockchip-stock")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(out, "mini-rockchip-stock")); !os.IsNotExist(err) {
 		t.Fatalf("flat stage created a directory: %v", err)
 	}
 }
@@ -371,7 +371,7 @@ func TestStageExtractsPackageMetadata(t *testing.T) {
 	app := filepath.Join(out, filepath.FromSlash(appRel.Path))
 
 	if _, err := Stage(StageOptions{
-		Out: out, Version: "1.0.0", Platform: "rockchip-stock",
+		Out: out, Version: "1.0.0", Platform: "mini-rockchip-stock",
 		Bundle: bundle, Apps: []string{app},
 	}); err != nil {
 		t.Fatalf("Stage: %v", err)
@@ -393,7 +393,7 @@ func TestStageExtractsPackageMetadata(t *testing.T) {
 		"org.capsulad.radio", "Internet Radio", "Play internet radio stations.")
 	radio := filepath.Join(out, filepath.FromSlash(radioRel.Path))
 	if _, err := StageApps(StageAppsOptions{
-		Out: out, Version: "apps-1", Platform: "amlogic-stock", Libc: "gnu",
+		Out: out, Version: "apps-1", Platform: "mini-amlogic-stock", Libc: "gnu",
 		Apps: []string{radio}, Flat: true,
 	}); err != nil {
 		t.Fatalf("StageApps: %v", err)
@@ -479,7 +479,7 @@ func TestDefaultBaseURL(t *testing.T) {
 }
 
 func TestFetchAppsManifest(t *testing.T) {
-	payload := []byte(`{"schema":1,"version":"apps-1","firmwares":{"rockchip-stock":{"apps":[]}}}`)
+	payload := []byte(`{"schema":1,"version":"apps-1","firmwares":{"mini-rockchip-stock":{"apps":[]}}}`)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/apps.json" {
 			t.Errorf("path = %q, want /apps.json", r.URL.Path)
@@ -494,7 +494,7 @@ func TestFetchAppsManifest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if m.Version != "apps-1" || len(m.Firmwares["rockchip-stock"].Apps) != 0 {
+	if m.Version != "apps-1" || len(m.Firmwares["mini-rockchip-stock"].Apps) != 0 {
 		t.Fatalf("manifest = %+v", m)
 	}
 }
@@ -510,7 +510,7 @@ func TestCombinedProviderUsesAppChannel(t *testing.T) {
 	apps := NewLocalAppsProvider(out, &AppsManifest{
 		Schema: Schema, Version: "apps-2026.11.23",
 		Firmwares: map[string]AppPlatform{
-			"rockchip-stock": {Apps: []App{{
+			"mini-rockchip-stock": {Apps: []App{{
 				ID: "org.capsulad.simon", Version: "0.1.0",
 				Path: rel.Path, Size: rel.Size, SHA256: rel.SHA256,
 			}}},
@@ -520,11 +520,11 @@ func TestCombinedProviderUsesAppChannel(t *testing.T) {
 	if combined.Version() != "0.5.0" {
 		t.Fatalf("version = %q", combined.Version())
 	}
-	got, err := combined.App(context.Background(), "rockchip-stock", "org.capsulad.simon")
+	got, err := combined.App(context.Background(), "mini-rockchip-stock", "org.capsulad.simon")
 	if err != nil || got.Path != path {
 		t.Fatalf("app = %+v, %v", got, err)
 	}
-	refs, err := combined.Apps("rockchip-stock")
+	refs, err := combined.Apps("mini-rockchip-stock")
 	if err != nil || len(refs) != 1 || refs[0].ID != "org.capsulad.simon" {
 		t.Fatalf("apps = %+v, %v", refs, err)
 	}
@@ -532,19 +532,19 @@ func TestCombinedProviderUsesAppChannel(t *testing.T) {
 
 func TestManifestRejectsTrailingAndOversizedArtifacts(t *testing.T) {
 	sum := hex.EncodeToString(make([]byte, 32))
-	base := `{"schema":1,"version":"1","firmwares":{"rockchip-stock":{"bundle":{"path":"b.tar.gz","size":1,"sha256":"` + sum + `"},"apps":[]}}}`
+	base := `{"schema":1,"version":"1","firmwares":{"mini-rockchip-stock":{"bundle":{"path":"b.tar.gz","size":1,"sha256":"` + sum + `"},"apps":[]}}}`
 	if _, err := Load([]byte(base)); err != nil {
 		t.Fatalf("base manifest: %v", err)
 	}
 	if _, err := Load([]byte(base + " garbage")); err == nil {
 		t.Fatal("expected trailing JSON to be refused")
 	}
-	bigBundle := `{"schema":1,"version":"1","firmwares":{"rockchip-stock":{"bundle":{"path":"b.tar.gz","size":` +
+	bigBundle := `{"schema":1,"version":"1","firmwares":{"mini-rockchip-stock":{"bundle":{"path":"b.tar.gz","size":` +
 		fmt.Sprint(BundleMaxBytes+1) + `,"sha256":"` + sum + `"},"apps":[]}}}`
 	if _, err := Load([]byte(bigBundle)); err == nil {
 		t.Fatal("expected an oversized bundle to be refused")
 	}
-	bigApp := `{"schema":1,"version":"1","firmwares":{"rockchip-stock":{"bundle":{"path":"b.tar.gz","size":1,"sha256":"` + sum +
+	bigApp := `{"schema":1,"version":"1","firmwares":{"mini-rockchip-stock":{"bundle":{"path":"b.tar.gz","size":1,"sha256":"` + sum +
 		`"},"apps":[{"id":"x","version":"1","path":"x.tar.gz","size":` + fmt.Sprint(AppMaxBytes+1) + `,"sha256":"` + sum + `"}]}}}`
 	if _, err := Load([]byte(bigApp)); err == nil {
 		t.Fatal("expected an oversized app to be refused")

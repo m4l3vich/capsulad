@@ -18,7 +18,7 @@ func main() {
 	out := flag.String("out", "", "release tree root (apps.json and app archives live here)")
 	version := flag.String("version", "", "app-channel version written to apps.json")
 	core := flag.String("core", "", "core version these apps were built against (optional)")
-	platform := flag.String("platform", "", "rockchip-stock, amlogic-stock or amlogic-alpine")
+	platform := flag.String("platform", "", "mini-rockchip-stock, fat-rockchip-stock, mini-amlogic-stock or mini-amlogic-alpine")
 	libc := flag.String("libc", "", "gnu or musl; selects the flat asset prefix")
 	apps := flag.String("apps", "", "comma-separated app .tar.gz files for this platform")
 	flat := flag.Bool("flat", false, "write GitHub-release assets with a libc__ filename prefix")

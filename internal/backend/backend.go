@@ -20,7 +20,7 @@ type Platform string
 const (
 	PlatformSimulator       Platform = "simulator"
 	PlatformRockchipStock   Platform = "CAPSULA_MINI_ROCKCHIP_STOCK"
-	PlatformFatCapsulaStock Platform = "FAT_CAPSULA_STOCK"
+	PlatformFatCapsulaStock Platform = "FAT_ROCKCHIP_STOCK"
 	// The Amlogic A113X board family shares one wire platform per userland:
 	// the jailbroken stock Buildroot image and Alpine Linux.
 	PlatformAmlogicStock  Platform = "CAPSULA_MINI_AMLOGIC_STOCK"

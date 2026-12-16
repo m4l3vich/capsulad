@@ -108,10 +108,10 @@ jobs:
           VERSION: ${{ needs.meta.outputs.version }}
         run: |
           set -euo pipefail
-          tools/release.sh core --libc gnu --platform rockchip-stock --out dist --version "$VERSION"
-          tools/release.sh core --libc gnu --platform fat-capsula-stock --out dist --version "$VERSION"
-          tools/release.sh core --libc gnu --platform amlogic-stock --out dist --version "$VERSION"
-          tools/release.sh core --libc musl --platform amlogic-alpine --out dist --version "$VERSION"
+          tools/release.sh core --libc gnu --platform mini-rockchip-stock --out dist --version "$VERSION"
+          tools/release.sh core --libc gnu --platform fat-rockchip-stock --out dist --version "$VERSION"
+          tools/release.sh core --libc gnu --platform mini-amlogic-stock --out dist --version "$VERSION"
+          tools/release.sh core --libc musl --platform mini-amlogic-alpine --out dist --version "$VERSION"
           tools/release.sh installer --out dist --version "$VERSION"
           tools/release.sh checksums --out dist
       - name: Verify core release
@@ -121,7 +121,7 @@ jobs:
           set -euo pipefail
           jq -e --arg v "$VERSION" \
             '.schema == 1 and .version == $v and
-             (.firmwares | keys | sort) == ["amlogic-alpine","amlogic-stock","fat-capsula-stock","rockchip-stock"]' \
+             (.firmwares | keys | sort) == ["fat-rockchip-stock","mini-amlogic-alpine","mini-amlogic-stock","mini-rockchip-stock"]' \
             dist/release.json
           jq -e '[.firmwares[].apps | length == 0] | all' dist/release.json
           jq -r '.firmwares[].bundle.path' dist/release.json |

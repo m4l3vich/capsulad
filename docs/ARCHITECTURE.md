@@ -103,8 +103,8 @@ knowledge that is not a knob is shared through `internal/backend/linuxdev` and
 `internal/backend/syswatchdog`. A complete virtual backend (`-platform simulator`, neutral
 profile) implements the same contracts for development and tests.
 
-Platforms are selected with `-platform simulator|rockchip-stock|amlogic-stock|amlogic-alpine|fat-capsula-stock`
-(`rockchip` is an alias for `rockchip-stock`). The Amlogic stock clock panel's vendor ABI is
+Platforms are selected with `-platform simulator|mini-rockchip-stock|fat-rockchip-stock|mini-amlogic-stock|mini-amlogic-alpine|fat-rockchip-stock`
+(`rockchip` is an alias for `mini-rockchip-stock`). The Amlogic stock clock panel's vendor ABI is
 unrecovered and is reported `UNVERIFIED` rather than guessed. Fat Capsula has no Alpine path,
 segment display or known software-controlled microphone GPIO gate. Its mappings follow
 Capsule-14 operator observations and are assumed but unverified on hardware-matched Capsule-15.

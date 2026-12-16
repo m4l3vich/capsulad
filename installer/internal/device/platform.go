@@ -7,10 +7,10 @@ import "fmt"
 type Platform string
 
 const (
-	PlatformRockchipStock   Platform = "rockchip-stock"
-	PlatformAmlogicStock    Platform = "amlogic-stock"
-	PlatformAmlogicAlpine   Platform = "amlogic-alpine"
-	PlatformFatCapsulaStock Platform = "fat-capsula-stock"
+	PlatformRockchipStock   Platform = "mini-rockchip-stock"
+	PlatformAmlogicStock    Platform = "mini-amlogic-stock"
+	PlatformAmlogicAlpine   Platform = "mini-amlogic-alpine"
+	PlatformFatCapsulaStock Platform = "fat-rockchip-stock"
 )
 
 // Product is the enclosure selected by the user before firmware discovery.

@@ -492,7 +492,7 @@ func TestDeployScriptRearmStartupCue(t *testing.T) {
 		"tail -c \"$MAXLOG\" \"$LOG\"",
 		"rm -f \"$SCRIPT\" \"$CLI\" \"$BUNDLE\" \"$RELEASE\"",
 		"trap 'terminate 143' TERM",
-		"/tmp/capsulad-installer/capsulad-cli-abc123 -data-dir /data/capsdemo deploy /tmp/capsulad-installer/bundle-abc123.tar.gz -platform rockchip-stock -staging /run -timeout 180s -rearm-startup-cue > \"$LOG\" 2>&1 &",
+		"/tmp/capsulad-installer/capsulad-cli-abc123 -data-dir /data/capsdemo deploy /tmp/capsulad-installer/bundle-abc123.tar.gz -platform mini-rockchip-stock -staging /run -timeout 180s -rearm-startup-cue > \"$LOG\" 2>&1 &",
 		"printf 'exit=%s\\n' \"$1\" >> \"$LOG\"",
 		"/tmp/capsulad-installer/deploy-abc123.log",
 	} {

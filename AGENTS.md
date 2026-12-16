@@ -280,7 +280,7 @@ or equate extra animation with polish.
   file is on the data filesystem, otherwise as a gzip copy in staging after the target was
   removed, because `/data` cannot hold two 40 MiB daemons. A failed deployment restores what it
   replaced and restarts the previous stack.
-- On Rockchip stock, use the canonical `deploy/rockchip-stock/S99capsulad.sh` service and the
+- On Rockchip stock, use the canonical `deploy/mini-rockchip-stock/S99capsulad.sh` service and the
   normal health path. Do not revive a second boot service or manually kill the daemon or its
   watchdog feeder. Check storage headroom before staging. Native target compatibility is
   aarch64 glibc 2.33 or older, not musl; use the development manual's build recipe.
