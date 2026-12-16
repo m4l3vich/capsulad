@@ -100,7 +100,7 @@ indicator-priority guarantee. Use the separate observation mode for switch tests
 
 ```sh
 make hardwaretest
-capsulad-cli app install build/apps/org.capsulad.hardwaretest-0.1.0.tar.gz
+capsulad-cli app install build/apps/org.capsulad.hardwaretest-0.2.0.tar.gz
 capsulad-cli app start org.capsulad.hardwaretest
 ```
 

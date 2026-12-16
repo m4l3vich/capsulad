@@ -11,7 +11,7 @@ The app is supervised like any other package. It is not a system app and does
 not replace the daemon or its bundled providers.
 
 **Release prerequisite:** Rebuild and install both the capsulad core and its
-matching native SDK runtime before offering app version 0.4.0. The core must
+matching native SDK runtime before offering app version 0.2.0. The core must
 provide the `system.ring.assistant.*` presentation presets,
 `AssistantService.ControlSpeaker`, quiet captures, and default-assistant
 microphone admission. The native runtime must carry the matching quiet-capture
@@ -26,7 +26,7 @@ capture.
 1. Install the matching core and native runtime above, then install and select
    the package as the speaker's voice assistant:
    ```sh
-   capsulad-cli app install org.capsulad.opencapsula-0.4.0.tar.gz
+   capsulad-cli app install org.capsulad.opencapsula-0.2.0.tar.gz
    capsulad-cli app start org.capsulad.opencapsula
    ```
    The Web UI's application page and the assistant selection use the same

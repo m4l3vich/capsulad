@@ -168,7 +168,6 @@ type catalog struct {
 	statusKeptPassEncodedInvalid string
 	statusKeptPassEncodedTooLong string
 	statusKeptPassLineBreak      string
-	logMigrationUnavailable      string
 
 	// Wi-Fi.
 	wifiHeading              string
@@ -511,7 +510,6 @@ var enCatalog = catalog{
 	statusKeptPassEncodedInvalid: "That is not canonical padded standard Base64. Encode the exact password bytes and paste the result without spaces.",
 	statusKeptPassEncodedTooLong: "The decoded password is %d bytes; the released limit is %d bytes.",
 	statusKeptPassLineBreak:      "A line break needs encoded mode: press ctrl+e and enter canonical padded Base64.",
-	logMigrationUnavailable:      "the target release does not carry the credential migration commands; the existing v1.0.0 password is preserved and still works",
 
 	wifiHeading:              "Wi-Fi",
 	wifiStateLabel:           "State",
@@ -852,7 +850,6 @@ var ruCatalog = catalog{
 	statusKeptPassEncodedInvalid: "Это не канонический Base64 с выравниванием. Закодируйте точные байты пароля и вставьте результат без пробелов.",
 	statusKeptPassEncodedTooLong: "Декодированный пароль занимает %d байт; предел выпущенной версии — %d байт.",
 	statusKeptPassLineBreak:      "Для перевода строки нужен режим кодирования: нажмите ctrl+e и введите канонический Base64 с выравниванием.",
-	logMigrationUnavailable:      "целевой релиз не содержит команд миграции учётных данных; существующий пароль v1.0.0 сохранён и продолжает работать",
 
 	wifiHeading:              "Wi-Fi",
 	wifiStateLabel:           "Состояние",

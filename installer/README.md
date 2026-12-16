@@ -412,9 +412,7 @@ with the release manifest's `version`; it does not inspect the credential file.
   accepts canonical padded standard Base64 of the exact password bytes
   (including CR, LF, NUL, tabs and invalid UTF-8), decodes it once, and sends
   it with the explicit `-password-stdin-base64` flag. Ordinary input is never
-  decoded. If the CLI does not advertise that flag, an exceptional password
-  fails before any credential command runs instead of being sent lossily.
-  Then the deployment runs with no credential change. Only after the deployer
+  decoded. Then the deployment runs with no credential change. Only after the deployer
   exits 0 and the Web UI health check passes does the installer run the
   installed CLI's `auth migrate-password` with the same framing. The plaintext
   travels on stdin and is never placed in argv, the log, or a rendered screen.
@@ -426,8 +424,8 @@ with the release manifest's `version`; it does not inspect the credential file.
   the encoded frame at 1368 characters and the decoded value at the released
   1024-byte ceiling; transport CRLF or a missing final newline is normalised
   without touching payload bytes.
-- **No migration-only fast path remains.** Every attempt runs the supported
-  deployment. The installer never infers acceptance from the
+- **No migration-only path.** Every attempt runs the supported deployment.
+  The installer never infers acceptance from the
   `capsulad-cli version` output, the additive `password scheme: argon2id` line,
   or `/healthz`: the deployer installs the target CLI and starts its listener
   before it accepts the deployment and drops rollback state. A retry after any
@@ -450,9 +448,6 @@ with the release manifest's `version`; it does not inspect the credential file.
 - **Post-deploy commands use the installed CLI.** After a deployment, Wi-Fi,
   app, certificate and credential commands use `<data-dir>/capsulad-cli`, not
   the attempt-specific staging copy, which is cleaned after release.
-- **A target release without the two credential commands** is not migrated.
-  The installer logs that the existing v1.0.0 credential is preserved; the new
-  daemon keeps verifying it, and the installer never resets the password.
 - **Stock root relocation**: verification uses the reviewed root
   (`/data/capsdemo` or the canonical path); the post-health migration uses the
   installed, relocated CLI and canonical `-data-dir`.
@@ -509,8 +504,8 @@ and app archives named by libc. Both gnu stock platforms share the gnu assets:
 apps.json
 apps-<version>.json
 apps-meta.json
-gnu__org.capsulad.simon-1.1.0.tar.gz
-musl__org.capsulad.simon-1.1.0.tar.gz
+gnu__org.capsulad.simon-1.2.0.tar.gz
+musl__org.capsulad.simon-1.2.0.tar.gz
 ```
 
 `apps.json` schema 1:
@@ -526,8 +521,8 @@ musl__org.capsulad.simon-1.1.0.tar.gz
       "apps": [
         {
           "id": "org.capsulad.simon",
-          "version": "1.1.0",
-          "path": "gnu__org.capsulad.simon-1.1.0.tar.gz",
+          "version": "1.2.0",
+          "path": "gnu__org.capsulad.simon-1.2.0.tar.gz",
           "size": 123456,
           "sha256": "<64 lowercase hex characters>"
         }
@@ -593,7 +588,7 @@ go run ./cmd/stage-release -flat \
 go run ./cmd/stage-apps -flat \
   -out ../dist -version 2026.11.23.1 -core 0.5.0 \
   -platform rockchip-stock -libc gnu \
-  -apps ../build/gnu/release/apps/org.capsulad.simon-1.1.0.tar.gz,...
+  -apps ../build/gnu/release/apps/org.capsulad.simon-1.2.0.tar.gz,...
 ```
 
 Build the core bundle with the device CLI included when staging a release the
@@ -759,16 +754,17 @@ go vet ./...
 deploy, auth, pinned health check, Wi-Fi, ordered app install, Marusia
 migration) and the failure paths (deploy exit ≠ 0, auth failure, missing
 artifact, unconfirmed deploy, token handling). `TestLegacyUpgrade*`,
-`TestRecoverPlan*`, `TestEvaluateCredentialMigration`,
-`TestSetPasswordInstalledUsesCanonicalDataDir`,
+`TestEvaluateCredentialMigration`,
 `TestLegacyStockUpgradeMigratesCanonicalCredential`,
-`TestAdoptInstalledCLIAfterStagingIsGone`,
-`TestRetainedPassword*`, `TestBase64RetainedPassword*`,
-`TestOlderBundleWithoutRearm*`, `TestRecoveryRequiresHealthBeforeCredentialWrite` and
-`TestRecoveryMigratesOnlyAfterHealth` cover SemVer precedence, staged
+`TestRetainedPassword*`, `TestOlderBundleWithoutRearm*`,
+`TestDeployHoldsLockThroughCredentialFinalization`,
+`TestPreflightDoesNotPersistAcrossDeploys`,
+`TestHealthyInstalledTargetWithoutAcceptedDeployRedeploys` and
+`TestFakeFlowNegotiatesDisposableRemoteArchive` cover SemVer precedence, staged
 verification, health-gated recovery, post-health migration, installed-CLI
-adoption, the 1024-byte retained password and stock relocation. Tests use fake devices and in-process TLS
-servers; no real device or external network is needed.
+adoption, the 1024-byte retained password and stock relocation. Tests use fake
+devices and in-process TLS servers; no real device or external network is
+needed.
 
 On macOS the test suite needs cgo enabled (the default). Go 1.22's internal
 linker omits `LC_UUID` from the test binary on current macOS, so

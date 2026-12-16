@@ -44,7 +44,7 @@ const (
 
 // agentVersion is the build identity sent as agent_version. It is a build
 // constant, not a protocol version.
-const agentVersion = "0.4.0"
+const agentVersion = "0.2.0"
 
 // Assistant is the process-wide state. One instance serves one supervised run.
 type Assistant struct {

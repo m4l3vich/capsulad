@@ -412,9 +412,8 @@ type BeforeLaunch func(context.Context) error
 // DeployPreflight runs after the bundle, device CLI and deploy script are
 // pushed and executable, but before any credential or deployment change. It is
 // operation-scoped: it lives only for one Deploy call so a secret it captures
-// cannot remain attached to the Installer. The boolean reports whether the
-// staged CLI supports credential migration.
-type DeployPreflight func(context.Context) (migrationSupported bool, err error)
+// cannot remain attached to the Installer.
+type DeployPreflight func(context.Context) error
 
 // DeployResult is what the detached deployer reported.
 type DeployResult struct {
@@ -428,9 +427,6 @@ type DeployResult struct {
 	Bundle             string
 	Unconfirmed        bool
 	CredentialsApplied bool
-	// MigrationSupported reports whether the staged CLI exposed the
-	// `auth verify-password` and `auth migrate-password` commands.
-	MigrationSupported bool
 }
 
 // DeployError carries the deploy log and whether the outcome is unknown.
@@ -509,7 +505,6 @@ func (i *Installer) deploy(ctx context.Context, beforeLaunch BeforeLaunch, prefl
 		defer cancel()
 		_ = i.cleanupAttempt(cleanupCtx)
 	}()
-	migrationSupported := false
 	bundle, err := i.Provider.Bundle(ctx, string(i.Platform))
 	if err != nil {
 		return DeployResult{}, err
@@ -603,11 +598,9 @@ func (i *Installer) deploy(ctx context.Context, beforeLaunch BeforeLaunch, prefl
 	// For a v1.0.0 upgrade this checks the retained password with the staged
 	// CLI; a wrong password stops here with nothing written.
 	if preflight != nil {
-		supported, err := preflight(ctx)
-		if err != nil {
+		if err := preflight(ctx); err != nil {
 			return DeployResult{}, fmt.Errorf("pre-launch verification failed; nothing was changed: %w", err)
 		}
-		migrationSupported = supported
 	}
 
 	// The one-shot startup cue is rearmed by the deployer itself, after its
@@ -664,7 +657,6 @@ func (i *Installer) deploy(ctx context.Context, beforeLaunch BeforeLaunch, prefl
 			Launched:           false,
 			Unconfirmed:        true,
 			CredentialsApplied: credentialsApplied,
-			MigrationSupported: migrationSupported,
 		}, &DeployError{Exit: -1, Unconfirmed: true, CredentialsApplied: credentialsApplied}
 	}
 	if adb, ok := i.Dev.(*device.ADB); ok && adb.USB {
@@ -683,7 +675,6 @@ func (i *Installer) deploy(ctx context.Context, beforeLaunch BeforeLaunch, prefl
 		CLIPath:            i.CLI,
 		Bundle:             i.Plan.BundlePath,
 		CredentialsApplied: credentialsApplied,
-		MigrationSupported: migrationSupported,
 	}
 	if err != nil {
 		var derr *DeployError

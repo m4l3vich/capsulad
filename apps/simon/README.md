@@ -19,10 +19,10 @@ normal panel controls return.
 
 ```sh
 make capsulad-cli                 # host packager
-make simon                        # -> build/apps/org.capsulad.simon-1.1.0.tar.gz
+make simon                        # -> build/apps/org.capsulad.simon-1.2.0.tar.gz
 
 # with the daemon running, the CLI applies the package live:
-capsulad-cli app install build/apps/org.capsulad.simon-1.1.0.tar.gz
+capsulad-cli app install build/apps/org.capsulad.simon-1.2.0.tar.gz
 capsulad-cli app start org.capsulad.simon
 ```
 

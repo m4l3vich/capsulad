@@ -17,7 +17,7 @@ import (
 	"capsulad/installer/internal/release"
 )
 
-// stubDevice is a minimal in-process Device for the migration-only UI path.
+// stubDevice is a minimal in-process Device for the UI deployment path.
 type stubDevice struct {
 	mu        sync.Mutex
 	calls     []device.Command
@@ -102,7 +102,7 @@ func TestHealthyInstalledTargetWithoutAcceptedDeployRedeploys(t *testing.T) {
 	m.inst = inst
 	// A fresh session only sees the installed version and legacy scheme. HTTPS
 	// is already healthy, but that is not deployment acceptance.
-	m.migration = install.CredentialMigration{Needed: true, Recover: true, Configured: true}
+	m.migration = install.CredentialMigration{Needed: true, Configured: true}
 	m.authState = install.AuthState{Configured: true, Known: true}
 	m.passMode = passCustom
 	m.customPass.SetValue("replacement-Password-1234")

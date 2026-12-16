@@ -1360,8 +1360,9 @@ A plain Web login never rewrites a legacy record, and a record with an unrecogni
 left untouched. Run the
 migration only after the new daemon is deployed and healthy: before that commit the old record
 and binary still authenticate, while after it the migration is one-way and a downgrade requires
-setting a new password on the older binary. The installer can retry the migration directly; it
-does not need a redeploy.
+setting a new password on the older binary. The installer runs the full deployment again on a
+retry instead of a migration-only path; the existing credential stays usable until that
+succeeds.
 
 The `wifi` commands are the installer's station/provisioning surface. They call the local
 HTTPS administration API on `-web-url` (default `https://127.0.0.1:8443`, as bound by the

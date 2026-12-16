@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/pem"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -46,8 +45,6 @@ type fakeDevice struct {
 	authScheme          string
 	verifyExit          int
 	migrateExit         int
-	noMigrateCLI        bool
-	noBase64CLI         bool
 	noRearmCue          bool
 	startupSoundMissing bool
 	certPresent         bool
@@ -274,14 +271,7 @@ func (f *fakeDevice) cli(cmd device.Command) (device.Result, error) {
 		return device.Result{Stdout: []byte("capsulad-cli " + f.installedVer + " (sdk 1.0)\n")}, nil
 	}
 	if len(args) == 2 && args[1] == "-h" {
-		if f.noMigrateCLI {
-			return device.Result{Stderr: []byte("usage: capsulad-cli auth <init|set-password|key|status>\n")}, nil
-		}
-		help := "usage: capsulad-cli auth verify-password -password-stdin\n       capsulad-cli auth migrate-password -password-stdin\n"
-		if !f.noBase64CLI {
-			help += "       -password-stdin-base64\n"
-		}
-		return device.Result{Stderr: []byte(help)}, nil
+		return device.Result{Stderr: []byte("usage: capsulad-cli auth verify-password -password-stdin\n       capsulad-cli auth migrate-password -password-stdin\n       -password-stdin-base64\n")}, nil
 	}
 	if len(args) == 3 && args[1] == "deploy" && args[2] == "-h" {
 		help := "  -migrate-capsdemo\n    migrate a reviewed stock /data/capsdemo installation and restore its original S99btctl.sh\n"
@@ -320,24 +310,8 @@ func (f *fakeDevice) cli(cmd device.Command) (device.Result, error) {
 			out += "password scheme: " + f.authScheme + "\n"
 		}
 		return device.Result{Stdout: []byte(out)}, nil
-	case has("verify-password") && has("-h"):
-		if f.noMigrateCLI {
-			return device.Result{ExitCode: 1, Stderr: []byte("unknown auth command\n")}, nil
-		}
-		help := "  -password-stdin\n    read the password from stdin\n"
-		if !f.noBase64CLI {
-			help += "  -password-stdin-base64\n    read one base64 line\n"
-		}
-		return device.Result{Stdout: []byte(help)}, nil
-	case has("migrate-password") && has("-h"):
-		if f.noMigrateCLI {
-			return device.Result{ExitCode: 1, Stderr: []byte("unknown auth command\n")}, nil
-		}
-		help := "  -password-stdin\n    read the password from stdin\n"
-		if !f.noBase64CLI {
-			help += "  -password-stdin-base64\n    read one base64 line\n"
-		}
-		return device.Result{Stdout: []byte(help)}, nil
+	case has("verify-password") && has("-h"), has("migrate-password") && has("-h"):
+		return device.Result{Stdout: []byte("  -password-stdin\n    read the password from stdin\n  -password-stdin-base64\n    read one base64 line\n")}, nil
 	case has("auth") && has("verify-password"):
 		return device.Result{ExitCode: f.verifyExit, Stderr: []byte("verification failed")}, nil
 	case has("auth") && has("migrate-password"):
@@ -807,8 +781,8 @@ func TestStartupSoundUsesTheInstalledCLI(t *testing.T) {
 	fx := newFlowFixture(t, true)
 	for snapshot, want := range map[string]bool{
 		`{"values":{"startup_sound_enabled":true}}`: true,
-		`{"values":{}}`:                             false,
-		``:                                          false,
+		`{"values":{}}`: false,
+		``:              false,
 	} {
 		fx.dev.settingsJSON = snapshot
 		if got := fx.inst.StartupSoundEnabled(context.Background()); got != want {
@@ -1500,29 +1474,6 @@ func TestRetainedPasswordExceptionalBytesUseBase64Stdin(t *testing.T) {
 		if err != nil || string(decoded) != password {
 			t.Fatalf("%s decoded bytes differ from the retained password", sub)
 		}
-	}
-}
-
-func TestBase64RetainedPasswordRequiresCapability(t *testing.T) {
-	fx := newFlowFixture(t, true)
-	fx.dev.noBase64CLI = true
-	ctx := context.Background()
-	password := "ordinary\rexceptional\x00bytes"
-	if err := fx.inst.VerifyRetainedPassword(ctx, fx.inst.Plan.CLIPath, password); !errors.Is(err, ErrBase64PasswordUnsupported) {
-		t.Fatalf("verify error = %v, want ErrBase64PasswordUnsupported", err)
-	}
-	if findCall(fx.dev.calls, func(c recordedCall) bool {
-		return cliHas(c, "auth", "verify-password") && !cliHas(c, "auth", "verify-password", "-h")
-	}) != nil {
-		t.Fatal("an unsupported base64 target must not receive the password")
-	}
-	if err := fx.inst.MigrateRetainedPassword(ctx, password); !errors.Is(err, ErrCredentialMigration) {
-		t.Fatalf("migrate error = %v, want ErrCredentialMigration", err)
-	}
-	if findCall(fx.dev.calls, func(c recordedCall) bool {
-		return cliHas(c, "auth", "migrate-password") && !cliHas(c, "auth", "migrate-password", "-h")
-	}) != nil {
-		t.Fatal("an unsupported base64 target must not receive the password on migration")
 	}
 }
 

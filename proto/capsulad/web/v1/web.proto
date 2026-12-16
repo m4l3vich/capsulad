@@ -699,10 +699,6 @@ message Command {
     FalseDetection false_detection = 16;
     DeleteWakeword delete_wakeword = 17;
   }
-  // Removed: provenance is checked once at install and shown from the
-  // persisted record. There is no manual verification command.
-  reserved 18;
-  reserved "verify_provenance";
 }
 
 // DeleteWakeword removes one trained word from the device.
@@ -1000,9 +996,6 @@ message Result {
     Empty revoked = 13;
     WifiResult wifi = 14;
   }
-  // Removed with the manual verification command.
-  reserved 15;
-  reserved "provenance_checked";
 }
 
 message Empty {}

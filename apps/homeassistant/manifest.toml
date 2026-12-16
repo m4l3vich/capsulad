@@ -1,6 +1,6 @@
 id = "org.capsulad.homeassistant"
 name = "Home Assistant integration"
-version = "0.1.0"
+version = "0.1.1"
 description = "Publishes the speaker's hardware and state to Home Assistant through MQTT discovery and applies Home Assistant's commands to the ring, the segment display and the Bluetooth source."
 background = true
 start_on_boot = true

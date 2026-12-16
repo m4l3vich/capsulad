@@ -184,7 +184,7 @@ bus (`proto/homeassistant.proto`):
 ```sh
 sh apps/homeassistant/build.sh                 # host build + package
 GOOS=linux GOARCH=arm64 CC=aarch64-linux-gnu-gcc sh apps/homeassistant/build.sh
-capsulad-cli app install build/apps/org.capsulad.homeassistant-0.1.0.tar.gz
+capsulad-cli app install build/apps/org.capsulad.homeassistant-0.1.1.tar.gz
 capsulad-cli app start org.capsulad.homeassistant
 capsulad-cli logs -app org.capsulad.homeassistant -n 100
 ```

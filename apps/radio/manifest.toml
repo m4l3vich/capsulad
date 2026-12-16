@@ -1,6 +1,6 @@
 id = "org.capsulad.radio"
 name = "Internet Radio"
-version = "0.2.0"
+version = "0.2.1"
 description = "Internet radio player: keeps a station list, fetches and decodes one MP3 stream in-process through the shared capsulad network stack, plays it through the framework speaker and serves the standard media contract. See README.md."
 # A launch starts a run when none is live; the app exits itself when idle, after
 # a held pause and after a terminal error is shown, so it is not started at boot

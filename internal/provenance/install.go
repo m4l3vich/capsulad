@@ -426,7 +426,6 @@ func installDSSEEnvelopeShaped(data json.RawMessage) bool {
 	}
 	var statement struct {
 		Type          string `json:"_type"`
-		LegacyType    string `json:"type"`
 		PredicateType string `json:"predicateType"`
 		Subject       []struct {
 			Name   string            `json:"name"`
@@ -436,11 +435,7 @@ func installDSSEEnvelopeShaped(data json.RawMessage) bool {
 	if json.Unmarshal(payload, &statement) != nil {
 		return false
 	}
-	statementType := statement.Type
-	if statementType == "" {
-		statementType = statement.LegacyType
-	}
-	if !strings.HasPrefix(statementType, "https://in-toto.io/Statement/") ||
+	if !strings.HasPrefix(statement.Type, "https://in-toto.io/Statement/") ||
 		!strings.HasPrefix(statement.PredicateType, "https://slsa.dev/provenance/") ||
 		len(statement.Subject) == 0 {
 		return false

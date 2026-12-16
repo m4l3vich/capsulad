@@ -11,7 +11,7 @@ fresh random colour on every activation.
 | App ID | `org.capsulad.soundboard` |
 | Runtime | `quickjs` |
 | Needs | speaker, partial touch capture (centre and built-in swipes); an optional four-digit segment display and RGB ring |
-| Host API | `capsulad.readAssetFile`, `capsulad.openPlayback`, `Call.writePCM` (the rebuilt QuickJS host) |
+| Host API | `capsulad.readAssetFile`, `capsulad.assetRevision`, `capsulad.openPlayback`, `Call.writePCM` (the rebuilt QuickJS host) |
 | Package | `manifest.toml`, `main.js`, this guide, `ui/settings.html` |
 
 ## Sounds
@@ -86,10 +86,12 @@ capsulad-cli app install build/apps/org.capsulad.soundboard-0.1.1.tar.gz
 capsulad-cli app start org.capsulad.soundboard
 ```
 
-The target needs the QuickJS host rebuilt with `capsulad.readAssetFile`. A host
-without it logs an explicit unsupported line and stops before opening a capture.
-The app also needs `Call.tryRecv`, which has been part of the host since Simon
-Says.
+The target needs the QuickJS host rebuilt with `capsulad.readAssetFile`,
+`capsulad.assetRevision` and `capsulad.openPlayback`. A host without
+`readAssetFile` logs an explicit unsupported line and stops before opening a
+capture; a host without `assetRevision` or `openPlayback` cannot load or play
+sounds. The app also needs `Call.tryRecv`, which has been part of the host since
+Simon Says.
 
 ```sh
 node --test apps/soundboard/test/*.test.mjs

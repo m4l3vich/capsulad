@@ -513,7 +513,8 @@ verified caller/source repository, which can differ from a reusable signer's rep
 A `verified` response reports `PROVENANCE_VERIFIED`; a
 `not_found` response reports `PROVENANCE_NOT_PROVIDED`; `PROVENANCE_VERIFICATION_FAILED` means an
 attestation was found and rejected, the declared subject is not the native entrypoint, or a
-declared bundle is missing, unreadable or not Sigstore-shaped. An unavailable verifier, a timeout,
+declared bundle is missing, unreadable or not Sigstore-shaped. Use `_type` for the in-toto
+statement schema; `type` does not count as attached evidence. An unavailable verifier, a timeout,
 an invalid response or an unreadable first-party archive reports
 `PROVENANCE_UNVERIFIED`. Neither status is an error, and neither changes install, launch or
 service access. See [ONLINE_PROVENANCE.md](../ONLINE_PROVENANCE.md).

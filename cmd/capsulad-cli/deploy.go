@@ -106,15 +106,7 @@ var deployProfiles = map[string]profile.Profile{
 // selectDeployProfile points the package-level deployment contract at one
 // target. It is called once per deployment from runDeploy, so a process that
 // deploys one bundle always works from one profile.
-// checkLiveBoard refuses a platform selection that contradicts the board the
-// CLI is running on. It only applies when the device-tree compatible file is
-// present (i.e. a live device); local/offline staging and host tests have no
-// such file and are left untouched.
-// checkLiveBoard refuses a platform selection that contradicts the board the
-// CLI is running on. It only applies when the device-tree compatible file is
-// present (i.e. a live device); local/offline staging and host tests have no
-// such file and are left untouched. An unreadable compatible file on a live
-// device fails closed.
+
 // liveDeployment reports whether this invocation targets a live device rather than
 // a local/offline fixture. Dry runs are never live; non-Linux hosts are never
 // live; canonical device paths or a non-"never" restart policy mark a live run.
@@ -149,8 +141,11 @@ func isCanonicalDataDir(path string) bool {
 	return false
 }
 
-// guardLiveBoard validates a live deployment's board. Offline/dry-run
-// invocations are accepted unchanged.
+// guardLiveBoard validates a live deployment's board. It only applies when the
+// device-tree compatible file is present (i.e. a live device); local/offline
+// staging and host tests have no such file and are left untouched. Offline and
+// dry-run invocations are accepted unchanged; an unreadable compatible file on
+// a live device fails closed.
 func guardLiveBoard(platform, initScript, dataDir, restart string, dryRun bool) error {
 	if !liveDeployment(platform, initScript, dataDir, restart, dryRun) {
 		return nil

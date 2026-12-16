@@ -65,37 +65,37 @@ func TestEvaluateCredentialMigration(t *testing.T) {
 		scheme     string
 		configured bool
 		needed     bool
-		recover    bool
 	}{
-		{"fresh install", "", false, "1.1.0", "", false, false, false},
-		{"same v1.0.0", "1.0.0", true, "1.0.0", "", true, false, false},
-		{"v1.0.0 upgrade without scheme", "1.0.0", true, "1.1.0", "", true, true, false},
-		{"v1.0.0 patch upgrade", "1.0.0", true, "1.0.1", "", true, true, false},
-		{"v1.0.0 upgrade already PBKDF2", "1.0.0", true, "1.1.0", SchemePBKDF2SHA256, true, false, false},
-		{"v1.0.0 to newer with scheme", "1.0.0", true, "1.1.0", SchemeArgon2id, true, true, false},
-		{"newer prerelease core is newer", "1.0.0", true, "1.1.0-rc.1", "", true, true, false},
-		{"v1.0.0 prerelease is not newer", "1.0.0", true, "1.0.0-rc.1", "", true, false, false},
-		{"equal precedence metadata is not newer", "1.0.0", true, "1.0.0+build.5", "", true, false, false},
-		{"git describe of v1.0.0 is not newer", "1.0.0", true, "1.0.0-3-gabc123", "", true, false, false},
-		{"older release is not newer", "1.0.0", true, "0.9.0", "", true, false, false},
-		{"malformed target is not guessed", "1.0.0", true, "banana", "", true, false, false},
-		{"interrupted upgrade recover", "1.1.0", true, "1.1.0", SchemeArgon2id, true, true, true},
-		{"recover across metadata", "1.1.0", true, "1.1.0+build.7", SchemeArgon2id, true, true, true},
-		{"next upgrade still legacy", "1.1.0", true, "1.2.0", SchemeArgon2id, true, true, false},
-		{"already current", "1.1.0", true, "1.1.0", SchemePBKDF2SHA256, true, false, false},
-		{"unknown local target", "1.0.0", true, "local", "", true, false, false},
-		{"unknown dev target", "1.0.0", true, "dev", "", true, false, false},
-		{"dev install not guessed", "0.1.0-dev", true, "1.1.0", "", true, false, false},
-		{"metadata installed is not released v1.0.0", "1.0.0+build", true, "1.1.0", "", true, false, false},
-		{"no configured credential", "1.0.0", true, "1.1.0", "", false, false, false},
+		{"fresh install", "", false, "1.1.0", "", false, false},
+		{"same v1.0.0", "1.0.0", true, "1.0.0", "", true, false},
+		{"v1.0.0 upgrade without scheme", "1.0.0", true, "1.1.0", "", true, true},
+		{"v1.0.0 patch upgrade", "1.0.0", true, "1.0.1", "", true, true},
+		{"v1.0.0 upgrade already PBKDF2", "1.0.0", true, "1.1.0", SchemePBKDF2SHA256, true, false},
+		{"v1.0.0 to newer with scheme", "1.0.0", true, "1.1.0", SchemeArgon2id, true, true},
+		{"newer prerelease core is newer", "1.0.0", true, "1.1.0-rc.1", "", true, true},
+		{"v1.0.0 prerelease is not newer", "1.0.0", true, "1.0.0-rc.1", "", true, false},
+		{"equal precedence metadata is not newer", "1.0.0", true, "1.0.0+build.5", "", true, false},
+		{"git describe of v1.0.0 is not newer", "1.0.0", true, "1.0.0-3-gabc123", "", true, false},
+		{"older release is not newer", "1.0.0", true, "0.9.0", "", true, false},
+		{"malformed target is not guessed", "1.0.0", true, "banana", "", true, false},
+		{"next upgrade still legacy", "1.1.0", true, "1.2.0", SchemeArgon2id, true, true},
+		{"already current", "1.1.0", true, "1.1.0", SchemePBKDF2SHA256, true, false},
+		{"unknown local target", "1.0.0", true, "local", "", true, false},
+		{"unknown dev target", "1.0.0", true, "dev", "", true, false},
+		{"dev install not guessed", "0.1.0-dev", true, "1.1.0", "", true, false},
+		{"metadata installed is not released v1.0.0", "1.0.0+build", true, "1.1.0", "", true, false},
+		{"no configured credential", "1.0.0", true, "1.1.0", "", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := EvaluateCredentialMigration(tc.installed, tc.known, tc.target, tc.scheme, tc.configured)
-			if got.Needed != tc.needed || got.Recover != tc.recover {
-				t.Fatalf("migration = %+v; want needed=%v recover=%v", got, tc.needed, tc.recover)
+			if got.Needed != tc.needed {
+				t.Fatalf("migration = %+v; want needed=%v", got, tc.needed)
 			}
 			if tc.target == LegacyPasswordRelease && tc.known && !got.TargetKnown {
 				t.Fatal("a v1.0.0 target must still be reported as a known version")
+			}
+			if got.TargetKnown && (got.TargetVersion == "" || got.InstalledKnown != tc.known) {
+				t.Fatalf("migration observations = %+v", got)
 			}
 		})
 	}
@@ -117,31 +117,17 @@ func TestLegacyUpgradeVerifiesThenMigrates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !mig.Needed || mig.Recover {
+	if !mig.Needed {
 		t.Fatalf("migration plan = %+v", mig)
 	}
 
-	preflight := func(ctx context.Context) (bool, error) {
+	preflight := func(ctx context.Context) error {
 		// Deploy assigns the attempt-specific pushed CLI before this runs.
-		ok, err := fx.inst.ProbePasswordMigrationCLI(ctx, fx.inst.CLI)
-		if err != nil {
-			return false, err
-		}
-		if !ok {
-			return false, errors.New("staged CLI has no migration commands")
-		}
-		if err := fx.inst.VerifyRetainedPassword(ctx, fx.inst.CLI, password); err != nil {
-			return false, err
-		}
-		return true, nil
+		return fx.inst.VerifyRetainedPassword(ctx, fx.inst.CLI, password)
 	}
 
-	dep, err := fx.inst.DeployWithPreflight(ctx, nil, preflight)
-	if err != nil {
+	if _, err := fx.inst.DeployWithPreflight(ctx, nil, preflight); err != nil {
 		t.Fatalf("deploy: %v", err)
-	}
-	if !dep.MigrationSupported {
-		t.Fatal("staged CLI migration support was not reported")
 	}
 	if fx.inst.CLI != filepath.Join("/data/capsulad", "capsulad-cli") {
 		t.Fatalf("deployment must adopt the installed CLI, got %q", fx.inst.CLI)
@@ -189,8 +175,8 @@ func TestLegacyUpgradeWrongPasswordStopsBeforeLaunch(t *testing.T) {
 	fx.dev.authStatus = "admin password set: true\n"
 	fx.dev.verifyExit = 1
 	ctx := context.Background()
-	preflight := func(ctx context.Context) (bool, error) {
-		return true, fx.inst.VerifyRetainedPassword(ctx, fx.inst.Plan.CLIPath, "wrong-password")
+	preflight := func(ctx context.Context) error {
+		return fx.inst.VerifyRetainedPassword(ctx, fx.inst.Plan.CLIPath, "wrong-password")
 	}
 	if _, err := fx.inst.DeployWithPreflight(ctx, nil, preflight); !errors.Is(err, ErrRetainedPasswordRejected) {
 		t.Fatalf("deploy error = %v; want a rejected password", err)
@@ -210,35 +196,6 @@ func TestLegacyUpgradeWrongPasswordStopsBeforeLaunch(t *testing.T) {
 		return c.Args[0] == "sh" && strings.Contains(c.Args[2], "capsulad-installer: clean deployment attempt")
 	}) == nil {
 		t.Fatal("a pre-launch failure did not clean its attempt artifacts")
-	}
-}
-
-func TestRecoverPlanAfterInterruptedMigration(t *testing.T) {
-	fx := newFlowFixture(t, true)
-	fx.release.Version = "1.1.0"
-	fx.dev.installedVer = "1.1.0"
-	fx.dev.authStatus = "admin password set: true\n"
-	fx.dev.authScheme = SchemeArgon2id
-	ctx := context.Background()
-	auth, err := fx.inst.AuthStatus(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	mig, err := fx.inst.ProbeCredentialMigration(ctx, auth)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !mig.Needed || !mig.Recover {
-		t.Fatalf("recovery plan = %+v", mig)
-	}
-	if err := fx.inst.MigrateRetainedPassword(ctx, "existing-Password-1234"); err != nil {
-		t.Fatalf("migrate: %v", err)
-	}
-	call := findCall(fx.dev.calls, func(c recordedCall) bool {
-		return cliHas(c, "auth", "migrate-password", "-password-stdin")
-	})
-	if call == nil || call.Args[0] != filepath.Join("/data/capsulad", "capsulad-cli") {
-		t.Fatalf("migrate call = %+v", call)
 	}
 }
 
@@ -316,46 +273,6 @@ func TestLegacyStockUpgradeMigratesCanonicalCredential(t *testing.T) {
 	joined := strings.Join(call.Args, " ")
 	if call.Args[0] != "/data/capsulad/capsulad-cli" || !strings.Contains(joined, "-data-dir /data/capsulad") || strings.Contains(joined, legacyStockDataDir) {
 		t.Fatalf("migration must use the relocated canonical data dir: %v", call.Args)
-	}
-}
-
-func TestUpgradeWithoutMigrationCLIPreservesLegacyCredential(t *testing.T) {
-	fx := newFlowFixture(t, true)
-	fx.release.Version = "1.1.0"
-	fx.dev.installedVer = "1.0.0"
-	fx.dev.authStatus = "admin password set: true\n"
-	fx.dev.noMigrateCLI = true
-	ctx := context.Background()
-	password := "existing-Password-1234"
-	preflight := func(ctx context.Context) (bool, error) {
-		ok, err := fx.inst.ProbePasswordMigrationCLI(ctx, fx.inst.Plan.CLIPath)
-		if err != nil {
-			return false, err
-		}
-		if !ok {
-			return false, nil
-		}
-		if err := fx.inst.VerifyRetainedPassword(ctx, fx.inst.Plan.CLIPath, password); err != nil {
-			return false, err
-		}
-		return true, nil
-	}
-	dep, err := fx.inst.DeployWithPreflight(ctx, nil, preflight)
-	if err != nil {
-		t.Fatalf("deploy: %v", err)
-	}
-	if dep.MigrationSupported {
-		t.Fatal("a target without the credential commands must not report migration support")
-	}
-	if findCall(fx.dev.calls, func(c recordedCall) bool {
-		return cliHas(c, "auth", "verify-password", "-password-stdin") ||
-			cliHas(c, "auth", "migrate-password", "-password-stdin") ||
-			cliHas(c, "auth", "set-password")
-	}) != nil {
-		t.Fatal("the legacy credential must be preserved without a password write")
-	}
-	if findCall(fx.dev.calls, func(c recordedCall) bool { return c.Args[0] == "start-stop-daemon" }) == nil {
-		t.Fatal("the deployment should still run")
 	}
 }
 
@@ -447,9 +364,9 @@ func TestPreflightDoesNotPersistAcrossDeploys(t *testing.T) {
 	fx.release.Version = "1.1.0"
 	fx.dev.installedVer = "1.0.0"
 	runs := 0
-	preflight := func(ctx context.Context) (bool, error) {
+	preflight := func(ctx context.Context) error {
 		runs++
-		return true, nil
+		return nil
 	}
 	ctx := context.Background()
 	if _, err := fx.inst.DeployWithPreflight(ctx, nil, preflight); err != nil {

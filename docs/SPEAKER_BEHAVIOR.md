@@ -126,7 +126,8 @@ feedback.
   A native executable package whose exact staged artifact has no actually readable attached
   `[github_attestation]` bundle and no successful externally verified official evidence requires
   an explicit confirmation in the Web UI and in the CLI; when the verifier is unreachable, no
-  external official evidence can be obtained, so such a native package takes this path. The warning is
+  external official evidence can be obtained, so such a native package takes this path.
+  An in-toto statement with `type` instead of `_type` does not suppress the warning. The warning is
   exactly:
 
   > This application is a binary executable without GitHub build attestations. Its source code

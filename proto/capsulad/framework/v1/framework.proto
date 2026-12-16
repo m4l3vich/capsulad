@@ -923,13 +923,7 @@ message BinaryProvenanceResult {
   uint64 verified_at_unix_ms = 9;
   bool trusted_root_current = 10;
 }
-message GetBinaryProvenanceRequest {
-  string app_id = 1;
-  // Removed: provenance is checked once at install and never refreshed through
-  // this read. The daemon answers from the persisted install record.
-  reserved 2;
-  reserved "refresh";
-}
+message GetBinaryProvenanceRequest { string app_id = 1; }
 
 message AppArgumentInfo {
   string name = 1;

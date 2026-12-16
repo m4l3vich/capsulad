@@ -388,8 +388,9 @@ successful externally verified official evidence. The warning is:
 artifact, not to the archive name, URL or version string. A script package never receives this
 warning merely because it has no provenance. A package that attaches evidence does not take the
 missing-evidence path; its attached evidence is evaluated instead. Only a bounded, successfully
-read Sigstore-shaped bundle counts as attached: a declaration alone or a missing or malformed
-bundle does not suppress the warning. An attached bundle that does not verify is recorded as
+read Sigstore-shaped bundle counts as attached. The in-toto statement must identify its
+schema with `_type`, not `type`. A declaration alone or a missing or malformed bundle does
+not suppress the warning. An attached bundle that does not verify is recorded as
 verification failed; it does not itself block installation and does not trigger the
 missing-evidence warning. When the verifier is unreachable, no external official evidence can be
 obtained.

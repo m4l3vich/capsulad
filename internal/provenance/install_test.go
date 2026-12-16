@@ -278,8 +278,8 @@ repository = "owner/repo"
 		{"payload is not base64", mutateBundle(t, realBundle, func(bundle map[string]any) {
 			bundleObject(t, bundle["dsseEnvelope"])["payload"] = "%%%"
 		}), false},
-		{"payload is not an in-toto statement", mutateBundle(t, realBundle, func(bundle map[string]any) {
-			bundleObject(t, bundle["dsseEnvelope"])["payload"] = bundlePayload(t, `{"predicateType":"https://slsa.dev/provenance/v1","subject":[{"name":"app"}]}`)
+		{"type cannot replace in-toto _type", mutateBundle(t, realBundle, func(bundle map[string]any) {
+			bundleObject(t, bundle["dsseEnvelope"])["payload"] = bundlePayload(t, `{"type":"https://in-toto.io/Statement/v1","predicateType":"https://slsa.dev/provenance/v1","subject":[{"name":"app"}]}`)
 		}), false},
 		{"payload has no subject", mutateBundle(t, realBundle, func(bundle map[string]any) {
 			bundleObject(t, bundle["dsseEnvelope"])["payload"] = bundlePayload(t, `{"_type":"https://in-toto.io/Statement/v1","predicateType":"https://slsa.dev/provenance/v1","subject":[]}`)

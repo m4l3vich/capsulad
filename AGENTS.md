@@ -19,6 +19,28 @@ what is missing instead.
   on the verified speaker with their authorization. Report the installed version,
   the health check result, and how they can open the web UI.
 
+## Helping someone use capsulad
+
+When helping someone install or configure capsulad, install apps, or write and test an
+app, use the [built-in MCP server](docs/MCP.md) to inspect and control the speaker once
+capsulad is running and Web UI credentials are initialized. Connect to
+`https://<speaker>:8443/mcp` with a trusted speaker certificate and an authorized bearer
+key. No separate MCP server or app is needed. Use the least scope required: `status` for
+status and certificate reads, `assistant` for speaker controls, `operator` for administration
+such as installing an app. Discover available tools with `tools/list`. Keep keys private;
+a tool being available is not permission to change the speaker.
+
+## Compatibility follows published releases
+
+Compare against the last published release of the affected component, not an intermediate
+commit or a local build. Preserve shipped contracts and upgrade paths. **Do not maintain
+backwards compatibility for unreleased logic.** Replace it outright, updating callers,
+tests, examples and documentation together; remove obsolete aliases, migrations and
+fallbacks. For example, if a feature first appears 31 commits after v1.0.0 and is redesigned
+at commit 58 with no intervening release, support only the redesign. If it shipped in
+v1.0.0 and changes at commit 64, preserve the v1.0.0 upgrade path. Check independent app
+releases as well as daemon releases.
+
 These instructions apply throughout this repository. Treat the speaker as an interactive
 appliance, not a set of independently compiling services. A passing build or a "polishing"
 pass does not establish a coherent user experience.
@@ -258,7 +280,7 @@ or equate extra animation with polish.
   file is on the data filesystem, otherwise as a gzip copy in staging after the target was
   removed, because `/data` cannot hold two 40 MiB daemons. A failed deployment restores what it
   replaced and restarts the previous stack.
-- On Rockchip stock, use the canonical `deploy/rockchip-stock/S99btctl.sh` service and the
+- On Rockchip stock, use the canonical `deploy/rockchip-stock/S99capsulad.sh` service and the
   normal health path. Do not revive a second boot service or manually kill the daemon or its
   watchdog feeder. Check storage headroom before staging. Native target compatibility is
   aarch64 glibc 2.33 or older, not musl; use the development manual's build recipe.

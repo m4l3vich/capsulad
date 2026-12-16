@@ -882,8 +882,7 @@ func deferPasswordReplacement(configured bool, mode passwordMode) bool {
 }
 
 // beginDeploy prompts for the retained v1.0.0 password when the upgrade must
-// verify and migrate it, then starts the deployment. A retry after a migration
-// failure already holds the value and proceeds directly.
+// verify and migrate it, then starts the deployment.
 func (m *model) beginDeploy() tea.Cmd {
 	if m.migration.Needed && m.migration.Configured && m.passMode == passKeep &&
 		m.retainedPass == "" {
@@ -1294,8 +1293,8 @@ func (m *model) deployCmd() tea.Cmd {
 			logf(m.cat.logKeepingPassword)
 		}
 
-		// The migration-only path writes a credential too, so it must verify
-		// the peer first, exactly like a deployment.
+		// The deployment and its credential step write to the device, so verify
+		// the peer first.
 		if adb, ok := inst.Dev.(*device.ADB); ok && adb.USB {
 			if !adb.USBTransportBound() {
 				res.err = errors.New("USB session is no longer bound to the reviewed device; go back, rediscover it and prepare a new installation review")
@@ -1345,20 +1344,8 @@ func (m *model) deployCmd() tea.Cmd {
 
 		var preflight install.DeployPreflight
 		if upgradeKeep {
-			preflight = func(ctx context.Context) (bool, error) {
-				supported, err := inst.ProbePasswordMigrationCLI(ctx, inst.CLI)
-				if err != nil {
-					return false, err
-				}
-				if !supported {
-					// The target predates the credential commands. Keep the
-					// legacy record rather than guess at a migration.
-					return false, nil
-				}
-				if err := inst.VerifyRetainedPassword(ctx, inst.CLI, retained); err != nil {
-					return false, err
-				}
-				return true, nil
+			preflight = func(ctx context.Context) error {
+				return inst.VerifyRetainedPassword(ctx, inst.CLI, retained)
 			}
 		}
 
@@ -1377,8 +1364,8 @@ func (m *model) deployCmd() tea.Cmd {
 			// deployer child. Keep the device lock through HTTPS verification
 			// and any credential write, then release it on every return path.
 			// A failure below still leaves the deployment installed, but the
-			// next retry runs a full deployment again rather than trusting
-			// stale migration-only state.
+			// next retry runs a full deployment again rather than guessing from
+			// installed state.
 			defer func() {
 				relCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)
 				defer cancel()
@@ -1422,14 +1409,11 @@ func (m *model) deployCmd() tea.Cmd {
 			}
 		}
 		if upgradeKeep {
-			if !dep.MigrationSupported {
-				logf(m.cat.logMigrationUnavailable)
-			} else if err := inst.MigrateRetainedPassword(ctx, retained); err != nil {
+			if err := inst.MigrateRetainedPassword(ctx, retained); err != nil {
 				res.err = fmt.Errorf("%w; the deployment is complete and the existing password still works. Retry the upgrade; the deployment will run again", err)
 				return res
-			} else {
-				res.migrated = true
 			}
+			res.migrated = true
 		}
 		if err := inst.SetStartupSound(ctx, keepJingle); err != nil {
 			// The deployment and the credential are complete. An older bundle
@@ -1702,7 +1686,6 @@ func (m *model) applyOpDone(msg opDoneMsg) (tea.Model, tea.Cmd) {
 		}
 		if msg.deployed {
 			m.migration.Needed = false
-			m.migration.Recover = false
 		}
 		m.retainedPass = ""
 		m.resetKeptPasswordInput()

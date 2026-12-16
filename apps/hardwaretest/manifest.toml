@@ -1,6 +1,6 @@
 id = "org.capsulad.hardwaretest"
 name = "Hardware Test"
-version = "0.1.0"
+version = "0.2.0"
 description = "Foreground hardware test for Capsula: display and touch feedback, RGB ring, and speaker and microphone tone check. See README.md."
 # The test runs until the app is stopped. It is not a boot app and a clean exit
 # must not be relaunched.

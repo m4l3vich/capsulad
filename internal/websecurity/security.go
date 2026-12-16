@@ -115,9 +115,8 @@ type persisted struct {
 }
 
 type passwordRecord struct {
-	// Legacy Argon2id fields. Old daemons read these directly, so an explicit
-	// migration keeps them intact and only adds the PBKDF2 record below. A
-	// password set on the new scheme writes a PBKDF2-only record.
+	// v1.0.0 Argon2id fields. Migration replaces them with PBKDF2 only after
+	// the current password has been verified.
 	Salt    string `json:"salt,omitempty"`
 	Hash    string `json:"hash,omitempty"`
 	Time    uint32 `json:"time,omitempty"`
@@ -376,8 +375,7 @@ func (s *Store) PasswordScheme() string {
 }
 
 // SetPassword hashes and stores the admin password with the current scheme,
-// invalidating browser sessions. It always writes a PBKDF2-only record; a
-// legacy record is only preserved by MigratePassword.
+// invalidating browser sessions. It always writes a PBKDF2-only record.
 func (s *Store) SetPassword(password string) error {
 	if err := validatePasswordLength(password); err != nil {
 		return err

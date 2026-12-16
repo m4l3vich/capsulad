@@ -127,7 +127,9 @@ verifier at its fixed origin, not a deployed-service result.
   environment variable or data-directory override. Daemon regressions prove that the install-time
   verdict is persisted and returned by later reads without another verifier request, that a
   replacement package gets its own install-time outcome, and that built-in apps report
-  `PROVENANCE_BUILT_IN` without contacting the verifier. There is no manual recheck command in the
+  `PROVENANCE_BUILT_IN` without contacting the verifier. The host bundle matrix distinguishes
+  a signed fixture from a statement using `type` instead of the required `_type`; the latter
+  does not count as attached evidence. There is no manual recheck command in the
   Web UI, Web protocol or CLI. These are host results; no physical-device run was performed for
   this change. On 2026-12-07 the fixed origin answered a signed `not_found` response for an
   all-zero digest, and that signature verified against the pinned

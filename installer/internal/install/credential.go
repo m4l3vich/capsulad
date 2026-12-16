@@ -37,13 +37,8 @@ var ErrRetainedPasswordRejected = errors.New("the existing administrator passwor
 
 // ErrCredentialMigration means the deployment succeeded but the credential
 // could not be re-hashed. The legacy credential remains valid, so the device
-// is usable and the migration can be retried without redeploying.
+// remains usable.
 var ErrCredentialMigration = errors.New("the administrator credential could not be migrated")
-
-// ErrBase64PasswordUnsupported means the existing credential contains bytes
-// that cannot travel as one text line, but the target CLI predates the
-// explicit base64 stdin flag. Nothing is sent in a lossy line mode.
-var ErrBase64PasswordUnsupported = errors.New("the target CLI cannot carry this password's exact bytes")
 
 // MaxRetainedPasswordBytes is the released administrator-password ceiling. The
 // v1.0.0 CLI and store accepted up to 1024 bytes, so the retained-password
@@ -94,11 +89,6 @@ func passwordStdinArgs(lineArgs, base64Args []string, password string) ([]string
 type CredentialMigration struct {
 	// Needed means a legacy credential must be migrated for this target.
 	Needed bool
-	// Recover means the installed release has the same SemVer precedence as
-	// the target and the credential still looks legacy. It is diagnostic only:
-	// it is not proof that a deployment was accepted, so callers must require
-	// in-session exit=0 evidence before a migration-only retry.
-	Recover bool
 	// Configured reports whether a credential existed before the upgrade.
 	Configured bool
 	// InstalledVersion and TargetVersion are the normalized strings observed
@@ -117,9 +107,9 @@ func (i *Installer) InstalledCLI() string {
 	return path.Join(i.DataDir, "capsulad-cli")
 }
 
-// AdoptInstalledCLI points later commands at the installed CLI. It is used
-// after a deployment or a migration-only recovery, when the staging directory
-// may be gone (for example after a reboot).
+// AdoptInstalledCLI points later commands at the installed CLI after a
+// deployment, when the staging directory may be gone (for example after a
+// reboot).
 func (i *Installer) AdoptInstalledCLI() {
 	i.CLI = i.InstalledCLI()
 }
@@ -378,10 +368,8 @@ func ParsePasswordScheme(out string) string {
 
 // EvaluateCredentialMigration decides the upgrade's credential work from
 // positive observations only. A migration requires a target strictly newer
-// than the released v1.0.0 by SemVer precedence. Same-precedence detection is
-// reported separately as Recover, which is diagnostic: it never authorizes a
-// migration-only retry without the caller's own observed deployment
-// acceptance. Unknown or malformed versions preserve the stored credential.
+// than the released v1.0.0 by SemVer precedence. Unknown or malformed versions
+// preserve the stored credential.
 func EvaluateCredentialMigration(installed string, installedKnown bool, target string, scheme string, configured bool) CredentialMigration {
 	m := CredentialMigration{
 		Configured:       configured,
@@ -393,7 +381,7 @@ func EvaluateCredentialMigration(installed string, installedKnown bool, target s
 	if !configured || !installedKnown {
 		return m
 	}
-	installedV, installedOK := parseSemver(m.InstalledVersion)
+	_, installedOK := parseSemver(m.InstalledVersion)
 	targetV, targetStr, targetOK := knownTargetVersion(target)
 	if targetOK {
 		m.TargetVersion = targetStr
@@ -417,9 +405,6 @@ func EvaluateCredentialMigration(installed string, installedKnown bool, target s
 		// a known legacy layout. A dev-installed credential is preserved.
 		m.Needed = m.InstalledVersion == LegacyPasswordRelease
 	}
-	if m.Needed && compareSemver(installedV, targetV) == 0 {
-		m.Recover = true
-	}
 	return m
 }
 
@@ -440,65 +425,6 @@ func (i *Installer) InstalledReleaseVersion(ctx context.Context) (string, bool) 
 	return ParseCLIVersion(string(res.Stdout) + string(res.Stderr))
 }
 
-// ProbePasswordMigrationCLI reports whether cli exposes the two secret-safe
-// credential commands. It first reads each command's public help, then falls
-// back to the CLI's global usage in case the flag help is terse. It never
-// inspects the device's credential file. A release without them keeps the
-// legacy credential.
-func (i *Installer) ProbePasswordMigrationCLI(ctx context.Context, cli string) (bool, error) {
-	flagHelp := true
-	for _, sub := range []string{"verify-password", "migrate-password"} {
-		res, err := i.Dev.Run(ctx, device.Command{
-			Args:      DeviceCLI(cli, i.DataDir, "auth", sub, "-h"),
-			MaxStdout: 64 << 10,
-		})
-		if err != nil {
-			return false, fmt.Errorf("inspect %s support: %w", sub, err)
-		}
-		help := strings.ToLower(string(res.Stdout) + string(res.Stderr))
-		if !strings.Contains(help, "password-stdin") {
-			flagHelp = false
-		}
-	}
-	if flagHelp {
-		return true, nil
-	}
-	res, err := i.Dev.Run(ctx, device.Command{Args: []string{cli, "-h"}, MaxStdout: 64 << 10})
-	if err != nil {
-		return false, fmt.Errorf("inspect auth command usage: %w", err)
-	}
-	usage := strings.ToLower(string(res.Stdout) + string(res.Stderr))
-	return strings.Contains(usage, "verify-password") && strings.Contains(usage, "migrate-password"), nil
-}
-
-// ProbeBase64PasswordCLI reports whether cli exposes the explicit base64 stdin
-// flag on both credential commands. A release without it must never receive an
-// exceptional password in the ordinary line mode.
-func (i *Installer) ProbeBase64PasswordCLI(ctx context.Context, cli string) (bool, error) {
-	flagHelp := true
-	for _, sub := range []string{"verify-password", "migrate-password"} {
-		res, err := i.Dev.Run(ctx, device.Command{
-			Args:      DeviceCLI(cli, i.DataDir, "auth", sub, "-h"),
-			MaxStdout: 64 << 10,
-		})
-		if err != nil {
-			return false, fmt.Errorf("inspect %s base64 support: %w", sub, err)
-		}
-		help := strings.ToLower(string(res.Stdout) + string(res.Stderr))
-		if !strings.Contains(help, "password-stdin-base64") {
-			flagHelp = false
-		}
-	}
-	if flagHelp {
-		return true, nil
-	}
-	res, err := i.Dev.Run(ctx, device.Command{Args: []string{cli, "-h"}, MaxStdout: 64 << 10})
-	if err != nil {
-		return false, fmt.Errorf("inspect auth base64 usage: %w", err)
-	}
-	return strings.Contains(strings.ToLower(string(res.Stdout)+string(res.Stderr)), "password-stdin-base64"), nil
-}
-
 // VerifyRetainedPassword checks a kept v1.0.0 password against the existing
 // credential with the pushed staged CLI, before anything is changed. The value
 // travels on stdin and is never included in an error or log.
@@ -511,15 +437,6 @@ func (i *Installer) VerifyRetainedPassword(ctx context.Context, cli, password st
 		AuthVerifyPasswordBase64Args(cli, i.DataDir),
 		password,
 	)
-	if !passwordFitsOneLine(password) {
-		supported, err := i.ProbeBase64PasswordCLI(ctx, cli)
-		if err != nil {
-			return err
-		}
-		if !supported {
-			return fmt.Errorf("%w: this existing password needs -password-stdin-base64, which the staged CLI does not support; nothing was changed", ErrBase64PasswordUnsupported)
-		}
-	}
 	res, err := i.Dev.Run(ctx, device.Command{Args: args, Stdin: stdin})
 	if err != nil {
 		return fmt.Errorf("verify the existing administrator password: device command failed: %w", err)
@@ -543,15 +460,6 @@ func (i *Installer) MigrateRetainedPassword(ctx context.Context, password string
 		AuthMigratePasswordBase64Args(i.InstalledCLI(), i.DataDir),
 		password,
 	)
-	if !passwordFitsOneLine(password) {
-		supported, err := i.ProbeBase64PasswordCLI(ctx, i.InstalledCLI())
-		if err != nil {
-			return fmt.Errorf("%w: %v", ErrCredentialMigration, err)
-		}
-		if !supported {
-			return fmt.Errorf("%w: the installed CLI does not support -password-stdin-base64, so this password's exact bytes cannot be re-hashed; the existing password still works", ErrCredentialMigration)
-		}
-	}
 	res, err := i.Dev.Run(ctx, device.Command{Args: args, Stdin: stdin})
 	if err != nil {
 		return fmt.Errorf("%w: device command failed: %v", ErrCredentialMigration, err)

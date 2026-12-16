@@ -1,6 +1,6 @@
 id = "org.capsulad.simon"
 name = "Simon Says"
-version = "1.1.0"
+version = "1.2.0"
 description = "Colour-and-tone memory game on the Capsula Mini: repeat the growing LED-ring sequence with the four side keys; hold the unmarked centre to exit."
 background = false
 start_on_boot = false
