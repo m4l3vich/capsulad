@@ -149,6 +149,7 @@ type opDoneMsg struct {
 	inst     *install.Installer
 	det      device.Detection
 	auth     install.AuthState
+	jingle   bool
 	backup   *device.BackupResult
 	space    *install.SpaceCheck
 	appsOff  []install.AppState

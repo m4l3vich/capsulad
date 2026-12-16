@@ -465,6 +465,7 @@ func TestOpDoneTransitions(t *testing.T) {
 		kind: opPrepare, inst: inst, space: &space,
 		det:      device.Detection{Platform: device.PlatformRockchipStock, Arch: "aarch64"},
 		auth:     install.AuthState{Configured: false, Known: true},
+		jingle:   true,
 		host:     "capsula-mini",
 		identity: device.Identity{Serial: "SN12345", Hostname: "capsula-mini"},
 	}); m.screen != screenConfirm {
@@ -475,6 +476,9 @@ func TestOpDoneTransitions(t *testing.T) {
 	}
 	if !strings.Contains(m.View(), "Installation options") {
 		t.Fatal("options form missing")
+	}
+	if !strings.Contains(ansi.Strip(m.View()), "[x] "+m.cat.optJingle) {
+		t.Fatal("options did not preselect the enabled startup jingle")
 	}
 	// The form is step 4; continuing opens the separate installation summary.
 	m.focusButtons()

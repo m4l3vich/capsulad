@@ -367,6 +367,7 @@ feedback.
   plays distinct mute and unmute cues; a Bluetooth source that connects while the speaker accepts
   inbound links (speaker mode) plays the embedded connection cue (`question.wav`) once. The startup
   jingle plays once on installation, then only when `startup_sound_enabled` is on (off by default).
+  On update, the installer preselects the later-boot checkbox when the running daemon reports it enabled.
   An installer deployment re-arms the one-shot cue only when the bundled deployer supports it.
   A rejected deployment leaves the old cue state alone; activation rollback restores it. If the
   installer cannot save the later-boot preference after a healthy deployment, it shows a warning

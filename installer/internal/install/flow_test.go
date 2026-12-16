@@ -59,6 +59,7 @@ type fakeDevice struct {
 	installed           []string
 	installFail         map[string]device.Result
 	settingsFail        map[string]bool
+	settingsJSON        string
 	serial              string
 	addr                string
 	clock               int64
@@ -398,6 +399,8 @@ func (f *fakeDevice) cli(cmd device.Command) (device.Result, error) {
 			fmt.Fprintf(&b, "%s  Display Name  0.1.0  quickjs\n", id)
 		}
 		return device.Result{Stdout: []byte(b.String())}, nil
+	case has("-json") && has("settings") && has("show"):
+		return device.Result{Stdout: []byte(f.settingsJSON)}, nil
 	case has("settings") && has("startup-sound"):
 		if f.startupSoundMissing {
 			return device.Result{ExitCode: 1, Stderr: []byte("unknown settings command\n")}, nil
@@ -800,8 +803,18 @@ func TestFakeFlowStockHappyPath(t *testing.T) {
 	})
 }
 
-func TestSetStartupSoundUsesTheInstalledCLI(t *testing.T) {
+func TestStartupSoundUsesTheInstalledCLI(t *testing.T) {
 	fx := newFlowFixture(t, true)
+	for snapshot, want := range map[string]bool{
+		`{"values":{"startup_sound_enabled":true}}`: true,
+		`{"values":{}}`:                             false,
+		``:                                          false,
+	} {
+		fx.dev.settingsJSON = snapshot
+		if got := fx.inst.StartupSoundEnabled(context.Background()); got != want {
+			t.Fatalf("startup sound for %q = %v, want %v", snapshot, got, want)
+		}
+	}
 	if err := fx.inst.SetStartupSound(context.Background(), true); err != nil {
 		t.Fatal(err)
 	}

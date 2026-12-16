@@ -1215,6 +1215,7 @@ func (m *model) prepareCmd() tea.Cmd {
 		host := inst.Hostname(ctx)
 		res.inst, res.det, res.auth, res.host = inst, det, auth, host
 		res.migration = migration
+		res.jingle = inst.StartupSoundEnabled(ctx)
 		stepf(stepCheck, stepDone, "")
 
 		if det.Platform.Stock() {
@@ -1650,6 +1651,7 @@ func (m *model) applyOpDone(msg opDoneMsg) (tea.Model, tea.Cmd) {
 	case opPrepare:
 		m.det = msg.det
 		m.authState = msg.auth
+		m.keepJingle = msg.jingle
 		m.migration = msg.migration
 		m.deployWarning = ""
 		// A new review is a new device state: never carry a retained password

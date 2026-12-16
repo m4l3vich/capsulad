@@ -3,6 +3,7 @@ package install
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path"
@@ -560,6 +561,23 @@ func (i *Installer) MigrateRetainedPassword(ctx context.Context, password string
 	}
 	i.logf("administrator credential re-hashed with the current password KDF")
 	return nil
+}
+
+// StartupSoundEnabled defaults to off when no running installation can answer.
+func (i *Installer) StartupSoundEnabled(ctx context.Context) bool {
+	res, err := i.Dev.Run(ctx, device.Command{
+		Args:      DeviceCLI(i.InstalledCLI(), i.DataDir, "-json", "settings", "show"),
+		MaxStdout: device.MaxTextRead,
+	})
+	if err != nil || res.ExitCode != 0 {
+		return false
+	}
+	var snapshot struct {
+		Values struct {
+			Enabled bool `json:"startup_sound_enabled"`
+		} `json:"values"`
+	}
+	return json.Unmarshal(res.Stdout, &snapshot) == nil && snapshot.Values.Enabled
 }
 
 // SetStartupSound persists whether the daemon keeps playing the startup jingle

@@ -411,7 +411,8 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
   reported two nonfatal socket warnings; keeping diagnostics off the tar stream
   prevented header corruption. No deployment was attempted in this check.
 - Host installer tests cover late and superseded ADB discovery, independent language and device
-  selection, TCP Connect and Back navigation, byte-exact legacy password migration, and continuing
+  selection, TCP Connect and Back navigation, byte-exact legacy password migration, startup-jingle
+  preselection from the installed CLI's settings snapshot, and continuing
   setup when an older CLI or a settings error prevents saving the startup-jingle preference.
   CLI deploy fixtures verify that a free-space rejection leaves the one-shot marker intact and
   rollback restores it. They also cover a bundled `migration/migrate.sh`: it runs after the

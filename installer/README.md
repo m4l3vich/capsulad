@@ -154,7 +154,8 @@ core `release.json` for compatibility with older combined releases.
    password is a checkbox select: generated with `crypto/rand`, 24 characters,
    your own, or the existing one when `auth status` says it is set.
    **Keep startup jingle** is a checkbox for whether later boots keep playing
-   it (default **off**), like the acknowledgements. The installation one-shot
+   it. It starts checked if the running speaker reports the jingle is enabled;
+   otherwise it starts unchecked. The installation one-shot
    always plays once. Up/Down moves, Enter or Space changes the selected row;
    there are no letter shortcuts. **Continue** is the action-bar button under
    the form — Down from the last row focuses it, and Esc returns to step 3.
