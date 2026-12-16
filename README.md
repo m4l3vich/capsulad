@@ -21,22 +21,19 @@ It's also a platform for applications — you can make your own applications pac
 
 For ease of development, all of the hardware and inter-application communication is abstracted and unified. Developer docs are available [here](docs/app_development/README.md).
 
+There is also a nice Web UI for you to control and configure your Capsula with `capsulad`.
+
 Can't program? It's ok, everyone is vibecoding these days. The `capsulad` project is like 85% vibecoded too. There is an MCP server built into the `capsulad` so the AI agent you're using can do everything on your speaker on their own. Just give them a link to this repo and ask them to install the `capsulad` MCP server, they'll figure it out.
 # Installation
-
->[!IMPORTANT]
->Rockchip and Amlogic Capsula Minis are supported. Fat Capsula requires jailbroken stock
->firmware and a matching offline installer bundle; it has no built-in Clock. See the
->[Capsule-14 operator test record](docs/VERIFICATION.md#fat-capsula-jailbroken-stock-host-verified-hardware-gates-open).
->Capsule-15 is not device-verified.
-
 You need:
-1. VK Capsula Mini with either jailbroken stock software or Alpine Linux (Amlogic only)
+1. A jailbroken Capsula
 	- To jailbreak your Capsula Mini, use this: https://github.com/librecapsula/capsula-jb
 2. An computer
 3. `capsulad` installer for your platform available on [releases page](https://github.com/m4l3vich/capsulad/releases)
 
 Download and launch the capsulad installer binary and follow the instructions.
+# Updating
+**capsulad v1.0.0** can only be updated via the installer TUI using a PC. **capsulad v1.1.0** and newer can be updated through the Settings section in Web UI.
 # Huge thanks
 - **Canonical** — the `ubuntu-sounds` 0.3 set used for the framework's UI cues (`internal/sounds`), licensed CC BY-SA. The licence text is [internal/sounds/COPYING](internal/sounds/COPYING) and the files are unmodified.
 - **Hardware sources** — the Amlogic A113X facts come from cmp18's published survey (debianlive.ru, 2026-08-23), `ryysel/capsula-mini-airplay2`, `ryysel/marusya-hw` and `byrbyrka/capsula-mini-tweaker`; [docs/HARDWARE.md](docs/HARDWARE.md) names them and marks what is third-party evidence rather than a measurement in this repository.
@@ -67,3 +64,33 @@ There is also some optional apps you can choose to install during `capsulad` set
 # Funsies
 - **Simon Says** — A game that shines the LED ring's sides yellow/green/red/blue whilst playing a tone and you need to repeat the pattern by touching the corresponding sides of the touch panel.
 - **Soundboard** — You can upload some WAV sound effects and configure them in this app that, when launched, will play the selected sound when you touch the middle of the touch panel. Switch sounds by swiping left/right across the touch panel.
+# Building from source
+Run these commands from the repository root. You need Go for the binaries and installer, and Docker with `linux/arm64` support for the full runtime, installer artifacts and app packages. See the [development guide](docs/DEVELOPMENT.md) for details.
+
+For `make core` and `make app`, use `LIBC=gnu` for stock firmware or `LIBC=musl` for Alpine. The core, installer artifacts and app builds default to `PROFILE=release`; add `PROFILE=debug` for a debug build.
+## Build the daemon and CLI
+For just the two Linux ARM64 binaries:
+
+```sh
+make capsulad capsulad-cli GOOS=linux GOARCH=arm64
+```
+
+For the complete device runtime, including `libcapsulad`, the script hosts and the wakeword trainer:
+
+```sh
+make core LIBC=gnu
+```
+## Build the installer and local artifacts
+```sh
+make installer-artifacts PLATFORM=mini-rockchip-stock
+```
+
+This builds the installer for your computer, stages the core and app archives with their manifests under `build/installer-artifacts/`, and prints the command to launch the installer with those files.
+
+Choose `mini-rockchip-stock`, `mini-amlogic-stock`, `mini-amlogic-alpine` or `fat-rockchip-stock`. The platform determines the libc automatically.
+## Build and package one first-party app
+```sh
+make app APP=dumbassistant LIBC=gnu
+```
+
+The archive lands in `build/gnu/release/apps/`. Replace `dumbassistant` with `marusia`, `cadence`, `opencapsula`, `simon`, `soundboard`, `hardwaretest`, `pa`, `radio`, `homeassistant` or `airplay` to build another app.
