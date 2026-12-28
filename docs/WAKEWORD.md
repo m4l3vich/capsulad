@@ -522,29 +522,36 @@ confusable words with `--confusables 'команда,командировка,м
 
 In default (Vast.ai) mode the script:
 
-1. Generates an ephemeral Ed25519 SSH keypair, searches verified on-demand Vast.ai GPU offers
-   (default `>= 20 GB` VRAM, `>= 40 GB` disk, `<= $0.80/hr`; tune with `--min-vram-gb`,
-   `--max-price`, `--gpu`), rents the cheapest matching worker and attaches the ephemeral key.
-2. Uploads the minimal Capsulad Go/Python wakeword sources and bootstraps `ffmpeg`, `sox`, Go
-   1.22.6, `qwen-tts==0.1.1`, `soundfile` and `faster-whisper` on the worker.
-3. Automatically downloads and caches license-clean negative datasets via
+1. Generates an ephemeral Ed25519 SSH keypair (with per-job `known_hosts`), searches verified
+   on-demand Vast.ai GPU offers (default `>= 20 GB` VRAM, `>= 16 GB` RAM, `>= 4` CPU cores,
+   `CUDA >= 12.4`, `>= 40 GB` disk, `<= $0.80/hr`; tune with `--min-vram-gb`, `--max-price`,
+   `--gpu`, `--max-runtime-minutes`), rents the cheapest matching worker and attaches the ephemeral
+   key.
+2. Uploads the minimal Capsulad Go/Python wakeword sources into an isolated per-run directory
+   (`/workspace/runs/...`), bootstraps `ffmpeg`, `sox`, Go 1.22.6, `qwen-tts==0.1.1`, `soundfile`
+   and `faster-whisper`, and runs a CUDA + disk preflight check.
+3. Automatically downloads and caches license-clean negative datasets in parallel via
    `tools/fetch_wakeword_corpus.py`: MS-SNSD Freesound noise (CC0), Kevin MacLeod music
    (CC-BY-4.0), LibriSpeech `test-clean` (CC-BY-4.0, MD5-verified) and Google FLEURS `dev` for the
-   target language (CC-BY-4.0), filtering out any negative utterance whose transcript contains the
-   target wake word (`--exclude-text`).
+   target language (CC-BY-4.0), verifying transcript coverage and excluding any negative utterance
+   whose transcript contains the target wake word (`--exclude-text`).
 4. Synthesizes positive takes across 24 voice descriptions, 8 delivery styles and punctuation
    variants using [Qwen3-TTS VoiceDesign](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign),
-   **plus same-voice confusable hard negatives and everyday commands/phrases** using the exact same
-   TTS voices so the classifier cannot shortcut on TTS-vs-human acoustic artifacts. Every clip is
-   padded with a quiet real room noise floor (never digital zeros) and verified with local Whisper
-   ASR (`faster-whisper`, skip with `--no-asr-verify`).
+   **plus same-voice confusable hard negatives (`--confusable-voices`, default 3 distinct voices per
+   confusable phrase) and everyday commands/phrases** using the exact same TTS voices so the
+   classifier cannot shortcut on TTS-vs-human acoustic artifacts. Clips are padded with a disjoint
+   room noise floor (never reusing held-out `-ambient` files or digital zeros), validated through
+   native `waketrain -inspect-word` (`ProcessCaptureS16` + `trimWord`), and verified with local
+   Whisper ASR (`faster-whisper`, skip explicitly with `--no-asr-verify`).
 5. Builds the warm `CNEG0002` corpus, runs multi-seed native `waketrain` (`--candidate-seeds 5`,
-   selecting the best seed on `tune` before evaluating `final_test` once), verifies the artifact
-   with `wakeprobe`, downloads `<model-id>.json`, `training-receipt.json` and
-   `negatives.provenance.json.gz` atomically into `--output`, and **destroys the Vast.ai instance
-   automatically** in a `finally` block (including on error or `Ctrl-C`; pass `--keep-instance` to
-   keep the worker alive and `--instance-id <id>` to reuse its cached datasets and weights for
-   additional wake words).
+   selecting the best seed on `tune` + `auxiliary_tune` before evaluating `final_test` once),
+   verifies the artifact with `wakeprobe`, downloads and validates `<model-id>.json`,
+   `training-receipt.json` and `negatives.provenance.json.gz` atomically into `--output`, and
+   **destroys any Vast.ai instance created by this run automatically** in a `finally` block
+   (including on error or `Ctrl-C`). On a gate failure, failing WAVs, `waketrain.log` and
+   `synthesis-receipt.json` are saved to `<output>-failed/` without publishing `<output>`. Pass
+   `--keep-instance` to keep a newly rented worker alive and `--instance-id <id>` to reuse an
+   existing worker safely (reused instances are never auto-destroyed).
 
 To run directly on an already-provisioned GPU machine instead of renting through Vast.ai, pass
 `--local` (datasets are still downloaded automatically unless `--negatives PATH` is supplied):

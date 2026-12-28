@@ -303,6 +303,50 @@ func TestCalibrateThreshold(t *testing.T) {
 	if _, err := calibrateThreshold([]evalSignal{weak, second}, []evalSignal{loud}); err == nil || !strings.Contains(err.Error(), "no threshold") {
 		t.Fatalf("unreachable quality gate error = %v", err)
 	}
+
+	// Narrow feasible interval between two coarse 0.005 grid points (0.980..0.985)
+	// must be found via breakpoint refinement.
+	narrowPos1 := evalSignal{
+		scores:    []float64{0.984, 0.984, 0.984},
+		wordStart: word.wordStart,
+		wordEnd:   word.wordEnd,
+	}
+	narrowPos2 := evalSignal{
+		scores:    []float64{0.986, 0.986, 0.986},
+		wordStart: second.wordStart,
+		wordEnd:   second.wordEnd,
+	}
+	narrowNeg := evalSignal{scores: []float64{0.981, 0.981, 0.981}, wordStart: -1}
+	narrowCal, err := calibrateThreshold([]evalSignal{narrowPos1, narrowPos2}, []evalSignal{narrowNeg})
+	if err != nil {
+		t.Fatalf("narrow feasible interval rejected: %v", err)
+	}
+	if narrowCal.threshold <= 0.981 || narrowCal.threshold > 0.984 {
+		t.Fatalf("narrow threshold = %v, want inside (0.981, 0.984]", narrowCal.threshold)
+	}
+
+	// Feasible intervals above 0.998 and sub-1e-6 intervals must also be found.
+	hiPos1 := evalSignal{scores: []float64{0.9995, 0.9995, 0.9995}, wordStart: word.wordStart, wordEnd: word.wordEnd}
+	hiPos2 := evalSignal{scores: []float64{0.9996, 0.9996, 0.9996}, wordStart: second.wordStart, wordEnd: second.wordEnd}
+	hiNeg := evalSignal{scores: []float64{0.9985, 0.9985, 0.9985}, wordStart: -1}
+	hiCal, err := calibrateThreshold([]evalSignal{hiPos1, hiPos2}, []evalSignal{hiNeg})
+	if err != nil {
+		t.Fatalf("high narrow feasible interval rejected: %v", err)
+	}
+	if hiCal.threshold <= 0.9985 || hiCal.threshold > 0.9995 {
+		t.Fatalf("high narrow threshold = %v, want inside (0.9985, 0.9995]", hiCal.threshold)
+	}
+
+	tightPos1 := evalSignal{scores: []float64{0.5000004, 0.5000004, 0.5000004}, wordStart: word.wordStart, wordEnd: word.wordEnd}
+	tightPos2 := evalSignal{scores: []float64{0.5000005, 0.5000005, 0.5000005}, wordStart: second.wordStart, wordEnd: second.wordEnd}
+	tightNeg := evalSignal{scores: []float64{0.5000001, 0.5000001, 0.5000001}, wordStart: -1}
+	tightCal, err := calibrateThreshold([]evalSignal{tightPos1, tightPos2}, []evalSignal{tightNeg})
+	if err != nil {
+		t.Fatalf("sub-1e-6 feasible interval rejected: %v", err)
+	}
+	if tightCal.threshold <= 0.5000001 || tightCal.threshold > 0.5000004 {
+		t.Fatalf("sub-1e-6 threshold = %v, want inside (0.5000001, 0.5000004]", tightCal.threshold)
+	}
 }
 
 func TestMeasurePolicyRequiresEightyPercent(t *testing.T) {
@@ -757,13 +801,13 @@ func TestGateTakeFailuresNameMissedAndFalseFiredTakes(t *testing.T) {
 		t.Fatalf("takes = %+v, want the missed word take and the false-firing take", failure.Takes)
 	}
 	word := failure.Takes[0]
-	if word.Partition != "word" || word.Index != 2 || word.Cause != CauseFinalGateFailed || word.Detail != "missed" {
+	if word.Partition != "word" || word.Index != 2 || word.Cause != CauseFinalGateFailed || !strings.HasPrefix(word.Detail, "missed") {
 		t.Fatalf("word take = %+v", word)
 	}
 	// The negative refs follow the evaluator order rooms, speech, false; the
 	// second held-out negative is the first speech take, submitted as #1.
 	negative := failure.Takes[1]
-	if negative.Partition != "speech" || negative.Index != 1 || negative.Detail != "false fired" {
+	if negative.Partition != "speech" || negative.Index != 1 || !strings.HasPrefix(negative.Detail, "false fired") {
 		t.Fatalf("negative take = %+v", negative)
 	}
 	if !failure.HasCause(CauseFinalGateFailed) {

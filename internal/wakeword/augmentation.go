@@ -40,6 +40,12 @@ const (
 	maxNegativeTakeNS  = 30 * enrollmentSampleRate
 )
 
+// InspectWordTake runs the native word-boundary detector on a single
+// 16 kHz mono processed take and returns the sample bounds [start, end).
+func InspectWordTake(pcm []int16) (start, end int, err error) {
+	return trimWord(pcm)
+}
+
 // trimWord locates the spoken word inside one take using robust frame energy.
 // It rejects silent, clipped and implausibly long takes instead of training on
 // them: a classifier cannot learn the word from a take that does not contain it.
@@ -630,33 +636,33 @@ func fillBackground(dst []int16, preferred, fallback []int16, alignEnd bool) {
 	}
 }
 
-// warmNegative prefixes a local negative recording with real room audio from
-// the same split, matching the streaming frontend's warm context. A recording
-// embedded from sample zero leaves roughly its first two seconds before the
-// first full 16-embedding window, so those seconds never reach the classifier
-// even though the live engine is already warm by then. Only room recordings are
-// repeated; the speech or false-activation clip appears exactly once, unchanged.
+// warmNegative wraps a local negative recording with split-owned room audio:
+// minPrecontext (2.3 s) preroll so the streaming frontend is warm before the
+// clip starts, and minPostSlack (0.8 s) postroll so delayed post-word windows
+// (+240..+400 ms) are evaluated identically to live detection.
 func warmNegative(pcm []int16, rooms [][]int16) []int16 {
 	// Enrollment validation guarantees a nonempty room in every partition.
-	out := make([]int16, minPrecontext+len(pcm))
+	out := make([]int16, minPrecontext+len(pcm)+minPostSlack)
 	fillBackground(out[:minPrecontext], rooms[0], nil, false)
 	copy(out[minPrecontext:], pcm)
+	fillBackground(out[minPrecontext+len(pcm):], rooms[0], nil, false)
 	return out
 }
 
 // augmentNegativeTake builds one deterministic augmented variant of a training
 // hard-negative / confusable recording: speed perturbation, gain, optional
 // peaking EQ and peak-aligned room reverb, real-room preroll and room noise.
+// It returns the augmented PCM and the exact preroll length before the clip.
 // Only training-split negatives are augmented; tune/final-test stay untouched.
-func augmentNegativeTake(rng *rand.Rand, pcm []int16, rooms [][]int16) []int16 {
+func augmentNegativeTake(rng *rand.Rand, pcm []int16, rooms [][]int16) ([]int16, int) {
 	capped := capPCM(pcm)
 	speed := augSpeedMin + rng.Float64()*(augSpeedMax-augSpeedMin)
 	seg := resampleLinear(capped, speed)
 	if len(seg) == 0 {
-		return warmNegative(capped, rooms)
+		return warmNegative(capped, rooms), minPrecontext
 	}
 	preLen := minPrecontext + rng.IntN(precontextJitter/2+1)
-	postLen := 4800 + rng.IntN(4800) // 0.3..0.6 s tail for reverb decay
+	postLen := minPostSlack + rng.IntN(4800) // 0.8..1.1 s tail for reverb & delayed windows
 	total := preLen + len(seg) + postLen
 	mix := make([]float64, total)
 
@@ -697,7 +703,7 @@ func augmentNegativeTake(rng *rand.Rand, pcm []int16, rooms [][]int16) []int16 {
 	for i, v := range mix {
 		out[i] = clamp16(v)
 	}
-	return out
+	return out, preLen
 }
 
 // capPCM bounds a negative recording so one long file cannot exhaust device

@@ -165,6 +165,7 @@ type provenanceStream struct {
 	SourceID           string  `json:"source_id"`
 	Input              string  `json:"input"`
 	InputSHA256        string  `json:"input_sha256"`
+	PCMSHA256          string  `json:"pcm_sha256,omitempty"`
 	InputURL           string  `json:"input_url,omitempty"`
 	SourceRef          string  `json:"source_ref,omitempty"`
 	Language           string  `json:"language,omitempty"`
@@ -282,6 +283,7 @@ func run() error {
 	}
 	var payloadBytes int64
 	var originalSamplesTotal int64
+	seenPCM := make(map[string]string, len(m.Streams))
 	for i, st := range m.Streams {
 		path, err := resolveInput(baseDir, st.Path)
 		if err != nil {
@@ -292,10 +294,14 @@ func run() error {
 			return fmt.Errorf("stream %q: %w", st.ID, err)
 		}
 		streamPath := filepath.Join(tmpDir, fmt.Sprintf("stream-%04d.f16", i))
-		frames, samples, info, err := exportStream(assets, path, prefix, *chunkSamples, streamPath)
+		frames, samples, info, pcmSum, err := exportStream(assets, path, prefix, *chunkSamples, streamPath)
 		if err != nil {
 			return fmt.Errorf("stream %q (%s): %w", st.ID, path, err)
 		}
+		if prev, dup := seenPCM[pcmSum]; dup {
+			return fmt.Errorf("stream %q duplicates decoded PCM already used by %q", st.ID, prev)
+		}
+		seenPCM[pcmSum] = st.ID
 		if frames == 0 {
 			return fmt.Errorf("stream %q (%s): too short: %d samples, need at least %d for one embedding",
 				st.ID, path, samples, oww.FirstEmbeddingSamples)
@@ -326,6 +332,7 @@ func run() error {
 			SourceID:           st.SourceID,
 			Input:              path,
 			InputSHA256:        sum,
+			PCMSHA256:          pcmSum,
 			InputURL:           strings.TrimSpace(st.URL),
 			SourceRef:          strings.TrimSpace(st.SourceRef),
 			Language:           strings.TrimSpace(firstNonEmpty(st.Language, src.Language)),
@@ -914,22 +921,22 @@ func openPCM16WAV(path string) (*os.File, wavInfo, error) {
 // windows contain real background instead of the cold zero state. It returns
 // the number of embeddings, the number of original body samples (prefix
 // excluded) and the WAV layout.
-func exportStream(assets *oww.Assets, path string, prefix []int16, chunkSamples int, dst string) (frames int, samples int64, info wavInfo, err error) {
+func exportStream(assets *oww.Assets, path string, prefix []int16, chunkSamples int, dst string) (frames int, samples int64, info wavInfo, pcmSHA256 string, err error) {
 	if len(prefix) != prerollSamples {
-		return 0, 0, wavInfo{}, fmt.Errorf("preroll has %d samples, expected %d", len(prefix), prerollSamples)
+		return 0, 0, wavInfo{}, "", fmt.Errorf("preroll has %d samples, expected %d", len(prefix), prerollSamples)
 	}
 	f, info, err := openPCM16WAV(path)
 	if err != nil {
-		return 0, 0, wavInfo{}, err
+		return 0, 0, wavInfo{}, "", err
 	}
 	defer f.Close()
 	front, err := oww.NewFrontend(assets)
 	if err != nil {
-		return 0, 0, wavInfo{}, err
+		return 0, 0, wavInfo{}, "", err
 	}
 	out, err := os.Create(dst)
 	if err != nil {
-		return 0, 0, wavInfo{}, err
+		return 0, 0, wavInfo{}, "", err
 	}
 	defer func() {
 		if cerr := out.Close(); err == nil && cerr != nil {
@@ -963,10 +970,11 @@ func exportStream(assets *oww.Assets, path string, prefix []int16, chunkSamples 
 			end = len(prefix)
 		}
 		if err := feed(prefix[off:end]); err != nil {
-			return 0, 0, wavInfo{}, err
+			return 0, 0, wavInfo{}, "", err
 		}
 	}
 
+	pcmHash := sha256.New()
 	buf := make([]byte, chunkSamples*2)
 	for off := int64(0); off < info.dataSize; {
 		n := int64(len(buf))
@@ -974,25 +982,26 @@ func exportStream(assets *oww.Assets, path string, prefix []int16, chunkSamples 
 			n = remain
 		}
 		if n%2 != 0 {
-			return 0, 0, wavInfo{}, errors.New("truncated int16 sample")
+			return 0, 0, wavInfo{}, "", errors.New("truncated int16 sample")
 		}
 		if _, rerr := f.ReadAt(buf[:n], info.dataOffset+off); rerr != nil {
-			return 0, 0, wavInfo{}, fmt.Errorf("read PCM at %d: %w", off, rerr)
+			return 0, 0, wavInfo{}, "", fmt.Errorf("read PCM at %d: %w", off, rerr)
 		}
+		pcmHash.Write(buf[:n])
 		pcm := make([]int16, n/2)
 		for i := range pcm {
 			pcm[i] = int16(binary.LittleEndian.Uint16(buf[i*2 : i*2+2]))
 		}
 		if err := feed(pcm); err != nil {
-			return 0, 0, wavInfo{}, err
+			return 0, 0, wavInfo{}, "", err
 		}
 		samples += n / 2
 		off += n
 	}
 	if err := out.Sync(); err != nil {
-		return 0, 0, wavInfo{}, err
+		return 0, 0, wavInfo{}, "", err
 	}
-	return frames, samples, info, nil
+	return frames, samples, info, hex.EncodeToString(pcmHash.Sum(nil)), nil
 }
 
 // float32ToFloat16 converts a finite float32 to IEEE 754 binary16 with

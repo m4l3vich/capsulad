@@ -332,7 +332,7 @@ func Train(ctx context.Context, en Enrollment, opts TrainOptions) (*Classifier, 
 	// classifier's real operating conditions.
 	addNegative := func(pcm []int16, prerollRooms [][]int16) {
 		addTask(func() ([]int16, int, int, error) {
-			return warmNegative(capPCM(pcm), prerollRooms), -1, -1, nil
+			return warmNegative(capPCM(pcm), prerollRooms), -1, minPrecontext, nil
 		})
 	}
 	trainFalseStart := len(tasks)
@@ -350,7 +350,8 @@ func Train(ctx context.Context, en Enrollment, opts TrainOptions) (*Classifier, 
 					derivedSeed(opts.Seed^0x517cc1b727220a95, idx, variant),
 					derivedSeed(opts.Seed^0x9e3779b97f4a7c15, variant, idx),
 				))
-				return augmentNegativeTake(rng, rawFalse, trainRooms), -1, -1, nil
+				pcm, preLen := augmentNegativeTake(rng, rawFalse, trainRooms)
+				return pcm, -1, preLen, nil
 			})
 		}
 	}
@@ -465,7 +466,13 @@ func Train(ctx context.Context, en Enrollment, opts TrainOptions) (*Classifier, 
 			positives = append(positives, TrainingExample{Features: sig.window(e), Positive: true})
 		}
 		start := max(first-5, ContextFrames-1)
+		prefixLimit := min(minPrecontext, sig.wordStart)
 		for e := start; e < first; e++ {
+			// Keep partial negatives strictly disjoint from clean prefix windows
+			// so short words never enter the canonical negative pool twice.
+			if oww.EmbeddingEnd(e) <= prefixLimit {
+				continue
+			}
 			partialNegatives = append(partialNegatives, TrainingExample{Features: sig.window(e), Positive: false})
 		}
 		// Post-word tail negatives after the positive grace band teach the
@@ -494,9 +501,13 @@ func Train(ctx context.Context, en Enrollment, opts TrainOptions) (*Classifier, 
 	var falseNegatives []TrainingExample
 	for i := trainFalseStart; i < trainFalseStart+trainFalseCount; i++ {
 		sig := &embedded[i]
-		// Skip pure-preroll room windows (already covered by room/prefix pools)
-		// so every false-negative slot targets the actual confusable audio.
-		falseNegatives = appendPostPrerollNegativeWindows(falseNegatives, sig.flat, sig.count, minPrecontext)
+		// Skip pure-preroll room windows (using each signal's exact preroll
+		// length) so every false-negative slot targets actual confusable audio.
+		preroll := sig.wordEnd
+		if preroll < minPrecontext {
+			preroll = minPrecontext
+		}
+		falseNegatives = appendPostPrerollNegativeWindows(falseNegatives, sig.flat, sig.count, preroll)
 	}
 	var localNegatives []TrainingExample
 	localNegatives = append(localNegatives, falseNegatives...)
@@ -665,7 +676,7 @@ func Train(ctx context.Context, en Enrollment, opts TrainOptions) (*Classifier, 
 			tuneNegs:  tuneNegEvals,
 		}
 		if tuneErr != nil {
-			if firstTuneFailure == nil || cand.tuning.best.Detected > firstTuneFailure.tuning.best.Detected {
+			if firstTuneFailure == nil || betterGateFailure(cand.tuning.best, firstTuneFailure.tuning.best) {
 				firstTuneFailure = cand
 			}
 		} else {
@@ -684,6 +695,18 @@ func Train(ctx context.Context, en Enrollment, opts TrainOptions) (*Classifier, 
 				"the tune split never detected this recording at a feasible threshold", "this recording false-fired on the tune split")
 		}
 		return nil, firstTuneFailure.tuneErr
+	}
+	if chosen.auxTune.FalseActivations > 0 {
+		// Reject a candidate that already failed the auxiliary CNEG tune veto
+		// BEFORE touching final_test, keeping the final partition untouched.
+		var failed failureCollector
+		failed.threshold = chosen.tuning.threshold
+		failed.cause(CauseAuxiliaryGateFailed, fmt.Sprintf(
+			"auxiliary off-policy corpus guard failed: %d false activations on CNEG tune streams at threshold %.3f; final_test was not consumed — inspect the selected takes and retrain",
+			chosen.auxTune.FalseActivations, chosen.tuning.threshold))
+		failed.split(metricsToSplit(SplitTune, chosen.tuning.chosen))
+		failed.split(metricsToSplit(SplitAuxTune, chosen.auxTune))
+		return nil, failed.err()
 	}
 	clf := chosen.clf
 	fitLosses := chosen.losses
@@ -861,14 +884,21 @@ func addGateTakeFailures(failure *TrainingFailure, cause FailureCause, threshold
 		if !out.detected {
 			detail := wordDetail
 			if out.falseActivations > 0 {
-				detail = fmt.Sprintf("%s (also had %d premature/spurious activation(s), first at %+d ms vs wordEnd)",
-					wordDetail, out.falseActivations, out.firstFalseOffsetMS)
+				detail = fmt.Sprintf("%s (also had %d premature/spurious activation(s), first at %+d ms vs wordEnd; word=%d..%d ms, peak2=%.3f)",
+					wordDetail, out.falseActivations, out.firstFalseOffsetMS,
+					word.wordStart*1000/enrollmentSampleRate, word.wordEnd*1000/enrollmentSampleRate,
+					peakConsecutiveScore(word.scores))
+			} else if len(word.scores) > 0 {
+				detail = fmt.Sprintf("%s (word=%d..%d ms, peak2=%.3f)",
+					wordDetail, word.wordStart*1000/enrollmentSampleRate, word.wordEnd*1000/enrollmentSampleRate,
+					peakConsecutiveScore(word.scores))
 			}
 			failure.Takes = append(failure.Takes, FailingTake{Partition: "word", Index: index, Cause: cause, Detail: detail})
 		} else if out.falseActivations > 0 {
 			failure.Takes = append(failure.Takes, FailingTake{Partition: "word", Index: index, Cause: cause,
-				Detail: fmt.Sprintf("word recording had %d premature/spurious activation(s), first at %+d ms vs wordEnd",
-					out.falseActivations, out.firstFalseOffsetMS)})
+				Detail: fmt.Sprintf("word recording had %d premature/spurious activation(s), first at %+d ms vs wordEnd (word=%d..%d ms)",
+					out.falseActivations, out.firstFalseOffsetMS,
+					word.wordStart*1000/enrollmentSampleRate, word.wordEnd*1000/enrollmentSampleRate)})
 		}
 	}
 	refs := negativeRefs(rooms, speech, falses)
@@ -880,8 +910,26 @@ func addGateTakeFailures(failure *TrainingFailure, cause FailureCause, threshold
 		if i < len(refs) {
 			ref = refs[i]
 		}
-		failure.Takes = append(failure.Takes, FailingTake{Partition: ref.partition, Index: ref.index, Cause: cause, Detail: negativeDetail})
+		detail := negativeDetail
+		if peak := peakConsecutiveScore(negative.scores); peak > 0 {
+			detail = fmt.Sprintf("%s (peak2=%.3f)", negativeDetail, peak)
+		}
+		failure.Takes = append(failure.Takes, FailingTake{Partition: ref.partition, Index: ref.index, Cause: cause, Detail: detail})
 	}
+}
+
+func peakConsecutiveScore(scores []float64) float64 {
+	best := 0.0
+	for i := 1; i < len(scores); i++ {
+		if math.IsNaN(scores[i-1]) || math.IsNaN(scores[i]) {
+			continue
+		}
+		pair := min(scores[i-1], scores[i])
+		if pair > best {
+			best = pair
+		}
+	}
+	return best
 }
 
 func (o TrainOptions) withDefaults() TrainOptions {
@@ -1520,6 +1568,77 @@ func betterTuneCandidate(a calibration, auxA gateMetrics, b calibration, auxB ga
 	return a.threshold > b.threshold
 }
 
+// betterGateFailure ranks two failing tune candidates consistently: higher
+// recall first, then fewer false activations.
+func betterGateFailure(a, b gateMetrics) bool {
+	if a.Detected != b.Detected {
+		return a.Detected > b.Detected
+	}
+	return a.FalseActivations < b.FalseActivations
+}
+
+// candidateThresholds builds the ordered tune-split threshold search points:
+// the uniform 0.05..0.99 grid plus exact midpoints between every pair of
+// distinct consecutive-pair policy breakpoints in [thresholdMin, 1.0) so no
+// representable feasible interval is missed by quantization or upper capping.
+func candidateThresholds(words, negatives []evalSignal) []float64 {
+	steps := int(math.Round((thresholdMax - thresholdMin) / thresholdStep))
+	grid := make([]float64, 0, steps+64)
+	for i := range steps + 1 {
+		grid = append(grid, thresholdMin+float64(i)*thresholdStep)
+	}
+	breaks := []float64{thresholdMin}
+	collect := func(sigs []evalSignal) {
+		for _, sig := range sigs {
+			for i := 1; i < len(sig.scores); i++ {
+				a, b := sig.scores[i-1], sig.scores[i]
+				if math.IsNaN(a) || math.IsNaN(b) {
+					continue
+				}
+				p := min(a, b)
+				if p >= thresholdMin && p < 1.0 {
+					breaks = append(breaks, p)
+				}
+			}
+		}
+	}
+	collect(words)
+	collect(negatives)
+	sort.Float64s(breaks)
+	uniq := breaks[:0]
+	for _, v := range breaks {
+		if len(uniq) == 0 || v != uniq[len(uniq)-1] {
+			uniq = append(uniq, v)
+		}
+	}
+	for i := 1; i < len(uniq); i++ {
+		mid := uniq[i-1] + (uniq[i]-uniq[i-1])/2
+		if mid > uniq[i-1] && mid < uniq[i] {
+			grid = append(grid, mid)
+		} else if next := math.Nextafter(uniq[i-1], 1.0); next < uniq[i] {
+			grid = append(grid, next)
+		}
+		// Include the upper endpoint itself because >= threshold activates at p.
+		grid = append(grid, uniq[i])
+	}
+	if last := uniq[len(uniq)-1]; last < 1.0 {
+		if above := math.Nextafter(last, 1.0); above < 1.0 {
+			grid = append(grid, above)
+		}
+	}
+	sort.Float64s(grid)
+	out := grid[:0]
+	for _, t := range grid {
+		if t < thresholdMin || t >= 1.0 {
+			continue
+		}
+		if len(out) == 0 || t != out[len(out)-1] {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
 // calibrateThreshold searches the tune split for a feasible operating point.
 // The feasible interval's midpoint is used so the choice keeps margin from
 // both the recall floor and false activations. The final test never takes part.
@@ -1530,17 +1649,16 @@ func calibrateThreshold(words, negatives []evalSignal) (calibration, error) {
 		return calibration{}, &TrainingFailure{Causes: []FailureCause{CauseInsufficientHeldout},
 			Detail: "no held-out tune word recordings"}
 	}
-	steps := int(math.Round((thresholdMax - thresholdMin) / thresholdStep))
+	thresholds := candidateThresholds(words, negatives)
 	var feasible []float64
-	best := gateMetrics{}
-	bestAt := thresholdMin
-	for i := range steps + 1 {
-		t := thresholdMin + float64(i)*thresholdStep
+	best := measurePolicy(words, negatives, thresholds[0])
+	bestAt := thresholds[0]
+	for _, t := range thresholds {
 		m := measurePolicy(words, negatives, t)
 		if m.passes() {
 			feasible = append(feasible, t)
 		}
-		if m.Detected > best.Detected || (m.Detected == best.Detected && m.FalseActivations < best.FalseActivations) {
+		if betterGateFailure(m, best) {
 			best = m
 			bestAt = t
 		}

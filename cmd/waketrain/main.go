@@ -42,19 +42,24 @@ func run() error {
 		return runWorker()
 	}
 	var (
-		samplesDir = flag.String("samples", "", "directory with *_word.wav and *_background.wav recordings (required)")
-		ambientDir = flag.String("ambient", "", "extra directory of room/background *.wav recordings")
-		speechDir  = flag.String("speech", "", "directory of unrelated-speech *.wav recordings")
-		falseDir   = flag.String("false", "", "directory of hard-negative *.wav recordings (no wake word)")
-		negPath    = flag.String("negatives", "", "CNEG0002 licensed warmed negative-feature corpus (required)")
-		outPath    = flag.String("out", "", "output classifier JSON path (required)")
-		seed       = flag.Uint64("seed", 1, "deterministic training seed")
-		seeds      = flag.Int("seeds", 1, "number of candidate seeds to evaluate on tune before final test")
-		name       = flag.String("name", "", "model id, e.g. hey_capsula (required)")
-		display    = flag.String("display", "", "human-readable model name (defaults to -name)")
-		language   = flag.String("language", "en", "model language tag")
+		inspectWord = flag.String("inspect-word", "", "validate a single 16 kHz WAV with native DSP + trimWord and print JSON")
+		samplesDir  = flag.String("samples", "", "directory with *_word.wav and *_background.wav recordings (required)")
+		ambientDir  = flag.String("ambient", "", "extra directory of room/background *.wav recordings")
+		speechDir   = flag.String("speech", "", "directory of unrelated-speech *.wav recordings")
+		falseDir    = flag.String("false", "", "directory of hard-negative *.wav recordings (no wake word)")
+		negPath     = flag.String("negatives", "", "CNEG0002 licensed warmed negative-feature corpus (required)")
+		outPath     = flag.String("out", "", "output classifier JSON path (required)")
+		seed        = flag.Uint64("seed", 1, "deterministic training seed")
+		seeds       = flag.Int("seeds", 1, "number of candidate seeds to evaluate on tune before final test")
+		name        = flag.String("name", "", "model id, e.g. hey_capsula (required)")
+		display     = flag.String("display", "", "human-readable model name (defaults to -name)")
+		language    = flag.String("language", "en", "model language tag")
 	)
 	flag.Parse()
+
+	if *inspectWord != "" {
+		return runInspectWord(*inspectWord)
+	}
 
 	if *samplesDir == "" || *negPath == "" || *outPath == "" || *name == "" {
 		flag.Usage()
@@ -177,6 +182,46 @@ func percentText(v any) string {
 		return fmt.Sprintf("%.0f%%", f*100)
 	}
 	return "?"
+}
+
+// runInspectWord validates one WAV file through the exact production DSP and
+// native trimWord path used during training and prints a JSON summary.
+func runInspectWord(path string) error {
+	pcm, err := readWAV(path)
+	if err != nil {
+		return err
+	}
+	prov, found, err := audio.ReadCaptureProvenance(path)
+	if err != nil {
+		return err
+	}
+	if !found || prov.ProcessingTap == "" {
+		out, tap := audio.ProcessCaptureS16(pcm, audio.CaptureDSPOptions{})
+		if tap != audio.CaptureProcessingTap {
+			return fmt.Errorf("%s: capture DSP profile %q unavailable", path, audio.CaptureProcessingTap)
+		}
+		pcm = out
+	} else if prov.ProcessingTap != audio.CaptureProcessingTap {
+		return fmt.Errorf("%s: unsupported capture tap %q", path, prov.ProcessingTap)
+	}
+	start, end, trimErr := wakeword.InspectWordTake(pcm)
+	report := map[string]any{
+		"ok":      trimErr == nil,
+		"clip_ms": len(pcm) * 1000 / 16000,
+	}
+	if trimErr != nil {
+		report["error"] = trimErr.Error()
+	} else {
+		report["start_ms"] = start * 1000 / 16000
+		report["end_ms"] = end * 1000 / 16000
+		report["duration_ms"] = (end - start) * 1000 / 16000
+	}
+	raw, err := json.Marshal(report)
+	if err != nil {
+		return err
+	}
+	fmt.Println(string(raw))
+	return nil
 }
 
 // enrollmentInputs records the preprocessing and file paths the loaded takes carry.

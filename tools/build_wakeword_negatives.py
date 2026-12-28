@@ -260,7 +260,7 @@ def validate_manifest(
             "split": split,
             "resolved_input": path,
         }
-        for optional in ("url", "source_ref", "sha256", "language"):
+        for optional in ("url", "source_ref", "sha256", "language", "group"):
             value = item.get(optional)
             if value is not None and str(value).strip():
                 stream[optional] = str(value).strip()
@@ -283,6 +283,26 @@ def sha256_file(path: Path) -> str:
     with path.open("rb") as fh:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
             digest.update(chunk)
+    return digest.hexdigest()
+
+
+def pcm_sha256_wav(path: Path) -> str:
+    """Hash canonical 16 kHz mono 16-bit PCM frames, ignoring WAV header/padding bytes."""
+    digest = hashlib.sha256()
+    try:
+        with wave.open(str(path), "rb") as wav:
+            if wav.getnchannels() != 1 or wav.getframerate() != 16000 or wav.getsampwidth() != 2:
+                fail(
+                    f"{path}: unexpected WAV layout {wav.getframerate()} Hz, "
+                    f"{wav.getnchannels()} ch, {wav.getsampwidth() * 8}-bit; need 16000/1/16"
+                )
+            while True:
+                chunk = wav.readframes(65536)
+                if not chunk:
+                    break
+                digest.update(chunk)
+    except (wave.Error, EOFError, OSError) as exc:
+        fail(f"cannot read canonical PCM from {path}: {exc}")
     return digest.hexdigest()
 
 
@@ -373,6 +393,7 @@ def build_resolved_manifest(
     receipts: list[dict] = []
     skipped: list[dict] = []
     seen_hashes: dict[str, str] = {}
+    seen_pcm_hashes: dict[str, str] = {}
     for index, stream in enumerate(streams):
         src: Path = stream["resolved_input"]
         source_hash = sha256_file(src)
@@ -403,12 +424,19 @@ def build_resolved_manifest(
                 f"stream {stream['id']!r}: {frames} frames exceeds limit "
                 f"{MAX_NEGATIVES_FRAMES} (64 MiB payload)"
             )
+        pcm_hash = pcm_sha256_wav(dst)
         if source_hash in seen_hashes:
             fail(
                 f"stream {stream['id']!r} duplicates audio content already used by "
                 f"{seen_hashes[source_hash]!r}; refusing to fake repeats as hours"
             )
+        if pcm_hash in seen_pcm_hashes:
+            fail(
+                f"stream {stream['id']!r} duplicates decoded PCM audio already used by "
+                f"{seen_pcm_hashes[pcm_hash]!r}; refusing train/test audio leakage"
+            )
         seen_hashes[source_hash] = stream["id"]
+        seen_pcm_hashes[pcm_hash] = stream["id"]
         out_stream = {
             "id": stream["id"],
             "source_id": stream["source_id"],
@@ -429,6 +457,7 @@ def build_resolved_manifest(
                 "source_sha256": source_hash,
                 "converted_path": str(dst),
                 "converted_sha256": sha256_file(dst),
+                "pcm_sha256": pcm_hash,
                 "original_samples": samples,
                 "preroll_samples": PREROLL_SAMPLES,
                 "frames": frames,

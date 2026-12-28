@@ -17,8 +17,11 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import gzip
 import hashlib
+import http.client
 import importlib.metadata
+import inspect
 import io
 import json
 import math
@@ -28,11 +31,14 @@ import re
 import shlex
 import shutil
 import signal
+import socket
+import ssl
 import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import unicodedata
 import urllib.error
@@ -110,6 +116,38 @@ COMMON_CONFUSABLE_POOL: dict[str, tuple[str, ...]] = {
         "command", "captain", "calendar", "camera", "corridor", "controller", "conditioner",
         "telephone", "television", "weather", "timer", "alarm", "music", "radio", "kitchen",
         "morning", "evening", "minute", "second", "speaker", "volume",
+    ),
+    "de": (
+        "Alexa", "Siri", "Capsula", "Computer", "Kalender", "Kamera", "Küche", "Wetter",
+        "Wecker", "Musik", "Radio", "Telefon", "Fernseher", "Minute", "Sekunde", "Zimmer",
+    ),
+    "fr": (
+        "Alexa", "Siri", "Capsula", "Ordinateur", "Calendrier", "Caméra", "Cuisine", "Météo",
+        "Réveil", "Musique", "Radio", "Téléphone", "Télévision", "Minute", "Seconde", "Salon",
+    ),
+    "es": (
+        "Alexa", "Siri", "Capsula", "Computadora", "Calendario", "Cámara", "Cocina", "Tiempo",
+        "Alarma", "Música", "Radio", "Teléfono", "Televisor", "Minuto", "Segundo", "Habitación",
+    ),
+    "it": (
+        "Alexa", "Siri", "Capsula", "Computer", "Calendario", "Camera", "Cucina", "Meteo",
+        "Sveglia", "Musica", "Radio", "Telefono", "Televisione", "Minuto", "Secondo", "Stanza",
+    ),
+    "pt": (
+        "Alexa", "Siri", "Capsula", "Computador", "Calendário", "Câmera", "Cozinha", "Tempo",
+        "Alarme", "Música", "Rádio", "Telefone", "Televisão", "Minuto", "Segundo", "Quarto",
+    ),
+    "zh": (
+        "小爱同学", "天猫精灵", "小度小度", "苹果", "天气", "闹钟", "音乐", "广播",
+        "厨房", "客厅", "手机", "电视", "分钟", "时间", "灯光", "音量",
+    ),
+    "ja": (
+        "アレクサ", "シリ", "カプスラ", "天気", "アラーム", "音楽", "ラジオ", "電話",
+        "テレビ", "キッチン", "時間", "カレンダー", "タイマー", "カメラ", "音量", "照明",
+    ),
+    "ko": (
+        "알렉사", "시리", "캡슐라", "날씨", "알람", "음악", "라디오", "전화",
+        "텔레비전", "주방", "시간", "달력", "타이머", "카메라", "음량", "조명",
     ),
 }
 
@@ -195,15 +233,55 @@ EVERYDAY_PHRASES: dict[str, tuple[str, ...]] = {
         "thank you very much for your help",
         "tell me a quick joke",
     ),
+    "de": (
+        "mach das Licht an", "mach das Licht aus", "wie ist das Wetter heute",
+        "stell einen Timer auf fünf Minuten", "mach es leiser", "mach es lauter",
+        "wie spät ist es gerade", "spiel etwas Musik", "spiel das Radio",
+        "nächster Titel", "Pause", "guten Morgen", "gute Nacht", "vielen Dank",
+    ),
+    "fr": (
+        "allume la lumière", "éteins la lumière du salon", "quel temps fait-il aujourd'hui",
+        "mets un minuteur de cinq minutes", "baisse le volume", "monte le volume",
+        "quelle heure est-il", "mets de la musique", "mets la radio",
+        "piste suivante", "pause", "bonjour", "bonne nuit", "merci beaucoup",
+    ),
+    "es": (
+        "enciende la luz", "apaga la luz de la cocina", "qué tiempo hace hoy",
+        "pon un temporizador de cinco minutos", "baja el volumen", "sube el volumen",
+        "qué hora es ahora", "pon algo de música", "pon la radio",
+        "siguiente canción", "pausa", "buenos días", "buenas noches", "muchas gracias",
+    ),
+    "it": (
+        "accendi la luce", "spegni la luce in cucina", "che tempo fa oggi",
+        "imposta un timer di cinque minuti", "abbassa il volume", "alza il volume",
+        "che ore sono adesso", "metti un po' di musica", "accendi la radio",
+        "traccia successiva", "pausa", "buongiorno", "buonanotte", "grazie mille",
+    ),
+    "pt": (
+        "acende a luz", "apaga a luz da cozinha", "como está o tempo hoje",
+        "coloca um temporizador de cinco minutos", "abaixa o volume", "aumenta o volume",
+        "que horas são agora", "toca uma música", "liga o rádio",
+        "próxima faixa", "pausa", "bom dia", "boa noite", "muito obrigado",
+    ),
+    "zh": (
+        "打开客厅的灯", "关闭厨房的灯", "今天天气怎么样", "设置五分钟的计时器",
+        "声音小一点", "声音大一点", "现在几点了", "播放音乐", "打开收音机",
+        "下一首歌", "暂停播放", "早上好", "晚安", "非常感谢",
+    ),
+    "ja": (
+        "電気をつけて", "キッチンの電気を消して", "今日の天気はどうですか",
+        "五分のタイマーをセットして", "音量を下げて", "音量を上げて",
+        "今何時ですか", "音楽をかけて", "ラジオをつけて",
+        "次の曲", "一時停止", "おはようございます", "おやすみなさい", "ありがとうございます",
+    ),
+    "ko": (
+        "불 켜 줘", "주방 불 꺼 줘", "오늘 날씨가 어때", "오 분 타이머 맞춰 줘",
+        "소리 좀 줄여 줘", "소리 좀 키워 줘", "지금 몇 시야", "음악 틀어 줘",
+        "라디오 켜 줘", "다음 곡", "일시 정지", "좋은 아침이야", "잘 자", "고마워",
+    ),
 }
 
-CYRILLIC_TRANSLIT = {
-    "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e",
-    "ж": "zh", "з": "z", "и": "i", "й": "y", "к": "k", "л": "l", "м": "m",
-    "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u",
-    "ф": "f", "х": "h", "ц": "ts", "ч": "ch", "ш": "sh", "щ": "shch",
-    "ъ": "", "ы": "y", "ь": "", "э": "e", "ю": "yu", "я": "ya",
-}
+CYRILLIC_TRANSLIT = fetcher.CYRILLIC_TRANSLIT
 
 PHONETIC_SWAPS_RU = STRONG_CONSONANT_SWAPS_RU
 PHONETIC_SWAPS_LATIN = STRONG_CONSONANT_SWAPS_LATIN
@@ -229,18 +307,31 @@ WORKER_UPLOAD_PATHS = (
 
 
 def note(message: str) -> None:
-    print(f"synthetic-wakeword: {message}", file=sys.stderr, flush=True)
+    try:
+        print(f"synthetic-wakeword: {message}", file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass
 
 
-def run(command: list[str | Path], *, cwd: Path = ROOT, env: dict[str, str] | None = None) -> None:
-    # Subprocesses must not outlive a cancelled job.
+def run(
+    command: list[str | Path],
+    *,
+    cwd: Path = ROOT,
+    env: dict[str, str] | None = None,
+    timeout: float | None = None,
+) -> None:
+    # Subprocesses must not outlive a cancelled or timed-out job.
     with subprocess.Popen(
         [str(c) for c in command], cwd=cwd, env=env, stdin=subprocess.DEVNULL, start_new_session=True
     ) as proc:
         try:
-            status = proc.wait()
-        except KeyboardInterrupt:
-            os.killpg(proc.pid, signal.SIGKILL)
+            status = proc.wait(timeout=timeout)
+        except (KeyboardInterrupt, subprocess.TimeoutExpired):
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            proc.wait()
             raise
     if status:
         raise subprocess.CalledProcessError(status, command)
@@ -264,15 +355,7 @@ def detect_language(word: str) -> str:
 
 def transliterate_word(text: str) -> str:
     """Convert Cyrillic or accented Latin text to lowercase ASCII letters."""
-    lowered = text.casefold()
-    out = []
-    for ch in lowered:
-        if ch in CYRILLIC_TRANSLIT:
-            out.append(CYRILLIC_TRANSLIT[ch])
-        else:
-            decomposed = unicodedata.normalize("NFKD", ch)
-            out.append("".join(c for c in decomposed if not unicodedata.combining(c)))
-    return "".join(out)
+    return fetcher.transliterate_word(text)
 
 
 def derive_model_id(word: str) -> str:
@@ -288,8 +371,7 @@ def derive_model_id(word: str) -> str:
 
 
 def normalize_transcript(text: str) -> str:
-    cleaned = re.sub(r"[^\w\s]", " ", text.casefold().replace("ё", "е"))
-    return " ".join(cleaned.split())
+    return fetcher._normalize_text(text)
 
 
 def _levenshtein(a: str, b: str) -> int:
@@ -317,52 +399,60 @@ def _phonetic_similarity(a: str, b: str) -> float:
     return 1.0 - dist / max(len(a_c), len(b_c))
 
 
+def _script_family(text: str) -> str:
+    if re.search(r"[\u0400-\u04ff]", text):
+        return "cyrillic"
+    if re.search(r"[\u3040-\u30ff]", text):
+        return "kana"
+    if re.search(r"[\uac00-\ud7af\u1100-\u11ff]", text):
+        return "hangul"
+    if re.search(r"[\u4e00-\u9fff]", text):
+        return "han"
+    return "latin"
+
+
+def _canonical_latin_token(token: str) -> str | None:
+    return fetcher.canonical_latin_token(token)
+
+
+def _canonical_latin_phrase(norm_text: str) -> list[str] | None:
+    return fetcher.canonical_latin_phrase(norm_text)
+
+
 def asr_matches_word(transcript: str, word: str) -> bool:
     """Return True if Whisper's transcript is ONLY the spoken wakeword.
 
-    Accepts exact matches, transliterated matches (e.g. Whisper writing Latin
-    'Commandir' for Russian 'Командир'), and close edit distance for minor
-    spelling drift, while rejecting extra hallucinated words or repeated words
-    (e.g. 'Маруся, привет' or 'Маруся Маруся') that would stretch trimWord's
-    wordEnd and trigger premature-activation failures.
+    Enforces exact normalized token count so extra connected words or repeats
+    (e.g. 'Маруся да', 'Маруся ну', 'Маруся я', 'Маруся Маруся') are rejected.
+    Same-script checks require an exact normalized match (preventing stressed
+    vowel conflations like 'дом' vs 'дам' or competing names like 'Мируся' and
+    'Марусь'). Cross-script matches (e.g. Latin 'Commandir' for Cyrillic
+    'Командир') require every character in both strings to be transliterable
+    (so '播放Alexa' cannot strip '播放' to match 'Alexa') and require an exact
+    match after canonical transliteration and doubled-letter normalization.
     """
     norm_t = normalize_transcript(transcript)
     norm_w = normalize_transcript(word)
     if not norm_t or not norm_w:
         return False
-    compact_t = norm_t.replace(" ", "")
-    compact_w = norm_w.replace(" ", "")
-    if compact_t == compact_w:
-        return True
-    # Reject transcripts with extra words or repeated wakewords.
-    if len(compact_t) > len(compact_w) + max(2, len(compact_w) // 3):
+    tokens_t = norm_t.split()
+    tokens_w = norm_w.split()
+    if len(tokens_t) != len(tokens_w):
         return False
-    # Compare ASCII transliterations too (handles Latin spellings of Cyrillic words).
-    tr_t = re.sub(r"[^a-z0-9]+", "", transliterate_word(norm_t))
-    tr_w = re.sub(r"[^a-z0-9]+", "", transliterate_word(norm_w))
-    if tr_w and tr_t:
-        if tr_t == tr_w:
-            return True
-        if len(tr_w) >= 4 and _phonetic_similarity(tr_t, tr_w) >= 0.72:
-            return True
-    if len(compact_w) >= 4 and _phonetic_similarity(compact_t, compact_w) >= 0.72:
+    if norm_t == norm_w:
         return True
-    return False
+    if _script_family(norm_t) == _script_family(norm_w):
+        return False
+    canon_t = _canonical_latin_phrase(norm_t)
+    canon_w = _canonical_latin_phrase(norm_w)
+    if canon_t is None or canon_w is None:
+        return False
+    return canon_t == canon_w
 
 
 def asr_contains_exact_word(transcript: str, word: str) -> bool:
     """Return True if a negative clip accidentally spoke the wakeword itself."""
-    norm_t = normalize_transcript(transcript)
-    norm_w = normalize_transcript(word)
-    if not norm_t or not norm_w:
-        return False
-    if f" {norm_w} " in f" {norm_t} ":
-        return True
-    tr_t = normalize_transcript(transliterate_word(norm_t))
-    tr_w = normalize_transcript(transliterate_word(norm_w))
-    if tr_w and len(tr_w) >= 3 and f" {tr_w} " in f" {tr_t} ":
-        return True
-    return False
+    return fetcher.text_contains_phrase(transcript, word, allow_compound_substring=False)
 
 
 def _is_near_homophone(phrase: str, target: str) -> bool:
@@ -401,13 +491,13 @@ def _is_near_homophone(phrase: str, target: str) -> bool:
     return False
 
 
-def generate_confusables(word: str, language: str, extra: list[str] | None = None, *, limit: int = 64) -> list[str]:
+def generate_confusables(word: str, language: str, extra: list[str] | None = None) -> list[str]:
     """Build phonetically distinct hard-negative words/phrases without homophones.
 
-    Caps the unique phrase pool (default 64) by spreading evenly across large
-    user lists while keeping high-priority auto-generated onset/suffix
-    truncations and consonant swaps, so each confusable can be synthesized in
-    multiple distinct voices and appear in train as well as held-out splits.
+    Preserves ALL valid user-supplied confusables (never silently drops entries),
+    prepends high-priority auto-generated onset/suffix truncations and consonant
+    swaps, and fills with curated common confusables when no large user list is
+    provided.
     """
     norm_target = normalize_transcript(word)
     seen: set[str] = set()
@@ -422,8 +512,8 @@ def generate_confusables(word: str, language: str, extra: list[str] | None = Non
         norm = normalize_transcript(cleaned)
         if not norm or norm == norm_target:
             return
-        # Never include the exact wakeword standalone.
-        if f" {norm_target} " in f" {norm} ":
+        # Never include the exact wakeword (script-aware for CJK & spaced scripts).
+        if fetcher.text_contains_phrase(cleaned, word, allow_compound_substring=False):
             return
         if _is_near_homophone(cleaned, word):
             if from_user:
@@ -477,35 +567,20 @@ def generate_confusables(word: str, language: str, extra: list[str] | None = Non
     for name in COMMON_CONFUSABLE_POOL.get(language, COMMON_CONFUSABLE_POOL["en"]):
         add(name, fallback_items)
 
-    # Reserve room for auto-generated prefix/suffix truncations & swaps first,
-    # then sample evenly across large user lists so every section (onsets,
-    # rhymes, rhythm, cross-word phrases) is represented and repeated across
-    # multiple voices during synthesis.
-    cap = max(12, limit)
-    selected: list[str] = list(auto_items[: min(8, cap // 4)])
-    user_budget = cap - len(selected)
-    if len(user_items) <= user_budget:
-        selected.extend(user_items)
-    elif user_budget > 0:
-        step = len(user_items) / user_budget
-        for i in range(user_budget):
-            selected.append(user_items[int(i * step)])
-    if len(selected) < cap:
-        selected.extend(fallback_items[: cap - len(selected)])
-    return selected[:cap]
+    selected: list[str] = list(auto_items) + list(user_items)
+    if len(selected) < 32:
+        selected.extend(fallback_items[: max(0, 32 - len(selected))])
+    return selected
 
 
 def everyday_negatives(word: str, language: str) -> list[str]:
     """Return everyday commands and phrases in language, excluding any containing word."""
-    norm_target = normalize_transcript(word)
-    compact_target = norm_target.replace(" ", "")
     pool = EVERYDAY_PHRASES.get(language, EVERYDAY_PHRASES["en"])
     out = []
     for phrase in pool:
-        norm = normalize_transcript(phrase)
-        if not norm:
+        if not normalize_transcript(phrase):
             continue
-        if f" {norm_target} " in f" {norm} " or (len(compact_target) >= 3 and compact_target in norm.replace(" ", "")):
+        if fetcher.text_contains_phrase(phrase, word, allow_compound_substring=True):
             continue
         out.append(phrase)
     return out
@@ -531,19 +606,52 @@ def parse_confusables_arg(values: list[str] | None) -> list[str]:
 # --- Negative dataset preparation -------------------------------------------
 
 
+def _stream_group_key(stream: dict) -> str:
+    """Return the speaker/utterance isolation group for a stream."""
+    explicit = str(stream.get("group") or "").strip()
+    if explicit:
+        return explicit
+    if stream.get("source_id") == "librispeech":
+        # LibriSpeech utterance IDs end in <speaker>-<chapter>-<utt> (e.g.
+        # ls-test-clean-61-61-70968-0000 -> speaker 61).
+        sid = str(stream.get("id") or "")
+        match = re.search(r"(\d+)-(\d+)-(\d+)$", sid)
+        if match:
+            return f"ls-speaker:{match.group(1)}"
+        ref = str(stream.get("source_ref") or "")
+        ref_match = re.search(r"(\d+)-(\d+)-(\d+)\.flac$", ref)
+        if ref_match:
+            return f"ls-speaker:{ref_match.group(1)}"
+    return f"file:{stream['id']}"
+
+
 def reserve_enrollment(streams: list[dict], seed: int) -> list[dict]:
-    """Keep whole files out of CNEG if they are used for enrollment."""
+    """Keep whole files (and whole speech speaker/utterance groups) out of CNEG for enrollment."""
+    rng = random.Random(seed)
     reserved = []
     for kind in ("noise", "speech"):
         group = []
         for split in sorted(corpus.SPLITS):
             candidates = [s for s in streams if s["kind"] == kind and s["split"] == split]
-            retained = 2 if kind == "noise" else 1
-            if kind == "noise" and len(candidates) < retained:
-                raise corpus.CorpusError(f"need at least two noise files in {split} for CNEG preroll")
-            # A corpus noise stream must be warmed with a different noise file.
-            count = min(3, len(candidates) // 2, max(0, len(candidates) - retained))
-            group.extend(candidates[:count])
+            if kind == "noise":
+                rng.shuffle(candidates)
+                retained = 2
+                if len(candidates) < retained:
+                    raise corpus.CorpusError(f"need at least two noise files in {split} for CNEG preroll")
+                count = min(3, len(candidates) // 2, max(0, len(candidates) - retained))
+                group.extend(candidates[:count])
+            else:
+                by_group: dict[str, list[dict]] = {}
+                for s in candidates:
+                    by_group.setdefault(_stream_group_key(s), []).append(s)
+                group_keys = list(by_group.keys())
+                rng.shuffle(group_keys)
+                retained_groups = 1
+                count = min(3, len(group_keys) // 2, max(0, len(group_keys) - retained_groups))
+                for gk in group_keys[:count]:
+                    members = list(by_group[gk])
+                    rng.shuffle(members)
+                    group.append(members[0])
         if len(group) < 3:
             raise corpus.CorpusError(
                 f"not enough distinct {kind} files for enrollment and CNEG: need three reservable "
@@ -551,6 +659,26 @@ def reserve_enrollment(streams: list[dict], seed: int) -> list[dict]:
             )
         reserved.extend(group)
     return reserved
+
+
+def reserve_synth_floor_noise(streams: list[dict], reserved_ids: set[str], seed: int) -> list[dict]:
+    """Reserve up to 2 extra train-split noise files strictly for TTS room floors.
+
+    These files are excluded from BOTH CNEG and waketrain's -ambient pool so no
+    held-out room recording can ever leak into synthesized training/test clips.
+    When a minimal dataset has no spare noise files beyond the 2-file CNEG
+    preroll requirement, returns [] and synthesis falls back to synthetic pink
+    room noise instead of touching -ambient.
+    """
+    candidates = [
+        s for s in streams
+        if s["kind"] == "noise" and s["split"] == "train" and s["id"] not in reserved_ids
+    ]
+    if len(candidates) < 4:
+        return []
+    rng = random.Random(seed ^ 0x5A17)
+    rng.shuffle(candidates)
+    return candidates[: min(2, len(candidates) - 2)]
 
 
 def convert(src: Path, dst: Path, *, filters: str | None = None, limit: int | None = None) -> None:
@@ -579,6 +707,34 @@ def resolve_negatives_manifest(args: argparse.Namespace, work: Path) -> Path:
     )
 
 
+def _convert_and_hash_pcm(src: Path, dst: Path, *, limit: int | None = None) -> tuple[str, str]:
+    """Decode src to canonical 16 kHz mono s16le WAV, returning (full_pcm_sha256, clipped_pcm_sha256)."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    full_tmp = dst.with_suffix(".full.tmp.wav")
+    try:
+        convert(src, full_tmp)
+        full_pcm_hash = corpus.pcm_sha256_wav(full_tmp)
+        if limit is None:
+            os.replace(full_tmp, dst)
+            return full_pcm_hash, full_pcm_hash
+        max_frames = int(limit * 16000)
+        with wave.open(str(full_tmp), "rb") as src_wav:
+            params = src_wav.getparams()
+            frames = src_wav.readframes(max_frames)
+        with wave.open(str(dst), "wb") as dst_wav:
+            dst_wav.setnchannels(params.nchannels)
+            dst_wav.setsampwidth(params.sampwidth)
+            dst_wav.setframerate(params.framerate)
+            dst_wav.writeframes(frames)
+        dest_pcm_hash = corpus.pcm_sha256_wav(dst)
+        return full_pcm_hash, dest_pcm_hash
+    finally:
+        try:
+            full_tmp.unlink()
+        except FileNotFoundError:
+            pass
+
+
 def prepare_negatives(
     args: argparse.Namespace, manifest: Path, work: Path, result: Path, exporter: Path
 ) -> tuple[Path, list[dict]]:
@@ -586,30 +742,63 @@ def prepare_negatives(
     sources, streams, by_id = corpus.validate_manifest(corpus.load_json(manifest), manifest.parent)
     reserved = reserve_enrollment(streams, args.seed)
     reserved_ids = {s["id"] for s in reserved}
+    reserved_speech_groups = {_stream_group_key(s) for s in reserved if s["kind"] == "speech"}
+    synth_floors = reserve_synth_floor_noise(streams, reserved_ids, args.seed)
+    synth_floor_ids = {s["id"] for s in synth_floors}
+    all_excluded_ids = reserved_ids | synth_floor_ids | {
+        s["id"] for s in streams
+        if s["kind"] == "speech" and _stream_group_key(s) in reserved_speech_groups
+    }
     receipts = []
-    seen_hashes = set()
+    seen_hashes: set[str] = set()
+    seen_pcm_hashes: set[str] = set()
     for index, stream in enumerate(reserved):
         src = stream["resolved_input"]
         digest = corpus.sha256_file(src)
-        if digest in seen_hashes:
-            raise corpus.CorpusError(f"duplicate enrollment audio: {stream['id']}")
-        seen_hashes.add(digest)
         kind = stream["kind"]
         dest = work / kind / f"{index:04d}-{corpus.safe_stem(stream['id'])}.wav"
-        dest.parent.mkdir(exist_ok=True)
-        convert(src, dest, limit=8 if kind == "noise" else 4)
+        full_pcm_hash, dest_pcm_hash = _convert_and_hash_pcm(src, dest, limit=8 if kind == "noise" else 4)
+        if digest in seen_hashes or full_pcm_hash in seen_pcm_hashes or dest_pcm_hash in seen_pcm_hashes:
+            raise corpus.CorpusError(f"duplicate enrollment audio: {stream['id']}")
+        seen_hashes.add(digest)
+        seen_pcm_hashes.add(full_pcm_hash)
+        seen_pcm_hashes.add(dest_pcm_hash)
         with wave.open(str(dest), "rb") as wav:
             if wav.getnframes() < (16000 if kind == "noise" else 8000):
                 raise corpus.CorpusError(f"{stream['id']}: selected {kind} take is too short")
         receipts.append({
             **{k: v for k, v in stream.items() if k != "resolved_input"},
+            "role": "enrollment",
             "source": by_id[stream["source_id"]],
             "source_sha256": digest,
+            "pcm_sha256": full_pcm_hash,
+            "wav_sha256": corpus.sha256_file(dest),
+        })
+    for index, stream in enumerate(synth_floors):
+        src = stream["resolved_input"]
+        digest = corpus.sha256_file(src)
+        dest = work / "synth-floor" / f"{index:04d}-{corpus.safe_stem(stream['id'])}.wav"
+        full_pcm_hash, dest_pcm_hash = _convert_and_hash_pcm(src, dest, limit=12)
+        if digest in seen_hashes or full_pcm_hash in seen_pcm_hashes or dest_pcm_hash in seen_pcm_hashes:
+            try:
+                dest.unlink()
+            except FileNotFoundError:
+                pass
+            continue
+        seen_hashes.add(digest)
+        seen_pcm_hashes.add(full_pcm_hash)
+        seen_pcm_hashes.add(dest_pcm_hash)
+        receipts.append({
+            **{k: v for k, v in stream.items() if k != "resolved_input"},
+            "role": "synth_floor",
+            "source": by_id[stream["source_id"]],
+            "source_sha256": digest,
+            "pcm_sha256": full_pcm_hash,
             "wav_sha256": corpus.sha256_file(dest),
         })
     remaining = []
     for stream in streams:
-        if stream["id"] not in reserved_ids:
+        if stream["id"] not in all_excluded_ids:
             row = {k: v for k, v in stream.items() if k != "resolved_input"}
             remaining.append({**row, "path": str(stream["resolved_input"])})
     remaining_sources = {s["source_id"] for s in remaining}
@@ -626,8 +815,11 @@ def prepare_negatives(
          "--work", work / "corpus-work"])
     audit = corpus.read_json_maybe_gzip(provenance)
     for row in audit["streams"]:
-        if row["source_sha256"] in seen_hashes:
-            raise corpus.CorpusError(f"{row['id']}: corpus audio duplicates an enrollment take")
+        row_pcm = row.get("pcm_sha256")
+        if not isinstance(row_pcm, str) or not row_pcm:
+            raise corpus.CorpusError(f"{row['id']}: corpus provenance missing pcm_sha256")
+        if row["source_sha256"] in seen_hashes or row_pcm in seen_pcm_hashes:
+            raise corpus.CorpusError(f"{row['id']}: corpus audio duplicates an enrollment take or synthesis floor")
     return negatives, receipts
 
 
@@ -748,36 +940,51 @@ def _trim_negative_tts_pcm(pcm, rate: int, *, max_dur_s: float = 6.0):
 def _mix_room_floor_wav(
     src_wav: Path,
     dst_wav: Path,
-    room_clips: list[list[int]],
+    room_clips: list[tuple[str, list[int]]] | list[list[int]],
     rng: random.Random,
     *,
     lead_samples: int = 5600,   # 350 ms
     tail_samples: int = 7200,   # 450 ms
-) -> None:
+) -> dict[str, object]:
     """Pad a 16 kHz mono WAV with quiet real room floor instead of digital zeros.
 
     Capsulad's padOriginal tiles the recording's own pre/post regions as context
     for held-out evaluation; digital silence would fabricate an artificial
-    acoustic floor never seen by a real microphone.
+    acoustic floor never seen by a real microphone. When no disjoint synthesis
+    room clips are available, falls back to a band-limited synthetic pink-ish
+    room floor (never leaking held-out -ambient recordings).
     """
     speech = _read_pcm16_wav(src_wav)
     total = lead_samples + len(speech) + tail_samples
+    target_dbfs = rng.uniform(-52.0, -43.0)
+    target_rms = 32767.0 * (10.0 ** (target_dbfs / 20.0))
+    floor_source = "synthetic-pink"
+    floor_offset = 0
     if room_clips:
-        clip = room_clips[rng.randrange(len(room_clips))]
-        offset = rng.randrange(len(clip)) if len(clip) > 1 else 0
-        floor = [clip[(offset + i) % len(clip)] for i in range(total)]
+        pick = room_clips[rng.randrange(len(room_clips))]
+        if isinstance(pick, tuple):
+            floor_source, clip = pick
+        else:
+            floor_source, clip = "room-clip", pick
+        floor_offset = rng.randrange(len(clip)) if len(clip) > 1 else 0
+        floor = [float(clip[(floor_offset + i) % len(clip)]) for i in range(total)]
         rms = math.sqrt(sum(v * v for v in floor) / max(1, len(floor)))
-        # Quiet natural room floor: -52..-43 dBFS (~82..230 int16 RMS).
-        target_rms = 32767.0 * (10.0 ** (rng.uniform(-52.0, -43.0) / 20.0))
         scale = (target_rms / rms) if rms > 0 else 0.0
     else:
-        floor = [0] * total
-        scale = 0.0
+        # Lightweight 1-pole filtered noise gives a realistic room-like spectrum
+        # when a minimal fixture has no spare synthesis-only noise clips.
+        floor = [0.0] * total
+        state = 0.0
+        for i in range(total):
+            state = 0.78 * state + 0.22 * rng.gauss(0.0, 1.0)
+            floor[i] = state
+        rms = math.sqrt(sum(v * v for v in floor) / max(1, len(floor)))
+        scale = (target_rms / rms) if rms > 0 else 0.0
 
     out = bytearray(total * 2)
     for i in range(total):
         s = speech[i - lead_samples] if lead_samples <= i < lead_samples + len(speech) else 0
-        # Add 1-LSB dither plus scaled real room floor.
+        # Add 1-LSB dither plus scaled room floor.
         n = floor[i] * scale + rng.gauss(0.0, 1.0)
         val = int(round(s + n))
         if val > 32767:
@@ -789,6 +996,11 @@ def _mix_room_floor_wav(
     with wave.open(str(dst_wav), "wb") as wav:
         wav.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
         wav.writeframes(out)
+    return {
+        "floor_source": floor_source,
+        "floor_offset": floor_offset,
+        "floor_dbfs": round(target_dbfs, 2),
+    }
 
 
 def _load_asr_verifier(args: argparse.Namespace):
@@ -797,9 +1009,10 @@ def _load_asr_verifier(args: argparse.Namespace):
         return None
     try:
         from faster_whisper import WhisperModel
-    except ImportError:
-        note("faster-whisper not installed; skipping ASR verification")
-        return None
+    except ImportError as exc:
+        raise ImportError(
+            "faster-whisper is required for ASR verification; install it or pass --no-asr-verify explicitly"
+        ) from exc
     device = "cuda" if args.device == "cuda" else "cpu"
     compute_type = "float16" if device == "cuda" else "int8"
     note(f"loading Whisper ASR verifier ({args.asr_model} on {device})")
@@ -817,7 +1030,25 @@ def _load_asr_verifier(args: argparse.Namespace):
     return transcribe
 
 
-def generate(args: argparse.Namespace, work: Path) -> dict:
+def _inspect_word_native(waketrain_bin: Path, wav_path: Path) -> dict[str, object]:
+    """Validate wav_path through waketrain's exact ProcessCaptureS16 + trimWord path."""
+    proc = subprocess.run(
+        [str(waketrain_bin), "-inspect-word", str(wav_path)],
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        timeout=30,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return {"ok": False, "error": proc.stderr.strip() or f"exit {proc.returncode}"}
+    try:
+        return json.loads(proc.stdout.strip())
+    except json.JSONDecodeError as exc:
+        return {"ok": False, "error": f"invalid inspect output: {exc}"}
+
+
+def generate(args: argparse.Namespace, work: Path, waketrain_bin: Path | None = None) -> dict:
     import numpy as np
     import soundfile as sf
     import torch
@@ -840,8 +1071,15 @@ def generate(args: argparse.Namespace, work: Path) -> dict:
 
     lang = LANGUAGES[args.language]
     rng = random.Random(args.seed)
-    noise_wavs = sorted((work / "noise").glob("*.wav"))
-    room_clips = [_read_pcm16_wav(p) for p in noise_wavs if p.is_file()]
+    # Use strictly disjoint synthesis-only room clips (never work/noise which
+    # belongs to waketrain's -ambient train/tune/test splits).
+    synth_floor_dir = work / "synth-floor"
+    floor_wavs = sorted(synth_floor_dir.glob("*.wav")) if synth_floor_dir.is_dir() else []
+    room_clips: list[tuple[str, list[int]]] = [(p.name, _read_pcm16_wav(p)) for p in floor_wavs if p.is_file()]
+    if room_clips:
+        note(f"using {len(room_clips)} disjoint synthesis-only room floor clip(s)")
+    else:
+        note("using synthetic pink-noise room floor (no spare noise clips beyond -ambient/CNEG)")
 
     asr_transcribe = _load_asr_verifier(args)
     torch.manual_seed(args.seed)
@@ -858,27 +1096,29 @@ def generate(args: argparse.Namespace, work: Path) -> dict:
     raw = work / "generated.wav"
     norm_16k = work / "generated_16k.wav"
 
-    def write_16k(pcm, rate: int, dst: Path, *, lead_samples: int = 5600, tail_samples: int = 7200) -> None:
+    def write_16k(pcm, rate: int, dst: Path, *, lead_samples: int = 5600, tail_samples: int = 7200) -> dict[str, object]:
         peak = float(np.max(np.abs(pcm)))
         if peak < 0.005:
             raise ValueError("silent TTS output")
         sf.write(raw, pcm * (0.65 / peak), rate, subtype="PCM_16")
         convert(raw, norm_16k)
-        _mix_room_floor_wav(norm_16k, dst, room_clips, rng, lead_samples=lead_samples, tail_samples=tail_samples)
+        return _mix_room_floor_wav(norm_16k, dst, room_clips, rng, lead_samples=lead_samples, tail_samples=tail_samples)
 
-    # 1. Synthesize positive takes (oversample when ASR is enabled so rejected
-    #    clips are transparently replaced without falling short of --takes).
-    max_attempts = math.ceil(args.takes * (1.45 if asr_transcribe else 1.15))
+    # 1. Synthesize positive takes (oversample up to 2.5x so ASR/trim rejections
+    #    are replaced cleanly and --takes is honored strictly).
+    max_attempts = max(args.takes + 16, math.ceil(args.takes * (2.5 if asr_transcribe else 1.5)))
     pos_prompts = voice_plan(max_attempts, args.seed, lang)
     pos_receipts = []
     asr_checked = 0
     asr_rejected = 0
-    asr_disabled_fallback = False
+    native_trim_rejected = 0
+    py_trim_rejected = 0
+    asr_rejected_samples: list[str] = []
     attempt_idx = 0
 
     while len(pos_receipts) < args.takes and attempt_idx < len(pos_prompts):
         need = args.takes - len(pos_receipts)
-        batch_len = min(args.batch_size, len(pos_prompts) - attempt_idx, max(need, args.batch_size))
+        batch_len = min(args.batch_size, len(pos_prompts) - attempt_idx, max(need, 1))
         batch_prompts = pos_prompts[attempt_idx:attempt_idx + batch_len]
         batch_texts = [
             PUNCTUATION_VARIANTS[(attempt_idx + k) % len(PUNCTUATION_VARIANTS)].format(word=args.word)
@@ -894,38 +1134,53 @@ def generate(args: argparse.Namespace, work: Path) -> dict:
                 break
             trimmed = _trim_positive_tts_pcm(pcm, rate)
             if trimmed is None:
+                py_trim_rejected += 1
                 continue
             path = samples / f"{len(pos_receipts):04d}_word.wav"
-            write_16k(trimmed, rate, path)
+            floor_meta = write_16k(trimmed, rate, path)
+            native_meta: dict[str, object] = {}
+            if waketrain_bin is not None:
+                native_meta = _inspect_word_native(waketrain_bin, path)
+                if not native_meta.get("ok") or int(native_meta.get("duration_ms", 0)) > 1350:
+                    native_trim_rejected += 1
+                    path.unlink(missing_ok=True)
+                    continue
             transcript = ""
-            if asr_transcribe is not None and not asr_disabled_fallback:
+            if asr_transcribe is not None:
                 transcript = asr_transcribe(path)
                 asr_checked += 1
                 if not asr_matches_word(transcript, args.word):
                     asr_rejected += 1
-                    # Safety guard: if Whisper cannot recognize an invented/rare
-                    # word at all after 12 samples, fall back to audio checks.
-                    if asr_checked >= 12 and asr_rejected / asr_checked > 0.65:
-                        note(
-                            f"warning: ASR rejected {asr_rejected}/{asr_checked} clips for {args.word!r}; "
-                            "disabling strict ASR text match for remaining takes"
+                    if len(asr_rejected_samples) < 8:
+                        asr_rejected_samples.append(transcript or "<empty>")
+                    path.unlink(missing_ok=True)
+                    if asr_checked >= 12 and asr_rejected / asr_checked > 0.70:
+                        raise RuntimeError(
+                            f"ASR rejected {asr_rejected}/{asr_checked} synthesized clips for {args.word!r} "
+                            f"(samples: {asr_rejected_samples}); verify --language={args.language} or pass "
+                            "--no-asr-verify explicitly for an invented/out-of-vocabulary wakeword"
                         )
-                        asr_disabled_fallback = True
-                    else:
-                        path.unlink(missing_ok=True)
-                        continue
+                    continue
             pos_receipts.append({
+                "file": path.name,
                 "text": spoken_text,
                 "voice_prompt": prompt,
                 "asr_transcript": transcript,
+                "asr_verified": asr_transcribe is not None,
+                **floor_meta,
+                **({f"native_{k}": v for k, v in native_meta.items() if k != "ok"} if native_meta else {}),
                 "wav_sha256": corpus.sha256_file(path),
             })
-        note(f"generated {len(pos_receipts)}/{args.takes} verified positive takes (asr rejected {asr_rejected})")
+        note(
+            f"generated {len(pos_receipts)}/{args.takes} verified positive takes "
+            f"(asr_rej={asr_rejected}, trim_rej={py_trim_rejected + native_trim_rejected})"
+        )
 
-    if len(pos_receipts) < max(6, args.takes // 2):
+    if len(pos_receipts) < args.takes:
         raise RuntimeError(
-            f"only generated {len(pos_receipts)} usable positive takes (requested {args.takes}); "
-            "try --no-asr-verify if the wakeword is an unusual invented word"
+            f"only generated {len(pos_receipts)}/{args.takes} usable positive takes "
+            f"(asr_rej={asr_rejected}, py_trim_rej={py_trim_rejected}, native_trim_rej={native_trim_rejected}, "
+            f"asr_samples={asr_rejected_samples}); try checking --language or passing --no-asr-verify"
         )
 
     # 2. Same-voice synthetic negatives ("KWS.md main rule": synthesize
@@ -934,6 +1189,7 @@ def generate(args: argparse.Namespace, work: Path) -> dict:
     synth_false_receipts = []
     synth_speech_receipts = []
     synth_neg_asr_dropped = 0
+    confusable_phrases: list[str] = []
 
     if not args.no_synthetic_negatives:
         extra_conf = parse_confusables_arg(args.confusables)
@@ -945,71 +1201,147 @@ def generate(args: argparse.Namespace, work: Path) -> dict:
         speech_dir = work / "speech"
         speech_dir.mkdir(exist_ok=True)
 
-        # Synthesize 3 distinct voices per confusable phrase (e.g. 64 phrases * 3 = 192
-        # clips) so train, tune and test each get independent voices of the same
-        # hard-negative families instead of 1-shot unseen words in tune/test.
-        neg_conf_count = min(max(128, args.takes * 3), len(confusable_phrases) * 3)
+        # Preserve EVERY valid confusable phrase and synthesize distinct voices
+        # per phrase (default 3 voices/phrase, replenishing rejected slots).
+        voices_per_conf = max(1, int(getattr(args, "confusable_voices", 3)))
+        neg_conf_count = len(confusable_phrases) * voices_per_conf
         neg_cmd_count = min(max(48, args.takes), len(command_phrases) * 3)
 
         def synth_negative_group(
             phrases: list[str],
+            repeats_per_phrase: int,
             target_count: int,
             dest_dir: Path,
             prefix: str,
             seed_offset: int,
             max_tokens: int,
             *,
-            lead_samples: int = 2560,  # 160 ms (warmNegative adds 2.3 s preroll)
-            tail_samples: int = 3200,  # 200 ms
+            lead_samples: int = 2560,   # 160 ms (warmNegative adds 2.3 s preroll)
+            tail_samples: int = 16000,  # 1.0 s postroll so +240..+400 ms windows are always evaluated
+            require_all_phrases: bool = False,
         ) -> list[dict]:
             nonlocal synth_neg_asr_dropped
             if not phrases or target_count <= 0:
                 return []
-            group_prompts = voice_plan(target_count, args.seed + seed_offset, lang)
-            group_rng = random.Random(args.seed + seed_offset + 7)
-            chosen_phrases = [phrases[i % len(phrases)] for i in range(target_count)]
-            group_rng.shuffle(chosen_phrases)
+            group_rng = random.Random(args.seed + seed_offset)
+            # Track per-phrase voice schedules without replacement so no phrase
+            # repeats a voice description (for repeats <= len(VOICES)) even across
+            # replenishment retries.
+            phrase_voice_pools: dict[str, list[int]] = {}
+            phrase_style_cursor: dict[str, int] = {}
+            phrase_target: dict[str, int] = {}
+            phrase_accepted: dict[str, int] = {}
+            pending: list[tuple[str, int, str]] = []
+            scheduled_total = 0
+            for p_idx, phrase in enumerate(phrases):
+                order = list(range(len(VOICES)))
+                group_rng.shuffle(order)
+                phrase_voice_pools[phrase] = order
+                phrase_style_cursor[phrase] = p_idx
+                phrase_accepted[phrase] = 0
+                want = min(repeats_per_phrase, max(0, target_count - scheduled_total))
+                phrase_target[phrase] = want
+                scheduled_total += want
+                for _ in range(want):
+                    v_idx = order.pop(0) if order else group_rng.randrange(len(VOICES))
+                    st_idx = phrase_style_cursor[phrase] % len(STYLES)
+                    phrase_style_cursor[phrase] += 1
+                    prompt = f"Native {lang} speaker: {VOICES[v_idx]}. {STYLES[st_idx]}"
+                    pending.append((phrase, v_idx, prompt))
+
+            group_rng.shuffle(pending)
+            replenish_budget = max(24, target_count // 2)
+            replenish_used = 0
+            replenish_queue: list[tuple[str, int, str]] = []
             receipts_out = []
-            for start in range(0, target_count, args.batch_size):
-                b_prompts = group_prompts[start:start + args.batch_size]
-                b_texts = chosen_phrases[start:start + args.batch_size]
+            attempts = 0
+
+            def enqueue_replacement(phrase: str) -> None:
+                nonlocal replenish_used
+                if replenish_used >= replenish_budget:
+                    return
+                pool = phrase_voice_pools[phrase]
+                if not pool:
+                    return
+                replenish_used += 1
+                v_idx = pool.pop(0)
+                st_idx = phrase_style_cursor[phrase] % len(STYLES)
+                phrase_style_cursor[phrase] += 1
+                prompt = f"Native {lang} speaker: {VOICES[v_idx]}. {STYLES[st_idx]}"
+                replenish_queue.append((phrase, v_idx, prompt))
+
+            while pending and len(receipts_out) < scheduled_total:
+                batch = pending[: args.batch_size]
+                pending = pending[args.batch_size :]
+                b_texts = [t for t, _, _ in batch]
+                b_prompts = [p for _, _, p in batch]
+                attempts += len(batch)
                 audio, rate = tts.generate_voice_design(
                     text=b_texts, language=lang, instruct=b_prompts, max_new_tokens=max_tokens
                 )
-                for pcm, prompt, text in zip(audio, b_prompts, b_texts, strict=True):
+                for pcm, (text, v_idx, prompt) in zip(audio, batch, strict=True):
+                    if len(receipts_out) >= scheduled_total:
+                        break
                     trimmed = _trim_negative_tts_pcm(pcm, rate, max_dur_s=6.0 if prefix == "cmd" else 3.0)
                     if trimmed is None:
+                        enqueue_replacement(text)
                         continue
                     slug = corpus.safe_stem(transliterate_word(text))[:24] or "clip"
                     dst = dest_dir / f"synth-{prefix}-{len(receipts_out):04d}-{slug}.wav"
-                    write_16k(trimmed, rate, dst, lead_samples=lead_samples, tail_samples=tail_samples)
+                    floor_meta = write_16k(trimmed, rate, dst, lead_samples=lead_samples, tail_samples=tail_samples)
                     transcript = ""
                     if asr_transcribe is not None:
                         transcript = asr_transcribe(dst)
-                        if asr_contains_exact_word(transcript, args.word) or (
-                            prefix == "conf" and asr_matches_word(transcript, args.word)
-                        ):
+                        if asr_contains_exact_word(transcript, args.word) or asr_matches_word(transcript, args.word):
                             synth_neg_asr_dropped += 1
                             dst.unlink(missing_ok=True)
+                            enqueue_replacement(text)
                             continue
+                    phrase_accepted[text] += 1
                     receipts_out.append({
+                        "file": dst.name,
                         "text": text,
+                        "voice_index": v_idx,
                         "voice_prompt": prompt,
                         "asr_transcript": transcript,
+                        **floor_meta,
                         "wav_sha256": corpus.sha256_file(dst),
                     })
-                done = min(start + len(b_prompts), target_count)
-                note(f"synthesized {len(receipts_out)}/{target_count} {prefix} negatives ({done}/{target_count} attempts)")
+                if not pending and replenish_queue and len(receipts_out) < scheduled_total:
+                    group_rng.shuffle(replenish_queue)
+                    pending.extend(replenish_queue)
+                    replenish_queue.clear()
+                note(f"synthesized {len(receipts_out)}/{scheduled_total} {prefix} negatives ({attempts} attempts)")
+
+            if require_all_phrases:
+                missing = [p for p, want in phrase_target.items() if want > 0 and phrase_accepted.get(p, 0) == 0]
+                under = [
+                    f"{p} ({phrase_accepted.get(p, 0)}/{want})"
+                    for p, want in phrase_target.items()
+                    if want > 0 and phrase_accepted.get(p, 0) < want
+                ]
+                if missing:
+                    raise RuntimeError(
+                        f"failed to synthesize any usable {prefix} negative clips for {len(missing)} phrase(s): "
+                        f"{', '.join(missing[:10])}"
+                    )
+                if under:
+                    note(f"warning: {len(under)} {prefix} phrase(s) finished below target voices: {', '.join(under[:8])}")
             return receipts_out
 
-        note(f"synthesizing {neg_conf_count} same-voice confusable hard negatives ({len(confusable_phrases)} unique phrases)")
+        note(
+            f"synthesizing {neg_conf_count} same-voice confusable hard negatives "
+            f"({len(confusable_phrases)} unique phrases x {voices_per_conf} distinct voices)"
+        )
         synth_false_receipts = synth_negative_group(
-            confusable_phrases, neg_conf_count, false_dir, "conf", 101, 64
+            confusable_phrases, voices_per_conf, neg_conf_count, false_dir, "conf", 101, 64,
+            require_all_phrases=True,
         )
         note(f"synthesizing {neg_cmd_count} same-voice everyday commands/phrases")
+        cmd_repeats = max(1, math.ceil(neg_cmd_count / max(1, len(command_phrases))))
         synth_speech_receipts = synth_negative_group(
-            command_phrases, neg_cmd_count, speech_dir, "cmd", 202, 160,
-            lead_samples=4000, tail_samples=4800,
+            command_phrases, cmd_repeats, neg_cmd_count, speech_dir, "cmd", 202, 160,
+            lead_samples=4000, tail_samples=16000,
         )
         note(
             f"synthesized {len(synth_false_receipts)} hard negatives and "
@@ -1024,15 +1356,77 @@ def generate(args: argparse.Namespace, work: Path) -> dict:
         "qwen_tts_version": importlib.metadata.version("qwen-tts"),
         "torch_version": torch.__version__,
         "batch_size": args.batch_size,
+        "asr_mode": "disabled" if args.no_asr_verify else "enabled",
         "asr_model": None if args.no_asr_verify else args.asr_model,
         "asr_checked": asr_checked,
+        "asr_accepted": len(pos_receipts) if asr_transcribe is not None else 0,
+        "asr_unverified": 0 if asr_transcribe is not None else len(pos_receipts),
         "asr_rejected": asr_rejected,
-        "asr_fallback_disabled": asr_disabled_fallback,
+        "asr_rejected_samples": asr_rejected_samples,
+        "py_trim_rejected": py_trim_rejected,
+        "native_trim_rejected": native_trim_rejected,
         "synthetic_negative_asr_dropped": synth_neg_asr_dropped,
+        "confusable_phrases_selected": confusable_phrases,
         "takes": pos_receipts,
         "synthetic_hard_negatives": synth_false_receipts,
         "synthetic_speech_negatives": synth_speech_receipts,
     }
+
+
+def _allocate_unique_diag_dir(output: Path) -> Path:
+    """Create a brand-new failure-diagnostics directory without deleting or following symlinks."""
+    output.parent.mkdir(parents=True, exist_ok=True)
+    base = output.parent / f"{output.name}-failed"
+    try:
+        base.mkdir(exist_ok=False)
+        return base
+    except FileExistsError:
+        pass
+    for _ in range(16):
+        cand = output.parent / f"{output.name}-failed-{time.strftime('%Y%m%d-%H%M%S')}-{os.urandom(3).hex()}"
+        try:
+            cand.mkdir(exist_ok=False)
+            return cand
+        except FileExistsError:
+            continue
+    return Path(tempfile.mkdtemp(prefix=f"{output.name}-failed-", dir=output.parent))
+
+
+def _save_failure_diagnostics(
+    output: Path,
+    work: Path,
+    waketrain_log: str,
+    synthesis: dict,
+    reserved: list[dict],
+    args: argparse.Namespace,
+) -> Path:
+    """Persist failing WAVs, waketrain output, and synthesis metadata to a fresh <output>-failed dir."""
+    diag_dir = _allocate_unique_diag_dir(output)
+    (diag_dir / "waketrain.log").write_text(waketrain_log, encoding="utf-8")
+    corpus.write_json_atomic(diag_dir / "synthesis-receipt.json", {
+        "word": args.word,
+        "language": args.language,
+        "model_id": args.model_id,
+        "seed": args.seed,
+        "candidate_seeds": args.candidate_seeds,
+        "synthesis": synthesis,
+        "reserved_negatives": reserved,
+    })
+    # Copy any WAV filenames named in waketrain's failing-take diagnostics so
+    # they can be inspected locally without shipping the entire corpus.
+    mentioned = sorted(set(re.findall(r"\(([A-Za-z0-9._-]+\.wav)\)", waketrain_log)))
+    copied: list[str] = []
+    wav_dir = diag_dir / "failing-wavs"
+    for name in mentioned[:32]:
+        for sub in ("words", "false", "speech", "noise"):
+            cand = work / sub / name
+            if cand.is_file():
+                wav_dir.mkdir(exist_ok=True)
+                shutil.copy2(cand, wav_dir / name)
+                copied.append(name)
+                break
+    note(f"saved failure diagnostics to {diag_dir} ({len(copied)} failing WAVs, waketrain.log, synthesis-receipt.json)")
+    return diag_dir
 
 
 def train(args: argparse.Namespace) -> None:
@@ -1051,7 +1445,7 @@ def train(args: argparse.Namespace) -> None:
         run([*command, "-o", f"{work}/", "./cmd/wakeword-negatives", "./cmd/waketrain", "./cmd/wakeprobe"])
         manifest = resolve_negatives_manifest(args, work)
         negatives, reserved = prepare_negatives(args, manifest, work, result, work / "wakeword-negatives")
-        synthesis = generate(args, work)
+        synthesis = generate(args, work, waketrain_bin=work / "waketrain")
         note("training and evaluating the Capsulad classifier")
         model = result / f"{args.model_id}.json"
         waketrain_cmd: list[str | Path] = [
@@ -1070,7 +1464,32 @@ def train(args: argparse.Namespace) -> None:
         false_dir = work / "false"
         if false_dir.is_dir() and any(false_dir.glob("*.wav")):
             waketrain_cmd.extend(("-false", false_dir))
-        run(waketrain_cmd)
+        # Tee waketrain output to both stderr and an in-memory log so a gate
+        # failure preserves complete evidence before temp cleanup.
+        log_lines: list[str] = []
+        with subprocess.Popen(
+            [str(c) for c in waketrain_cmd],
+            cwd=ROOT,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            start_new_session=True,
+        ) as proc:
+            try:
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    sys.stderr.write(line)
+                    sys.stderr.flush()
+                    log_lines.append(line)
+                status = proc.wait()
+            except KeyboardInterrupt:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+                raise
+        if status != 0:
+            _save_failure_diagnostics(output, work, "".join(log_lines), synthesis, reserved, args)
+            raise subprocess.CalledProcessError(status, waketrain_cmd)
         # Decode and construct the runtime detector before exposing the artifact.
         run([work / "wakeprobe", "-model", model, "-in", sorted((work / "noise").glob("*.wav"))[0], "-quiet"])
         corpus.write_json_atomic(result / "training-receipt.json", {
@@ -1094,6 +1513,78 @@ def train(args: argparse.Namespace) -> None:
 
 class VastError(RuntimeError):
     """Error communicating with the Vast.ai REST API or remote worker."""
+
+
+class VastBudgetError(VastError):
+    """Created Vast.ai instance exceeds the configured --max-price ceiling."""
+
+
+class _DestroyedAfterInterrupt(KeyboardInterrupt):
+    """Instance destruction succeeded while deferring a pending interrupt."""
+
+
+_DEFER_INTERRUPT_DEPTH = 0
+_DEFER_INTERRUPT_PENDING = False
+_DEFER_PREV_HANDLERS: dict[int, object] = {}
+
+
+def _cleanup_signals() -> tuple[int, ...]:
+    sigs = [signal.SIGINT, signal.SIGTERM]
+    if hasattr(signal, "SIGHUP"):
+        sigs.append(signal.SIGHUP)
+    return tuple(sigs)
+
+
+class _defer_interrupts:
+    """Re-entrant context manager that defers SIGINT/SIGTERM/SIGHUP during bounded Vast.ai cleanup."""
+
+    def __enter__(self) -> "_defer_interrupts":
+        global _DEFER_INTERRUPT_DEPTH, _DEFER_INTERRUPT_PENDING
+        if _DEFER_INTERRUPT_DEPTH == 0:
+            _DEFER_INTERRUPT_PENDING = False
+            _DEFER_PREV_HANDLERS.clear()
+            try:
+                def _defer_handler(_signum: int, _frame: object) -> None:
+                    global _DEFER_INTERRUPT_PENDING
+                    if not _DEFER_INTERRUPT_PENDING:
+                        _DEFER_INTERRUPT_PENDING = True
+                        note("received interrupt during Vast.ai cleanup; finishing bounded cleanup first")
+
+                for sig in _cleanup_signals():
+                    _DEFER_PREV_HANDLERS[sig] = signal.getsignal(sig)
+                    signal.signal(sig, _defer_handler)
+            except ValueError:
+                _DEFER_PREV_HANDLERS.clear()
+        _DEFER_INTERRUPT_DEPTH += 1
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> bool:
+        global _DEFER_INTERRUPT_DEPTH, _DEFER_INTERRUPT_PENDING
+        _DEFER_INTERRUPT_DEPTH = max(0, _DEFER_INTERRUPT_DEPTH - 1)
+        if _DEFER_INTERRUPT_DEPTH == 0:
+            try:
+                for sig, prev in list(_DEFER_PREV_HANDLERS.items()):
+                    if prev is not None:
+                        signal.signal(sig, prev)
+            except ValueError:
+                pass
+            _DEFER_PREV_HANDLERS.clear()
+            pending = _DEFER_INTERRUPT_PENDING
+            _DEFER_INTERRUPT_PENDING = False
+            if pending and not (isinstance(exc_type, type) and issubclass(exc_type, KeyboardInterrupt)):
+                if exc is not None:
+                    note(f"failed before deferred interrupt: {exc}")
+                    raise KeyboardInterrupt() from exc
+                raise KeyboardInterrupt()
+        return False
+
+
+class VastHTTPError(VastError):
+    """HTTP error returned by the Vast.ai REST API with a known status code."""
+
+    def __init__(self, status_code: int, message: str) -> None:
+        super().__init__(message)
+        self.status_code = status_code
 
 
 def resolve_vast_api_key(args: argparse.Namespace) -> str:
@@ -1123,15 +1614,120 @@ def resolve_vast_api_key(args: argparse.Namespace) -> str:
     )
 
 
+def _parse_positive_int_id(value: object) -> int | None:
+    """Return a positive integer ID without coercing floats or booleans."""
+    if type(value) is int:
+        return value if value > 0 else None
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped.isascii() and stripped.isdigit():
+            parsed = int(stripped)
+            return parsed if parsed > 0 else None
+    return None
+
+
+def _parse_offer_price(value: object) -> float | None:
+    """Return a finite positive USD/hr price without accepting booleans or non-numeric values."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    price = float(value)
+    if not math.isfinite(price) or price <= 0.0:
+        return None
+    return price
+
+
+def _select_valid_offers(offers: list[object], *, max_price: float) -> list[tuple[int, float, dict]]:
+    """Filter Vast.ai offers to valid positive integer IDs and finite positive prices <= max_price."""
+    valid: list[tuple[int, float, dict]] = []
+    for offer in offers:
+        if not isinstance(offer, dict):
+            note(f"skipping malformed Vast.ai offer: {offer!r}")
+            continue
+        offer_id = _parse_positive_int_id(offer.get("id"))
+        if offer_id is None:
+            note(f"skipping Vast.ai offer with invalid id: {offer!r}")
+            continue
+        dph = _parse_offer_price(offer.get("dph_total"))
+        if dph is None:
+            note(f"skipping Vast.ai offer {offer_id} with invalid price: {offer.get('dph_total')!r}")
+            continue
+        if dph > max_price:
+            note(f"skipping Vast.ai offer {offer_id} (${dph:.3f}/hr exceeds --max-price ${max_price:.2f}/hr)")
+            continue
+        valid.append((offer_id, dph, offer))
+    valid.sort(key=lambda item: (item[1], item[0]))
+    return valid
+
+
+MAX_VAST_RESPONSE_BYTES = 4 * 1024 * 1024
+MAX_VAST_ERROR_BYTES = 64 * 1024
+
+
+def _accepts_kwarg(fn: object, name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return name in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+
+
+def _read_http_body_bounded(resp: object, *, deadline: float, max_bytes: int) -> bytes:
+    """Read an HTTP response body with strict wall-clock deadline and byte ceiling."""
+    if resp is None:
+        return b""
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("HTTP response exceeded total deadline")
+        fp = getattr(resp, "fp", None)
+        raw = getattr(fp, "raw", None) if fp is not None else None
+        sock = getattr(raw, "_sock", None) if raw is not None else None
+        if sock is not None:
+            try:
+                sock.settimeout(max(0.005, remaining))
+            except OSError:
+                pass
+        want = min(8192, max_bytes + 1 - total)
+        read_fn = getattr(resp, "read1", None) or getattr(resp, "read")
+        chunk = read_fn(want)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        total += len(chunk)
+        if total > max_bytes:
+            raise VastError(f"HTTP response exceeded {max_bytes} bytes")
+    return b"".join(chunks)
+
+
 class VastClient:
     """Minimal stdlib-only Vast.ai REST v0 client (no extra pip dependencies)."""
 
-    def __init__(self, api_key: str, *, base_url: str | None = None, timeout: int = 30) -> None:
+    def __init__(
+        self,
+        api_key: str,
+        *,
+        base_url: str | None = None,
+        timeout: float = 30.0,
+        ssl_context: ssl.SSLContext | None = None,
+    ) -> None:
         self._api_key = api_key
         self._base = (base_url or os.environ.get("VAST_API_BASE") or DEFAULT_VAST_API_BASE).rstrip("/")
-        self._timeout = timeout
+        self._timeout = float(timeout)
+        self._ssl_context = ssl_context
 
-    def _request(self, method: str, path: str, body: dict | None = None) -> dict:
+    def _request(
+        self,
+        method: str,
+        path: str,
+        body: dict | None = None,
+        *,
+        expected_status: int | None = None,
+        deadline: float | None = None,
+    ) -> dict:
         url = f"{self._base}/{path.lstrip('/')}"
         data = json.dumps(body).encode("utf-8") if body is not None else None
         headers = {
@@ -1141,16 +1737,224 @@ class VastClient:
         }
         if data is not None:
             headers["Content-Type"] = "application/json"
+        now = time.monotonic()
+        req_deadline = now + self._timeout
+        if deadline is not None:
+            req_deadline = min(req_deadline, deadline)
+        remaining = req_deadline - now
+        if remaining <= 0:
+            raise VastError(f"Vast.ai {method} {path}: request deadline exceeded")
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
+
+        # Independent wall-clock watchdog that shuts down the live socket right at
+        # req_deadline so trickling headers, chunked framing, TLS, or body bytes
+        # cannot extend an HTTP operation beyond its total budget.
+        sock_lock = threading.Lock()
+        timed_out = threading.Event()
+        active_socks: list[socket.socket] = []
+
+        def _register_sock(sock: socket.socket) -> None:
+            with sock_lock:
+                if timed_out.is_set():
+                    try:
+                        sock.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+                    raise TimeoutError("HTTP request exceeded total deadline")
+                active_socks.append(sock)
+
+        def _abort_socks() -> None:
+            with sock_lock:
+                timed_out.set()
+                socks = list(active_socks)
+            for s in socks:
+                try:
+                    s.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                try:
+                    s.close()
+                except OSError:
+                    pass
+
+        def _tracked_create_connection(
+            address: tuple[str, int],
+            timeout: float | None = socket._GLOBAL_DEFAULT_TIMEOUT,
+            source_address: tuple[str, int] | None = None,
+        ) -> socket.socket:
+            host, port = address
+            rem = req_deadline - time.monotonic()
+            if rem <= 0 or timed_out.is_set():
+                raise TimeoutError("HTTP request exceeded total deadline")
+            resolved: list[tuple] = []
+            dns_err: list[BaseException] = []
+            dns_done = threading.Event()
+
+            def _resolve() -> None:
+                try:
+                    resolved.extend(socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM))
+                except BaseException as exc:
+                    dns_err.append(exc)
+                finally:
+                    dns_done.set()
+
+            resolver = threading.Thread(target=_resolve, daemon=True)
+            resolver.start()
+            if not dns_done.wait(max(0.0, rem)) or timed_out.is_set():
+                raise TimeoutError("DNS resolution exceeded total deadline")
+            if dns_err:
+                raise dns_err[0]
+            if not resolved:
+                raise OSError(f"getaddrinfo returned empty list for {host}:{port}")
+
+            last_exc: OSError | None = None
+            for af, socktype, proto, _canonname, sa in resolved:
+                rem = req_deadline - time.monotonic()
+                if rem <= 0 or timed_out.is_set():
+                    raise TimeoutError("TCP connect exceeded total deadline")
+                eff_timeout = (
+                    rem
+                    if timeout is socket._GLOBAL_DEFAULT_TIMEOUT or timeout is None
+                    else min(float(timeout), rem)
+                )
+                sock: socket.socket | None = None
+                try:
+                    sock = socket.socket(af, socktype, proto)
+                    _register_sock(sock)
+                    sock.settimeout(max(0.005, eff_timeout))
+                    if source_address:
+                        sock.bind(source_address)
+                    sock.connect(sa)
+                    return sock
+                except OSError as exc:
+                    last_exc = exc
+                    if sock is not None:
+                        try:
+                            sock.close()
+                        except OSError:
+                            pass
+            if last_exc is not None:
+                raise last_exc
+            raise OSError(f"could not connect to {host}:{port}")
+
+        class _TrackedHTTPConnection(http.client.HTTPConnection):
+            def __init__(self, *a: object, **kw: object) -> None:
+                super().__init__(*a, **kw)
+                self._create_connection = _tracked_create_connection
+
+        class _TrackedHTTPSConnection(http.client.HTTPSConnection):
+            def __init__(self, *a: object, **kw: object) -> None:
+                super().__init__(*a, **kw)
+                self._create_connection = _tracked_create_connection
+
+            def connect(self) -> None:
+                raw_sock = _tracked_create_connection(
+                    (self.host, self.port), self.timeout, self.source_address
+                )
+                self.sock = raw_sock
+                try:
+                    if self._tunnel_host:
+                        self._tunnel()
+                        server_hostname = self._tunnel_host
+                    else:
+                        server_hostname = self.host
+                    rem = req_deadline - time.monotonic()
+                    if rem <= 0 or timed_out.is_set():
+                        raise TimeoutError("TLS handshake exceeded total deadline")
+                    # wrap_socket detaches raw_sock into ssl_sock; register ssl_sock
+                    # BEFORE do_handshake() so the watchdog always owns the live FD.
+                    ssl_sock = self._context.wrap_socket(
+                        raw_sock,
+                        server_hostname=server_hostname,
+                        do_handshake_on_connect=False,
+                    )
+                except BaseException:
+                    try:
+                        raw_sock.close()
+                    except OSError:
+                        pass
+                    self.sock = None
+                    raise
+                self.sock = ssl_sock
+                try:
+                    _register_sock(ssl_sock)
+                    rem = req_deadline - time.monotonic()
+                    if rem <= 0 or timed_out.is_set():
+                        raise TimeoutError("TLS handshake exceeded total deadline")
+                    ssl_sock.settimeout(max(0.005, rem))
+                    ssl_sock.do_handshake()
+                except BaseException:
+                    try:
+                        ssl_sock.close()
+                    except OSError:
+                        pass
+                    self.sock = None
+                    raise
+
+        class _TrackedHTTPHandler(urllib.request.HTTPHandler):
+            def http_open(self, r: urllib.request.Request):
+                return self.do_open(_TrackedHTTPConnection, r)
+
+        class _TrackedHTTPSHandler(urllib.request.HTTPSHandler):
+            def https_open(self, r: urllib.request.Request):
+                return self.do_open(_TrackedHTTPSConnection, r, context=self._context)
+
+        opener = urllib.request.build_opener(
+            _TrackedHTTPHandler(),
+            _TrackedHTTPSHandler(context=self._ssl_context),
+        )
+        timer = threading.Timer(max(0.0, req_deadline - time.monotonic()), _abort_socks)
+        timer.daemon = True
+        timer.start()
         try:
-            with urllib.request.urlopen(req, timeout=self._timeout) as resp:
-                raw = resp.read().decode("utf-8", errors="replace").strip()
-                return json.loads(raw) if raw else {}
+            with opener.open(req, timeout=remaining) as resp:
+                status = getattr(resp, "status", None)
+                raw = _read_http_body_bounded(
+                    resp,
+                    deadline=req_deadline,
+                    max_bytes=MAX_VAST_RESPONSE_BYTES,
+                ).decode("utf-8", errors="replace").strip()
+                if timed_out.is_set():
+                    raise TimeoutError("HTTP request exceeded total deadline")
+                if expected_status is not None and status != expected_status:
+                    raise VastHTTPError(
+                        int(status) if isinstance(status, int) else 0,
+                        f"Vast.ai {method} {path}: HTTP {status} (expected {expected_status}): {raw[:300]}",
+                    )
+                if not raw:
+                    return {}
+                try:
+                    parsed = json.loads(raw)
+                except json.JSONDecodeError as exc:
+                    raise VastError(f"Vast.ai {method} {path}: invalid JSON response: {exc}") from exc
+                if not isinstance(parsed, dict):
+                    raise VastError(
+                        f"Vast.ai {method} {path}: expected JSON object response, got {type(parsed).__name__}"
+                    )
+                if parsed.get("success") is False:
+                    raise VastError(f"Vast.ai {method} {path}: API reported failure: {parsed}")
+                return parsed
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace").strip()
-            raise VastError(f"Vast.ai {method} {path}: HTTP {exc.code}: {detail[:300]}") from exc
-        except urllib.error.URLError as exc:
-            raise VastError(f"Vast.ai {method} {path}: network error: {exc.reason}") from exc
+            try:
+                err_deadline = min(req_deadline, time.monotonic() + 5.0)
+                detail = _read_http_body_bounded(
+                    getattr(exc, "fp", None) or exc,
+                    deadline=err_deadline,
+                    max_bytes=MAX_VAST_ERROR_BYTES,
+                ).decode("utf-8", errors="replace").strip()
+            except (VastError, http.client.HTTPException, TimeoutError, OSError) as read_exc:
+                detail = f"<unreadable error body: {read_exc}>"
+            raise VastHTTPError(exc.code, f"Vast.ai {method} {path}: HTTP {exc.code}: {detail[:300]}") from exc
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
+            if timed_out.is_set():
+                raise VastError(f"Vast.ai {method} {path}: request exceeded total deadline") from exc
+            raise VastError(f"Vast.ai {method} {path}: network/protocol error: {exc}") from exc
+        finally:
+            timer.cancel()
 
     def search_offers(
         self,
@@ -1159,6 +1963,7 @@ class VastClient:
         disk_gb: int,
         max_price: float,
         gpu_name: str | None = None,
+        deadline: float | None = None,
     ) -> list[dict]:
         query: dict = {
             "verified": {"eq": True},
@@ -1167,8 +1972,11 @@ class VastClient:
             "type": "on-demand",
             "num_gpus": {"eq": 1},
             "gpu_ram": {"gte": int(min_vram_gb * 1024)},
+            "cpu_ram": {"gte": 16384},
+            "cpu_cores_effective": {"gte": 4},
             "disk_space": {"gte": int(disk_gb)},
-            "cuda_max_good": {"gte": 12.0},
+            "allocated_storage": float(disk_gb),
+            "cuda_max_good": {"gte": 12.4},
             "inet_down": {"gte": 150},
             "dph_total": {"lte": float(max_price)},
             "order": [["dph_total", "asc"]],
@@ -1176,51 +1984,221 @@ class VastClient:
         }
         if gpu_name:
             query["gpu_name"] = {"eq": gpu_name}
-        resp = self._request("POST", "/bundles/", query)
-        return list(resp.get("offers", []))
+        resp = (
+            self._request("POST", "/bundles/", query, deadline=deadline)
+            if deadline is not None and _accepts_kwarg(self._request, "deadline")
+            else self._request("POST", "/bundles/", query)
+        )
+        raw = resp.get("offers", [])
+        return list(raw) if isinstance(raw, list) else []
 
-    def create_instance(self, offer_id: int, *, image: str, disk_gb: int, label: str) -> int:
-        resp = self._request(
-            "PUT",
-            f"/asks/{offer_id}/",
-            {
-                "client_id": "me",
-                "image": image,
-                "disk": int(disk_gb),
-                "runtype": "ssh",
-                "label": label,
-                "target_state": "running",
-            },
+    def list_instances(self, *, deadline: float | None = None) -> list[dict]:
+        resp = (
+            self._request("GET", "/instances/", expected_status=200, deadline=deadline)
+            if deadline is not None and _accepts_kwarg(self._request, "deadline")
+            else self._request("GET", "/instances/", expected_status=200)
+        )
+        inst = resp.get("instances")
+        if not isinstance(inst, list):
+            raise VastError(f"Vast.ai GET /instances/ returned invalid instances payload: {type(inst).__name__}")
+        return inst
+
+    def create_instance(
+        self,
+        offer_id: int,
+        *,
+        image: str,
+        disk_gb: int,
+        label: str,
+        deadline: float | None = None,
+    ) -> int:
+        payload = {
+            "client_id": "me",
+            "image": image,
+            "disk": int(disk_gb),
+            "runtype": "ssh",
+            "label": label,
+            "target_state": "running",
+        }
+        resp = (
+            self._request("PUT", f"/asks/{offer_id}/", payload, deadline=deadline)
+            if deadline is not None and _accepts_kwarg(self._request, "deadline")
+            else self._request("PUT", f"/asks/{offer_id}/", payload)
         )
         contract = resp.get("new_contract")
-        if not contract:
-            raise VastError(f"Vast.ai did not return new_contract for offer {offer_id}: {resp}")
-        return int(contract)
+        contract_id = _parse_positive_int_id(contract)
+        if contract_id is None:
+            raise VastError(f"Vast.ai returned invalid new_contract {contract!r} for offer {offer_id}: {resp}")
+        return contract_id
 
-    def attach_ssh_key(self, instance_id: int, public_key: str) -> None:
-        self._request("POST", f"/instances/{instance_id}/ssh/", {"ssh_key": public_key.strip()})
+    def attach_ssh_key(self, instance_id: int, public_key: str, *, deadline: float | None = None) -> None:
+        payload = {"ssh_key": public_key.strip()}
+        if deadline is not None and _accepts_kwarg(self._request, "deadline"):
+            self._request("POST", f"/instances/{instance_id}/ssh/", payload, deadline=deadline)
+        else:
+            self._request("POST", f"/instances/{instance_id}/ssh/", payload)
 
-    def get_instance(self, instance_id: int) -> dict:
-        resp = self._request("GET", f"/instances/{instance_id}/")
+    def get_instance(self, instance_id: int, *, deadline: float | None = None) -> dict:
+        resp = (
+            self._request("GET", f"/instances/{instance_id}/", deadline=deadline)
+            if deadline is not None and _accepts_kwarg(self._request, "deadline")
+            else self._request("GET", f"/instances/{instance_id}/")
+        )
         inst = resp.get("instances", resp)
         if isinstance(inst, list):
             for row in inst:
-                if int(row.get("id", -1)) == instance_id:
+                if isinstance(row, dict) and _parse_positive_int_id(row.get("id")) == instance_id:
                     return row
-            return inst[0] if inst else {}
-        return inst if isinstance(inst, dict) else {}
+            raise VastError(f"Vast.ai GET /instances/{instance_id}/ returned no matching instance")
+        if isinstance(inst, dict):
+            if _parse_positive_int_id(inst.get("id")) == instance_id:
+                return inst
+            raise VastError(
+                f"Vast.ai GET /instances/{instance_id}/ returned mismatched instance id {inst.get('id')!r}"
+            )
+        raise VastError(f"Vast.ai GET /instances/{instance_id}/ returned invalid payload {type(inst).__name__}")
 
-    def destroy_instance(self, instance_id: int) -> None:
-        last_err: Exception | None = None
-        for attempt in range(3):
-            try:
-                self._request("DELETE", f"/instances/{instance_id}/")
+    def destroy_instance(
+        self,
+        instance_id: int,
+        *,
+        retry_delay_s: float = 2.0,
+        deadline: float | None = None,
+    ) -> None:
+        last_err: BaseException | None = None
+        interrupted = False
+        destroyed = False
+        destroy_deadline = (
+            deadline
+            if deadline is not None
+            else time.monotonic() + min(45.0, max(self._timeout * 3.0 + retry_delay_s * 3.0, self._timeout))
+        )
+        use_req_deadline = _accepts_kwarg(self._request, "deadline")
+        use_list_deadline = _accepts_kwarg(self.list_instances, "deadline")
+        with _defer_interrupts():
+            delete_attempts = 0
+            total_loops = 0
+            while delete_attempts < 3 and total_loops < 6:
+                total_loops += 1
+                if destroy_deadline - time.monotonic() <= 0:
+                    if last_err is None:
+                        last_err = VastError(f"Vast.ai DELETE /instances/{instance_id}/ exceeded cleanup deadline")
+                    break
+                appeared = False
+                try:
+                    if use_req_deadline:
+                        resp = self._request(
+                            "DELETE",
+                            f"/instances/{instance_id}/",
+                            expected_status=200,
+                            deadline=destroy_deadline,
+                        )
+                    else:
+                        resp = self._request("DELETE", f"/instances/{instance_id}/", expected_status=200)
+                    if resp.get("success") is True:
+                        destroyed = True
+                        break
+                    raise VastError(
+                        f"Vast.ai DELETE /instances/{instance_id}/ did not confirm destruction: {resp}"
+                    )
+                except VastHTTPError as exc:
+                    if exc.status_code == 404 and destroy_deadline - time.monotonic() > 0:
+                        # A freshly created instance can briefly return HTTP 404 and be omitted
+                        # from early listings before becoming visible. Reconcile across a bounded
+                        # visibility window (reserving time for a subsequent DELETE if it appears)
+                        # and require sustained absence before reporting destruction.
+                        now_404 = time.monotonic()
+                        rem_total = destroy_deadline - now_404
+                        window = min(RECONCILE_WINDOW_S, max(0.0, rem_total * 0.5))
+                        absence_deadline = now_404 + window
+                        interval = RECONCILE_POLL_INTERVAL_S
+                        max_polls = max(2, int(window / max(interval, 0.01)) + 3)
+                        absent_polls = 0
+                        poll_idx = 0
+                        while poll_idx < max_polls and destroy_deadline - time.monotonic() > 0:
+                            if poll_idx > 0:
+                                rem_abs = absence_deadline - time.monotonic()
+                                sleep_abs = min(interval, max(0.0, rem_abs))
+                                if sleep_abs > 0:
+                                    try:
+                                        time.sleep(sleep_abs)
+                                    except KeyboardInterrupt:
+                                        interrupted = True
+                                if destroy_deadline - time.monotonic() <= 0:
+                                    break
+                            poll_idx += 1
+                            # Record when this GET starts so a stale snapshot captured before
+                            # absence_deadline cannot confirm sustained absence just because the
+                            # HTTP response arrived late. Give the GET enough room to complete
+                            # under ordinary latency while strictly respecting destroy_deadline.
+                            poll_started_at = time.monotonic()
+                            poll_req_deadline = min(
+                                destroy_deadline,
+                                poll_started_at + min(10.0, self._timeout),
+                            )
+                            try:
+                                rows = (
+                                    self.list_instances(deadline=poll_req_deadline)
+                                    if use_list_deadline
+                                    else self.list_instances()
+                                )
+                            except VastError:
+                                absent_polls = 0
+                                break
+                            except KeyboardInterrupt:
+                                interrupted = True
+                                absent_polls = 0
+                                continue
+                            active_ids: set[int] = set()
+                            all_valid = True
+                            for row in rows:
+                                parsed = _parse_positive_int_id(row.get("id")) if isinstance(row, dict) else None
+                                if parsed is None:
+                                    all_valid = False
+                                    break
+                                active_ids.add(parsed)
+                            if not all_valid:
+                                absent_polls = 0
+                                break
+                            if instance_id in active_ids:
+                                appeared = True
+                                absent_polls = 0
+                                break
+                            absent_polls += 1
+                            if absent_polls >= 2 and poll_started_at >= absence_deadline:
+                                destroyed = True
+                                break
+                        if destroyed:
+                            break
+                    last_err = exc
+                except VastError as exc:
+                    last_err = exc
+                except KeyboardInterrupt as exc:
+                    interrupted = True
+                    if last_err is None:
+                        last_err = exc
+                if appeared:
+                    # Instance became visible during 404 verification; retry DELETE immediately.
+                    continue
+                delete_attempts += 1
+                if delete_attempts < 3 and retry_delay_s > 0:
+                    sleep_for = min(retry_delay_s * delete_attempts, max(0.0, destroy_deadline - time.monotonic()))
+                    if sleep_for <= 0:
+                        break
+                    try:
+                        time.sleep(sleep_for)
+                    except KeyboardInterrupt as exc:
+                        interrupted = True
+                        if last_err is None:
+                            last_err = exc
+            if destroyed:
+                if interrupted:
+                    raise _DestroyedAfterInterrupt()
                 return
-            except VastError as exc:
-                last_err = exc
-                time.sleep(2 * (attempt + 1))
-        if last_err is not None:
-            raise last_err
+            if interrupted:
+                raise KeyboardInterrupt() from last_err
+            if last_err is not None:
+                raise last_err
 
 
 def build_worker_archive(repo_root: Path) -> bytes:
@@ -1244,13 +2222,18 @@ def build_worker_archive(repo_root: Path) -> bytes:
     return buf.getvalue()
 
 
-def _ssh_base_cmd(key_path: Path, host: str, port: int) -> list[str]:
+def _ssh_base_cmd(key_path: Path, host: str, port: int, *, known_hosts: Path | None = None) -> list[str]:
+    kh_args = (
+        ["-o", "StrictHostKeyChecking=accept-new", "-o", f"UserKnownHostsFile={known_hosts}"]
+        if known_hosts is not None
+        else ["-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null"]
+    )
     return [
         "ssh",
         "-i", str(key_path),
+        "-o", "IdentitiesOnly=yes",
         "-o", "BatchMode=yes",
-        "-o", "StrictHostKeyChecking=no",
-        "-o", "UserKnownHostsFile=/dev/null",
+        *kh_args,
         "-o", "ConnectTimeout=15",
         "-o", "ServerAliveInterval=30",
         "-o", "ServerAliveCountMax=6",
@@ -1265,48 +2248,92 @@ def _wait_for_instance_ssh(
     key_path: Path,
     pub_key: str,
     *,
-    timeout_s: int = 600,
+    known_hosts: Path | None = None,
+    max_price: float | None = None,
+    on_budget_verified=None,
+    timeout_s: float = 600.0,
+    deadline: float | None = None,
     poll_interval_s: float = 5.0,
 ) -> tuple[str, int]:
-    deadline = time.monotonic() + timeout_s
+    wait_deadline = time.monotonic() + timeout_s
+    if deadline is not None:
+        wait_deadline = min(wait_deadline, deadline)
+    use_get_deadline = _accepts_kwarg(client.get_instance, "deadline")
+    use_attach_deadline = _accepts_kwarg(client.attach_ssh_key, "deadline")
     last_status = ""
     key_reattached = False
-    while time.monotonic() < deadline:
-        info = client.get_instance(instance_id)
+    while time.monotonic() < wait_deadline:
+        info = (
+            client.get_instance(instance_id, deadline=wait_deadline)
+            if use_get_deadline
+            else client.get_instance(instance_id)
+        )
+        if max_price is not None:
+            actual_dph = _parse_offer_price(info.get("dph_total"))
+            if actual_dph is None or actual_dph > max_price:
+                raise VastBudgetError(
+                    f"Vast.ai instance {instance_id} has unverified or over-budget price "
+                    f"{info.get('dph_total')!r} (limit ${max_price:.2f}/hr)"
+                )
+            if on_budget_verified is not None:
+                on_budget_verified(actual_dph)
         status = str(info.get("actual_status") or info.get("intended_status") or "starting")
         if status != last_status:
             note(f"Vast.ai instance {instance_id} status: {status}")
             last_status = status
         host = str(info.get("ssh_host") or "").strip()
-        port = int(info.get("ssh_port") or 0)
+        parsed_port = _parse_positive_int_id(info.get("ssh_port"))
+        port = parsed_port if parsed_port is not None and parsed_port <= 65535 else 0
         if status == "running" and host and port > 0:
             if not key_reattached:
+                if wait_deadline - time.monotonic() <= 0:
+                    break
                 try:
-                    client.attach_ssh_key(instance_id, pub_key)
+                    if use_attach_deadline:
+                        client.attach_ssh_key(instance_id, pub_key, deadline=wait_deadline)
+                    else:
+                        client.attach_ssh_key(instance_id, pub_key)
                 except VastError:
                     pass
                 key_reattached = True
-            probe = subprocess.run(
-                [*_ssh_base_cmd(key_path, host, port), "true"],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            if probe.returncode == 0:
-                note(f"SSH connected to root@{host}:{port}")
-                return host, port
-        time.sleep(poll_interval_s)
+            rem_probe = wait_deadline - time.monotonic()
+            if rem_probe <= 0:
+                break
+            try:
+                probe = subprocess.run(
+                    [*_ssh_base_cmd(key_path, host, port, known_hosts=known_hosts), "true"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=min(20.0, rem_probe),
+                )
+                if probe.returncode == 0:
+                    note(f"SSH connected to root@{host}:{port}")
+                    return host, port
+            except subprocess.TimeoutExpired:
+                pass
+        rem_sleep = wait_deadline - time.monotonic()
+        if rem_sleep <= 0:
+            break
+        time.sleep(min(poll_interval_s, rem_sleep))
     raise VastError(f"timed out waiting for Vast.ai instance {instance_id} SSH readiness")
 
 
-def _remote_bootstrap_script() -> str:
+def _remote_bootstrap_script(remote_src: str) -> str:
+    go_cache = f"/workspace/.tools/go{DEFAULT_GO_VERSION}"
     return f"""set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
-export PATH="/usr/local/go/bin:$PATH"
+export PATH="{go_cache}/bin:/usr/local/go/bin:$PATH"
 
-if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1 || ! command -v sox >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; then
+avail_kb="$(df -Pk /workspace | awk 'NR==2 {{print $4}}')"
+if [ "${{avail_kb:-0}}" -lt 10485760 ]; then
+  echo "insufficient free disk space on /workspace (need >= 10 GiB, have ${{avail_kb:-0}} KiB)" >&2
+  exit 1
+fi
+
+if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1 || ! command -v sox >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1 || ! python3 -m venv --help >/dev/null 2>&1; then
   apt-get update -qq
-  apt-get install -y -qq --no-install-recommends ffmpeg sox curl ca-certificates
+  apt-get install -y -qq --no-install-recommends ffmpeg sox curl ca-certificates python3-venv
 fi
 
 if ! command -v go >/dev/null 2>&1 || ! go version | grep -qE 'go1\\.(2[2-9]|[3-9][0-9])'; then
@@ -1316,32 +2343,52 @@ if ! command -v go >/dev/null 2>&1 || ! go version | grep -qE 'go1\\.(2[2-9]|[3-
     aarch64|arm64) goarch=arm64 ;;
     *) echo "unsupported arch: $arch" >&2; exit 1 ;;
   esac
-  curl -fsSL "https://dl.google.com/go/go{DEFAULT_GO_VERSION}.linux-${{goarch}}.tar.gz" | tar -C /usr/local -xzf -
+  mkdir -p /workspace/.tools
+  tmp_go="$(mktemp -d /workspace/.tools/.go-install-XXXXXX)"
+  trap 'rm -rf "$tmp_go"' EXIT
+  curl -fsSL "https://dl.google.com/go/go{DEFAULT_GO_VERSION}.linux-${{goarch}}.tar.gz" -o "$tmp_go/go.tar.gz"
+  tar -C "$tmp_go" -xzf "$tmp_go/go.tar.gz"
+  "$tmp_go/go/bin/go" version >/dev/null
+  if [ ! -x "{go_cache}/bin/go" ]; then
+    mv "$tmp_go/go" "{go_cache}" || true
+  fi
+  rm -rf "$tmp_go"
+  trap - EXIT
 fi
 
-cd /workspace/capsulad
-if [ ! -x /workspace/.venv-waketrain/bin/python ]; then
-  python3 -m venv --system-site-packages /workspace/.venv-waketrain
+cd {shlex.quote(remote_src)}
+VENV=/workspace/.venv-waketrain-v1
+if [ ! -x "$VENV/bin/python" ]; then
+  python3 -m venv --system-site-packages "$VENV"
 fi
-/workspace/.venv-waketrain/bin/python -m pip install -q --upgrade pip
-/workspace/.venv-waketrain/bin/python -m pip install -q 'qwen-tts==0.1.1' soundfile faster-whisper
+"$VENV/bin/python" -m pip install -q --upgrade pip
+"$VENV/bin/python" -m pip install -q 'qwen-tts==0.1.1' 'soundfile>=0.12.1,<1' 'faster-whisper>=1.1.0,<2'
+"$VENV/bin/python" -c "import torch, soundfile, qwen_tts, faster_whisper; assert torch.cuda.is_available(), 'CUDA unavailable on worker'; print('preflight OK:', torch.cuda.get_device_name(0))"
 """
 
 
-def _build_remote_worker_command(args: argparse.Namespace, *, has_confusables_file: bool = False) -> str:
+def _build_remote_worker_command(
+    args: argparse.Namespace,
+    *,
+    remote_src: str,
+    remote_result: str,
+    remote_confusables: str | None = None,
+) -> str:
+    go_cache = f"/workspace/.tools/go{DEFAULT_GO_VERSION}"
     cmd = [
-        "/workspace/.venv-waketrain/bin/python",
+        "/workspace/.venv-waketrain-v1/bin/python",
         "tools/train_synthetic_wakeword.py",
         "--local",
         "--word", args.word,
         "--model-id", args.model_id,
         "--language", args.language,
-        "--output", "/workspace/result",
+        "--output", remote_result,
         "--dataset-cache", "/workspace/capsulad-datasets",
         "--tts-model", args.tts_model,
         "--device", args.device,
         "--takes", str(args.takes),
         "--batch-size", str(args.batch_size),
+        "--confusable-voices", str(getattr(args, "confusable_voices", 3)),
         "--seed", str(args.seed),
         "--candidate-seeds", str(args.candidate_seeds),
         "--asr-model", args.asr_model,
@@ -1352,12 +2399,347 @@ def _build_remote_worker_command(args: argparse.Namespace, *, has_confusables_fi
         cmd.append("--no-asr-verify")
     if args.no_synthetic_negatives:
         cmd.append("--no-synthetic-negatives")
-    if has_confusables_file:
-        cmd.extend(("--confusables", "@/workspace/confusables.txt"))
+    if remote_confusables:
+        cmd.extend(("--confusables", f"@{remote_confusables}"))
     return (
-        'export PATH="/usr/local/go/bin:$PATH" && rm -rf /workspace/result && cd /workspace/capsulad && '
+        f'export PATH="{go_cache}/bin:/usr/local/go/bin:$PATH" && cd {shlex.quote(remote_src)} && '
         + " ".join(shlex.quote(c) for c in cmd)
     )
+
+
+class _BoundedReader:
+    """Wrap a binary stream and raise VastError once more than max_bytes are read."""
+
+    def __init__(self, stream: object, max_bytes: int, label: str) -> None:
+        self._stream = stream
+        self._max_bytes = max_bytes
+        self._label = label
+        self.total = 0
+
+    def read(self, size: int = -1) -> bytes:
+        remaining = self._max_bytes + 1 - self.total
+        want = remaining if size is None or size < 0 else min(size, remaining)
+        chunk = self._stream.read(want)
+        self.total += len(chunk)
+        if self.total > self._max_bytes:
+            raise VastError(f"{self._label} exceeded {self._max_bytes} decompressed bytes")
+        return chunk
+
+
+def _download_remote_dir(
+    ssh_cmd: list[str],
+    remote_dir: str,
+    dest_dir: Path,
+    *,
+    max_bytes: int = 64 << 20,
+    max_members: int = 128,
+    timeout: float = 180.0,
+) -> Path:
+    """Stream a remote directory tar.gz to disk with watchdog timeout and incremental validation."""
+    dest_dir.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=".wakeword-dl-", dir=dest_dir.parent))
+    archive_path = staging / ".download.tar.gz"
+    try:
+        with subprocess.Popen(
+            [*ssh_cmd, f"tar -C {shlex.quote(remote_dir)} -czf - ."],
+            stdout=subprocess.PIPE,
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,
+        ) as proc:
+            assert proc.stdout is not None
+            timed_out = threading.Event()
+
+            def _kill_on_timeout() -> None:
+                timed_out.set()
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+
+            watchdog = threading.Timer(max(0.01, float(timeout)), _kill_on_timeout)
+            watchdog.daemon = True
+            watchdog.start()
+            total = 0
+            try:
+                with archive_path.open("wb") as out:
+                    while True:
+                        chunk = proc.stdout.read(1 << 16)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > max_bytes:
+                            raise VastError(f"downloaded archive exceeded {max_bytes} byte limit")
+                        out.write(chunk)
+                status = proc.wait(timeout=5.0)
+            except BaseException:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                proc.wait()
+                raise
+            finally:
+                watchdog.cancel()
+            if timed_out.is_set():
+                raise subprocess.TimeoutExpired(proc.args, timeout)
+        if status != 0:
+            raise VastError(f"failed to download {remote_dir} from worker (exit {status})")
+
+        extract_root = staging / "files"
+        extract_root.mkdir()
+        root_resolved = extract_root.resolve()
+        count = 0
+        unpacked_bytes = 0
+        try:
+            # Bound the ENTIRE decompressed tar stream (including GNU long-name /
+            # PAX extended metadata headers and padding) before tarfile parses it.
+            with gzip.open(archive_path, "rb") as gz:
+                bounded = _BoundedReader(gz, max_bytes, "downloaded archive")
+                with tarfile.open(fileobj=bounded, mode="r|") as tf:
+                    for member in tf:
+                        count += 1
+                        if count > max_members:
+                            raise VastError(f"downloaded archive exceeds {max_members} entries")
+                        if not (member.isreg() or member.isdir()):
+                            raise VastError(f"refusing non-regular entry in downloaded result: {member.name!r}")
+                        target = (root_resolved / member.name).resolve()
+                        if root_resolved != target and root_resolved not in target.parents:
+                            raise VastError(f"unsafe file path in downloaded result: {member.name!r}")
+                        if member.isdir():
+                            target.mkdir(parents=True, exist_ok=True)
+                            continue
+                        if member.size < 0:
+                            raise VastError(f"invalid member size in downloaded result: {member.name!r}")
+                        unpacked_bytes += member.size
+                        if unpacked_bytes > max_bytes:
+                            raise VastError(f"downloaded archive unpacked size exceeded {max_bytes} bytes")
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        src_fh = tf.extractfile(member)
+                        if src_fh is None:
+                            raise VastError(f"unreadable entry in downloaded result: {member.name!r}")
+                        written = 0
+                        with src_fh, target.open("wb") as out_fh:
+                            while True:
+                                chunk = src_fh.read(1 << 16)
+                                if not chunk:
+                                    break
+                                written += len(chunk)
+                                if written > member.size:
+                                    raise VastError(f"entry {member.name!r} exceeded declared size")
+                                out_fh.write(chunk)
+        except VastError:
+            raise
+        except (tarfile.TarError, gzip.BadGzipFile, EOFError, OSError) as exc:
+            raise VastError(f"downloaded archive is corrupt or unreadable: {exc}") from exc
+        archive_path.unlink(missing_ok=True)
+        return extract_root
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+
+
+def _is_valid_float32(v: object) -> bool:
+    if not isinstance(v, (int, float)) or isinstance(v, bool):
+        return False
+    f = float(v)
+    if not math.isfinite(f):
+        return False
+    try:
+        packed = struct.pack("<f", f)
+    except OverflowError:
+        return False
+    return math.isfinite(struct.unpack("<f", packed)[0])
+
+
+def _check_float_list(doc: dict, field: str, expected_len: int) -> None:
+    vals = doc.get(field)
+    if not isinstance(vals, list) or len(vals) != expected_len:
+        got = len(vals) if isinstance(vals, list) else type(vals).__name__
+        raise VastError(f"downloaded model {field} has {got}, want list of {expected_len}")
+    for v in vals:
+        if not _is_valid_float32(v):
+            raise VastError(f"downloaded model {field} contains value out of float32 range: {v!r}")
+
+
+def _is_exact_int(v: object) -> bool:
+    return type(v) is int
+
+
+MAX_ARTIFACT_JSON_BYTES = 4 * 1024 * 1024
+MAX_PROVENANCE_UNCOMPRESSED_BYTES = 32 * 1024 * 1024
+
+
+def _validate_downloaded_artifacts(
+    result_dir: Path,
+    expected_id: str,
+) -> None:
+    """Validate downloaded classifier JSON against Classifier.Validate, plus receipt & provenance."""
+    model_file = result_dir / f"{expected_id}.json"
+    if not model_file.is_file():
+        raise VastError(f"worker result is missing {model_file.name}")
+    if model_file.stat().st_size > MAX_ARTIFACT_JSON_BYTES:
+        raise VastError(f"downloaded model {model_file.name} exceeds {MAX_ARTIFACT_JSON_BYTES} bytes")
+    try:
+        doc = json.loads(model_file.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise VastError(f"downloaded model {model_file.name} is not valid JSON: {exc}") from exc
+    if not isinstance(doc, dict):
+        raise VastError(f"downloaded model {model_file.name} must be a JSON object")
+    if not _is_exact_int(doc.get("version")) or doc.get("version") != 3:
+        raise VastError(f"downloaded model version={doc.get('version')!r}, want int 3")
+    if doc.get("id") != expected_id:
+        raise VastError(f"downloaded model id={doc.get('id')!r}, want {expected_id!r}")
+    for opt_str in ("display", "language"):
+        if opt_str in doc and doc[opt_str] is not None and not isinstance(doc[opt_str], str):
+            raise VastError(f"downloaded model {opt_str} must be a string, got {type(doc[opt_str]).__name__}")
+    if "trained" in doc and doc["trained"] is not None and not isinstance(doc["trained"], dict):
+        raise VastError(f"downloaded model trained metadata must be an object, got {type(doc['trained']).__name__}")
+    thr = doc.get("threshold")
+    if not isinstance(thr, (int, float)) or isinstance(thr, bool) or not math.isfinite(thr) or not 0.0 < thr < 1.0:
+        raise VastError(f"downloaded model has invalid threshold {thr!r}")
+    for field, want in (("context_frames", 16), ("embedding_dim", 96), ("projection", 24), ("hidden", 24)):
+        if not _is_exact_int(doc.get(field)) or doc.get(field) != want:
+            raise VastError(f"downloaded model {field}={doc.get(field)!r}, want int {want}")
+    _check_float_list(doc, "w1", 24 * 96)
+    _check_float_list(doc, "b1", 24)
+    _check_float_list(doc, "w2", 24 * 16 * 24)
+    _check_float_list(doc, "b2", 24)
+    _check_float_list(doc, "w3", 24)
+    b3 = doc.get("b3")
+    if not _is_valid_float32(b3):
+        raise VastError(f"downloaded model has invalid float32 b3 {b3!r}")
+
+    receipt_file = result_dir / "training-receipt.json"
+    if not receipt_file.is_file():
+        raise VastError("worker result is missing training-receipt.json")
+    if receipt_file.stat().st_size > MAX_ARTIFACT_JSON_BYTES:
+        raise VastError(f"downloaded training-receipt.json exceeds {MAX_ARTIFACT_JSON_BYTES} bytes")
+    try:
+        receipt = json.loads(receipt_file.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise VastError(f"downloaded training-receipt.json is not valid JSON: {exc}") from exc
+    if not isinstance(receipt, dict) or receipt.get("model_id") != expected_id:
+        raise VastError(f"training-receipt.json model_id={receipt.get('model_id')!r}, want {expected_id!r}")
+    actual_sha = corpus.sha256_file(model_file)
+    if receipt.get("model_sha256") != actual_sha:
+        raise VastError(
+            f"training-receipt.json model_sha256={receipt.get('model_sha256')!r} does not match {actual_sha!r}"
+        )
+
+    prov_file = result_dir / "negatives.provenance.json.gz"
+    if not prov_file.is_file():
+        raise VastError("worker result is missing negatives.provenance.json.gz")
+    try:
+        chunks: list[bytes] = []
+        total = 0
+        with gzip.open(prov_file, "rb") as fh:
+            while True:
+                chunk = fh.read(min(65536, MAX_PROVENANCE_UNCOMPRESSED_BYTES + 1 - total))
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_PROVENANCE_UNCOMPRESSED_BYTES:
+                    raise VastError(
+                        f"downloaded negatives.provenance.json.gz exceeds "
+                        f"{MAX_PROVENANCE_UNCOMPRESSED_BYTES} decompressed bytes"
+                    )
+                chunks.append(chunk)
+        prov = json.loads(b"".join(chunks).decode("utf-8"))
+    except VastError:
+        raise
+    except (OSError, EOFError, gzip.BadGzipFile, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise VastError(f"downloaded negatives.provenance.json.gz is unreadable: {exc}") from exc
+    if not isinstance(prov, dict) or not isinstance(prov.get("streams"), list):
+        raise VastError("downloaded negatives.provenance.json.gz missing streams list")
+
+
+RECONCILE_WINDOW_S = 15.0
+RECONCILE_POLL_INTERVAL_S = 2.0
+
+
+def _reconcile_created_instance(
+    client: VastClient,
+    instance_label: str,
+    *,
+    attempts: int | None = None,
+    deadline: float | None = None,
+    window_end: float | None = None,
+    poll_interval_s: float | None = None,
+    status_out: dict[str, bool] | None = None,
+) -> tuple[int, dict] | None:
+    """Poll Vast.ai active instances by unique label through window_end, including a final GET at/after window_end."""
+    now = time.monotonic()
+    interval = RECONCILE_POLL_INTERVAL_S if poll_interval_s is None else float(poll_interval_s)
+    if window_end is None:
+        if deadline is not None:
+            window_end = min(deadline, now + RECONCILE_WINDOW_S)
+        elif attempts is None:
+            window_end = now + RECONCILE_WINDOW_S
+    hard_deadline = deadline
+    use_deadline = _accepts_kwarg(client.list_instances, "deadline")
+    client_timeout = float(getattr(client, "_timeout", 30.0))
+    max_polls = (
+        attempts
+        if attempts is not None
+        else max(3, int(max(0.0, (window_end or now) - now) / max(interval, 0.01)) + 4)
+    )
+    confirmed_absent = False
+    saw_inconclusive_evidence = False
+    attempt = 0
+    while attempt < max_polls:
+        if hard_deadline is not None and hard_deadline - time.monotonic() <= 0:
+            break
+        if attempt > 0:
+            sleep_for = interval
+            if window_end is not None:
+                rem_win = window_end - time.monotonic()
+                if rem_win > 0:
+                    sleep_for = min(sleep_for, rem_win)
+            if hard_deadline is not None:
+                sleep_for = min(sleep_for, max(0.0, hard_deadline - time.monotonic()))
+            if sleep_for > 0:
+                time.sleep(sleep_for)
+            if hard_deadline is not None and hard_deadline - time.monotonic() <= 0:
+                break
+        attempt += 1
+        poll_started_at = time.monotonic()
+        req_cap = poll_started_at + min(10.0, client_timeout)
+        poll_req_deadline = min(hard_deadline, req_cap) if hard_deadline is not None else req_cap
+        try:
+            rows = client.list_instances(deadline=poll_req_deadline) if use_deadline else client.list_instances()
+            listing_conclusive = True
+            for row in rows:
+                if not isinstance(row, dict):
+                    listing_conclusive = False
+                    saw_inconclusive_evidence = True
+                    continue
+                label_val = row.get("label")
+                if label_val == instance_label:
+                    inst_id = _parse_positive_int_id(row.get("id"))
+                    if inst_id is not None:
+                        return inst_id, row
+                    listing_conclusive = False
+                    saw_inconclusive_evidence = True
+                    note(
+                        f"reconciliation attempt {attempt} saw matching label {instance_label!r} "
+                        f"with invalid/pending id {row.get('id')!r}; treating listing as inconclusive"
+                    )
+                elif (
+                    _parse_positive_int_id(row.get("id")) is None
+                    or "label" not in row
+                    or (label_val is not None and not isinstance(label_val, str))
+                ):
+                    listing_conclusive = False
+                    saw_inconclusive_evidence = True
+            if listing_conclusive and not saw_inconclusive_evidence and window_end is not None and poll_started_at >= window_end:
+                confirmed_absent = True
+                break
+        except VastError as exc:
+            saw_inconclusive_evidence = True
+            note(f"reconciliation attempt {attempt} failed ({exc})")
+    if status_out is not None:
+        status_out["confirmed_absent"] = confirmed_absent
+    return None
 
 
 def run_on_vast(args: argparse.Namespace) -> None:
@@ -1375,70 +2757,172 @@ def run_on_vast(args: argparse.Namespace) -> None:
     confusables_list = parse_confusables_arg(args.confusables)
 
     instance_id: int | None = getattr(args, "instance_id", None)
+    created_by_us = instance_id is None
     rented_dph = 0.0
     start_time = time.monotonic()
+    max_runtime_s = max(300.0, float(getattr(args, "max_runtime_minutes", 60.0)) * 60.0)
+    job_deadline = start_time + max_runtime_s
+
+    def remaining_s(cap: float) -> float:
+        rem = job_deadline - time.monotonic()
+        if rem <= 5.0:
+            raise VastError(
+                f"exceeded --max-runtime-minutes ({getattr(args, 'max_runtime_minutes', 60)})"
+            )
+        return min(cap, rem)
+
+    run_id = f"{time.strftime('%Y%m%d-%H%M%S')}-{os.urandom(4).hex()}"
+    remote_run_dir = f"/workspace/runs/{corpus.safe_stem(args.model_id)}-{run_id}"
+    remote_src = f"{remote_run_dir}/src"
+    remote_result = f"{remote_run_dir}/result"
+    remote_failed = f"{remote_run_dir}/result-failed"
+    remote_conf = f"{remote_run_dir}/confusables.txt"
+    instance_label = f"capsulad-ww-{args.model_id}-{run_id}"
+
     with tempfile.TemporaryDirectory(prefix="capsulad-vast-") as tmp:
         tmp_dir = Path(tmp)
         key_path = tmp_dir / "id_ed25519"
-        run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key_path])
+        known_hosts = tmp_dir / "known_hosts"
+        run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key_path], timeout=30)
         pub_key = (tmp_dir / "id_ed25519.pub").read_text(encoding="utf-8").strip()
 
-        if instance_id is not None:
-            note(f"reusing existing Vast.ai instance {instance_id}")
-            info = client.get_instance(instance_id)
-            rented_dph = float(info.get("dph_total") or 0.0)
-        else:
-            note(
-                f"searching Vast.ai GPU offers (>= {args.min_vram_gb:.0f} GB VRAM, "
-                f">= {args.disk_gb} GB disk, <= ${args.max_price:.2f}/hr)"
-            )
-            offers = client.search_offers(
-                min_vram_gb=args.min_vram_gb,
-                disk_gb=args.disk_gb,
-                max_price=args.max_price,
-                gpu_name=args.gpu,
-            )
-            if not offers:
-                raise VastError(
-                    f"no Vast.ai GPU offers matched (>= {args.min_vram_gb:.0f} GB VRAM, "
-                    f"<= ${args.max_price:.2f}/hr); try increasing --max-price or adjusting --gpu"
-                )
-            last_rent_err: Exception | None = None
-            for offer in offers[:5]:
-                offer_id = int(offer["id"])
-                gpu = offer.get("gpu_name", "GPU")
-                dph = float(offer.get("dph_total", 0.0))
-                note(f"renting Vast.ai offer {offer_id} ({gpu}, ${dph:.3f}/hr)")
-                try:
-                    instance_id = client.create_instance(
-                        offer_id,
-                        image=args.vast_image,
-                        disk_gb=args.disk_gb,
-                        label=f"capsulad-wakeword-{args.model_id}",
-                    )
-                    rented_dph = dph
-                    break
-                except VastError as exc:
-                    note(f"offer {offer_id} unavailable ({exc}); trying next offer")
-                    last_rent_err = exc
-            if instance_id is None:
-                raise VastError(f"could not rent any matching Vast.ai offer: {last_rent_err}")
-
+        job_succeeded = False
+        force_destroy = False
+        budget_verified = not created_by_us
+        create_attempted = False
+        create_confirmed_rejected = False
+        reconciliation_exhausted = False
         try:
+            if instance_id is not None:
+                note(f"reusing existing Vast.ai instance {instance_id} (will NOT be auto-destroyed)")
+                remaining_s(30)
+                info = (
+                    client.get_instance(instance_id, deadline=job_deadline)
+                    if _accepts_kwarg(client.get_instance, "deadline")
+                    else client.get_instance(instance_id)
+                )
+                rented_dph = _parse_offer_price(info.get("dph_total")) or 0.0
+            else:
+                note(
+                    f"searching Vast.ai GPU offers (>= {args.min_vram_gb:.0f} GB VRAM, "
+                    f">= {args.disk_gb} GB disk, <= ${args.max_price:.2f}/hr)"
+                )
+                remaining_s(30)
+                search_kw: dict = {
+                    "min_vram_gb": args.min_vram_gb,
+                    "disk_gb": args.disk_gb,
+                    "max_price": args.max_price,
+                    "gpu_name": args.gpu,
+                }
+                if _accepts_kwarg(client.search_offers, "deadline"):
+                    search_kw["deadline"] = job_deadline
+                offers = client.search_offers(**search_kw)
+                if not offers:
+                    raise VastError(
+                        f"no Vast.ai GPU offers matched (>= {args.min_vram_gb:.0f} GB VRAM, "
+                        f"<= ${args.max_price:.2f}/hr); try increasing --max-price or adjusting --gpu"
+                    )
+                valid_offers = _select_valid_offers(offers, max_price=args.max_price)
+                if not valid_offers:
+                    raise VastError(
+                        f"no Vast.ai GPU offers had a valid positive id and price <= ${args.max_price:.2f}/hr"
+                    )
+                last_rent_err: Exception | None = None
+                use_create_deadline = _accepts_kwarg(client.create_instance, "deadline")
+                for offer_id, dph, offer in valid_offers[:5]:
+                    remaining_s(30)
+                    gpu = offer.get("gpu_name", "GPU")
+                    note(f"renting Vast.ai offer {offer_id} ({gpu}, ${dph:.3f}/hr)")
+                    create_attempted = True
+                    create_confirmed_rejected = False
+                    reconciliation_exhausted = False
+                    try:
+                        create_kw: dict = {
+                            "image": args.vast_image,
+                            "disk_gb": args.disk_gb,
+                            "label": instance_label,
+                        }
+                        if use_create_deadline:
+                            create_kw["deadline"] = job_deadline
+                        instance_id = client.create_instance(offer_id, **create_kw)
+                        rented_dph = dph
+                        break
+                    except VastError as exc:
+                        if isinstance(exc, VastHTTPError) and exc.status_code in (400, 404, 409, 410, 422):
+                            note(f"offer {offer_id} unavailable ({exc}); trying next offer")
+                            create_confirmed_rejected = True
+                            last_rent_err = exc
+                            continue
+                        note(f"ambiguous creation outcome ({exc}); reconciling active Vast.ai instances by label {instance_label!r}")
+                        reconcile_window_end = min(job_deadline, time.monotonic() + RECONCILE_WINDOW_S)
+                        rec_status: dict[str, bool] = {}
+                        found = _reconcile_created_instance(
+                            client,
+                            instance_label,
+                            window_end=reconcile_window_end,
+                            deadline=job_deadline,
+                            status_out=rec_status,
+                        )
+                        if found is not None:
+                            instance_id, row = found
+                            actual_dph = _parse_offer_price(row.get("dph_total"))
+                            if actual_dph is None or actual_dph > args.max_price:
+                                force_destroy = True
+                                raise VastBudgetError(
+                                    f"reconciled Vast.ai instance {instance_id} has unverified or over-budget price "
+                                    f"{row.get('dph_total')!r} (limit ${args.max_price:.2f}/hr); destroying"
+                                )
+                            rented_dph = actual_dph
+                            budget_verified = True
+                            note(f"recovered created Vast.ai instance {instance_id} by label {instance_label!r}")
+                            break
+                        if rec_status.get("confirmed_absent"):
+                            reconciliation_exhausted = True
+                        raise VastError(
+                            f"creation failed ambiguously ({exc}) and no instance with label {instance_label!r} "
+                            "was confirmed; check https://cloud.vast.ai/instances/ for that label before retrying"
+                        ) from exc
+                if instance_id is None:
+                    raise VastError(f"could not rent any matching Vast.ai offer: {last_rent_err}")
+
+            remaining_s(30)
             note(f"attaching ephemeral SSH key to Vast.ai instance {instance_id}")
             try:
-                client.attach_ssh_key(instance_id, pub_key)
+                if _accepts_kwarg(client.attach_ssh_key, "deadline"):
+                    client.attach_ssh_key(instance_id, pub_key, deadline=job_deadline)
+                else:
+                    client.attach_ssh_key(instance_id, pub_key)
             except VastError as exc:
                 note(f"initial SSH key attach deferred ({exc}); will retry once running")
 
-            host, port = _wait_for_instance_ssh(client, instance_id, key_path, pub_key)
-            ssh_cmd = _ssh_base_cmd(key_path, host, port)
+            def _mark_budget_verified(actual_dph: float) -> None:
+                nonlocal budget_verified, rented_dph
+                budget_verified = True
+                rented_dph = actual_dph
 
-            note("uploading Capsulad wakeword sources to worker")
+            try:
+                host, port = _wait_for_instance_ssh(
+                    client,
+                    instance_id,
+                    key_path,
+                    pub_key,
+                    known_hosts=known_hosts,
+                    max_price=args.max_price if created_by_us else None,
+                    on_budget_verified=_mark_budget_verified if created_by_us else None,
+                    timeout_s=remaining_s(600),
+                    deadline=job_deadline,
+                )
+            except VastBudgetError:
+                force_destroy = True
+                raise
+            ssh_cmd = _ssh_base_cmd(key_path, host, port, known_hosts=known_hosts)
+
+            note(f"uploading Capsulad wakeword sources to {remote_src}")
             archive = build_worker_archive(ROOT)
             upload = subprocess.run(
-                [*ssh_cmd, "mkdir -p /workspace/capsulad && tar -C /workspace/capsulad -xzf -"],
+                [*ssh_cmd, f"mkdir -p {shlex.quote(remote_src)} && tar -C {shlex.quote(remote_src)} -xzf -"],
                 input=archive,
+                timeout=remaining_s(120),
                 check=False,
             )
             if upload.returncode != 0:
@@ -1447,57 +2931,78 @@ def run_on_vast(args: argparse.Namespace) -> None:
             if confusables_list:
                 conf_bytes = ("\n".join(confusables_list) + "\n").encode("utf-8")
                 up_conf = subprocess.run(
-                    [*ssh_cmd, "cat > /workspace/confusables.txt"],
+                    [*ssh_cmd, f"cat > {shlex.quote(remote_conf)}"],
                     input=conf_bytes,
+                    timeout=remaining_s(60),
                     check=False,
                 )
                 if up_conf.returncode != 0:
                     raise VastError(f"failed to upload confusables list (exit {up_conf.returncode})")
 
-            note("bootstrapping Go, ffmpeg, Qwen3-TTS and Whisper on worker")
+            note("bootstrapping Go, ffmpeg, Qwen3-TTS, Whisper and CUDA preflight on worker")
             boot = subprocess.run(
                 [*ssh_cmd, "bash -s"],
-                input=_remote_bootstrap_script().encode("utf-8"),
+                input=_remote_bootstrap_script(remote_src).encode("utf-8"),
+                timeout=remaining_s(600),
                 check=False,
             )
             if boot.returncode != 0:
                 raise VastError(f"remote worker bootstrap failed (exit {boot.returncode})")
 
-            note("running automatic dataset fetch, synthesis, ASR verification and training on worker")
+            note(f"running automatic dataset fetch, synthesis, ASR verification and training on worker (instance {instance_id})")
             try:
-                run([*ssh_cmd, _build_remote_worker_command(args, has_confusables_file=bool(confusables_list))])
-            except subprocess.CalledProcessError as exc:
+                run(
+                    [
+                        *ssh_cmd,
+                        _build_remote_worker_command(
+                            args,
+                            remote_src=remote_src,
+                            remote_result=remote_result,
+                            remote_confusables=remote_conf if confusables_list else None,
+                        ),
+                    ],
+                    timeout=remaining_s(max_runtime_s),
+                )
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+                # Best-effort download of failure diagnostics within remaining job
+                # budget (never overwriting/deleting an existing local directory).
+                diag_budget = max(0.0, min(90.0, job_deadline - time.monotonic()))
+                if diag_budget >= 10.0:
+                    try:
+                        probe_diag = subprocess.run(
+                            [*ssh_cmd, f"test -d {shlex.quote(remote_failed)}"],
+                            stdin=subprocess.DEVNULL,
+                            timeout=min(20.0, diag_budget / 2.0),
+                            check=False,
+                        )
+                        if probe_diag.returncode == 0:
+                            failed_local = _allocate_unique_diag_dir(output)
+                            extracted = _download_remote_dir(
+                                ssh_cmd,
+                                remote_failed,
+                                failed_local,
+                                timeout=max(5.0, min(90.0, job_deadline - time.monotonic())),
+                            )
+                            try:
+                                for child in extracted.iterdir():
+                                    child.rename(failed_local / child.name)
+                            finally:
+                                shutil.rmtree(extracted.parent, ignore_errors=True)
+                            note(f"downloaded failure diagnostics to {failed_local}")
+                    except Exception as dl_exc:
+                        note(f"could not download failure diagnostics ({dl_exc})")
+                if isinstance(exc, subprocess.TimeoutExpired):
+                    raise VastError(f"remote training worker timed out after {args.max_runtime_minutes} min") from None
                 raise VastError(f"remote training worker failed with exit code {exc.returncode}") from None
 
             note(f"downloading trained artifact to {output}")
-            output.parent.mkdir(parents=True, exist_ok=True)
-            staging = Path(tempfile.mkdtemp(prefix=".wakeword-dl-", dir=output.parent))
+            extracted = _download_remote_dir(ssh_cmd, remote_result, output, timeout=remaining_s(180))
+            staging_parent = extracted.parent
             try:
-                dl = subprocess.run(
-                    [*ssh_cmd, "tar -C /workspace/result -czf - ."],
-                    stdout=subprocess.PIPE,
-                    stdin=subprocess.DEVNULL,
-                    check=False,
-                )
-                if dl.returncode != 0:
-                    raise VastError(f"failed to download results from worker (exit {dl.returncode})")
-                with tarfile.open(fileobj=io.BytesIO(dl.stdout), mode="r:gz") as tf:
-                    root_resolved = staging.resolve()
-                    members = tf.getmembers()
-                    for member in members:
-                        target = (root_resolved / member.name).resolve()
-                        if root_resolved != target and root_resolved not in target.parents:
-                            raise VastError(f"unsafe file path in downloaded result: {member.name!r}")
-                        if member.issym() or member.islnk():
-                            raise VastError(f"refusing link in downloaded result: {member.name!r}")
-                    tf.extractall(root_resolved, members=members)
-                model_file = staging / f"{args.model_id}.json"
-                if not model_file.is_file():
-                    raise VastError(f"worker result is missing {model_file.name}")
-                staging.rename(output)
-            except Exception:
-                shutil.rmtree(staging, ignore_errors=True)
-                raise
+                _validate_downloaded_artifacts(extracted, args.model_id)
+                extracted.rename(output)
+            finally:
+                shutil.rmtree(staging_parent, ignore_errors=True)
 
             elapsed_min = (time.monotonic() - start_time) / 60.0
             est_cost = rented_dph * (elapsed_min / 60.0)
@@ -1505,24 +3010,81 @@ def run_on_vast(args: argparse.Namespace) -> None:
                 f"ready: {output / (args.model_id + '.json')} "
                 f"(elapsed {elapsed_min:.1f} min, estimated GPU cost ~${est_cost:.3f})"
             )
+            job_succeeded = True
         finally:
-            if args.keep_instance:
-                note(
-                    f"keeping Vast.ai instance {instance_id} running (--keep-instance); "
-                    f"reuse with --instance-id {instance_id}"
-                )
-            else:
-                note(f"destroying Vast.ai instance {instance_id}")
-                try:
-                    client.destroy_instance(instance_id)
-                    note(f"destroyed Vast.ai instance {instance_id}")
-                except Exception as exc:
+            cleanup_deadline = time.monotonic() + 60.0
+            with _defer_interrupts():
+                if (
+                    created_by_us
+                    and instance_id is None
+                    and create_attempted
+                    and not create_confirmed_rejected
+                    and not reconciliation_exhausted
+                ):
+                    note(f"creation did not complete cleanly; checking active instances for label {instance_label!r}")
+                    try:
+                        reconcile_hard_deadline = max(time.monotonic(), cleanup_deadline - 30.0)
+                        reconcile_window_end = min(reconcile_hard_deadline, time.monotonic() + RECONCILE_WINDOW_S)
+                        found = _reconcile_created_instance(
+                            client,
+                            instance_label,
+                            window_end=reconcile_window_end,
+                            deadline=reconcile_hard_deadline,
+                        )
+                        if found is not None:
+                            instance_id, row = found
+                            actual_dph = _parse_offer_price(row.get("dph_total"))
+                            if actual_dph is None or actual_dph > args.max_price:
+                                force_destroy = True
+                                note(
+                                    f"recovered created Vast.ai instance {instance_id} during cleanup "
+                                    f"(price {row.get('dph_total')!r}, limit ${args.max_price:.2f}/hr); forcing destruction"
+                                )
+                            else:
+                                budget_verified = True
+                                note(f"recovered created Vast.ai instance {instance_id} during cleanup")
+                        else:
+                            note(f"no Vast.ai instance confirmed for label {instance_label!r}; verify in https://cloud.vast.ai/instances/")
+                    except BaseException as rec_exc:
+                        note(f"could not finish cleanup reconciliation for label {instance_label!r} ({rec_exc})")
+
+                if instance_id is None:
+                    pass
+                elif not created_by_us:
+                    note(f"leaving reused Vast.ai instance {instance_id} running (not created by this run)")
+                elif args.keep_instance and budget_verified and not force_destroy:
                     note(
-                        f"WARNING: failed to destroy Vast.ai instance {instance_id} ({exc})! "
-                        f"Destroy it manually in Vast.ai console or via: "
-                        f"curl -X DELETE -H \"Authorization: Bearer $VAST_API_KEY\" "
-                        f"https://console.vast.ai/api/v0/instances/{instance_id}/"
+                        f"keeping Vast.ai instance {instance_id} running (--keep-instance); "
+                        f"reuse with --instance-id {instance_id}"
                     )
+                else:
+                    note(f"destroying Vast.ai instance {instance_id}")
+                    try:
+                        if _accepts_kwarg(client.destroy_instance, "deadline"):
+                            client.destroy_instance(instance_id, deadline=cleanup_deadline)
+                        else:
+                            client.destroy_instance(instance_id)
+                        note(f"destroyed Vast.ai instance {instance_id}")
+                    except _DestroyedAfterInterrupt:
+                        note(f"destroyed Vast.ai instance {instance_id}")
+                        raise
+                    except BaseException as exc:
+                        detail = exc.__cause__ if isinstance(exc, KeyboardInterrupt) and exc.__cause__ is not None else exc
+                        note(
+                            f"\n*** BILLING WARNING: FAILED TO DESTROY VAST.AI INSTANCE {instance_id} "
+                            f"(label {instance_label!r}) ***\n"
+                            f"Reason: {detail}\n"
+                            f"Destroy it manually NOW in https://cloud.vast.ai/instances/ or run:\n"
+                            f"  curl -X DELETE -H \"Authorization: Bearer $VAST_API_KEY\" "
+                            f"https://console.vast.ai/api/v0/instances/{instance_id}/"
+                        )
+                        if isinstance(exc, KeyboardInterrupt):
+                            raise
+                        if job_succeeded:
+                            raise VastError(
+                                f"trained artifact was saved to {output}, but Vast.ai instance {instance_id} "
+                                f"could not be confirmed destroyed ({detail}); destroy it manually immediately"
+                            ) from exc
 
 
 # --- CLI entry point --------------------------------------------------------
@@ -1546,6 +3108,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--device", default="cuda", choices=("cuda", "cpu"), help="synthesis device; fitting always uses CPU")
     parser.add_argument("--takes", type=int, default=64, help="number of verified positive utterances (default: 64)")
     parser.add_argument("--batch-size", type=int, default=6, help="TTS utterances per GPU batch (default: 6)")
+    parser.add_argument("--confusable-voices", type=int, default=3, help="distinct TTS voices per confusable phrase (default: 3)")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--candidate-seeds", type=int, default=5, help="candidate seeds evaluated on tune before final test (default: 5)")
     parser.add_argument("--asr-model", default=DEFAULT_ASR_MODEL, help="faster-whisper model for clip verification (default: small)")
@@ -1557,10 +3120,11 @@ def main(argv: list[str] | None = None) -> int:
     vast_group.add_argument("--max-price", type=float, default=0.80, help="maximum GPU hourly price in USD (default: 0.80)")
     vast_group.add_argument("--min-vram-gb", type=float, default=20.0, help="minimum GPU VRAM in GB (default: 20)")
     vast_group.add_argument("--disk-gb", type=int, default=40, help="instance disk size in GB (default: 40)")
+    vast_group.add_argument("--max-runtime-minutes", type=float, default=60.0, help="hard deadline for Vast.ai job in minutes (default: 60)")
     vast_group.add_argument("--gpu", help="optional exact Vast.ai GPU name filter, e.g. RTX_4090")
     vast_group.add_argument("--vast-image", default=DEFAULT_VAST_IMAGE, help=f"Docker image on Vast.ai (default: {DEFAULT_VAST_IMAGE})")
-    vast_group.add_argument("--instance-id", type=int, help="reuse an existing running Vast.ai instance ID instead of renting a new one")
-    vast_group.add_argument("--keep-instance", action="store_true", help="do not destroy the Vast.ai instance after completion (for reuse or debugging)")
+    vast_group.add_argument("--instance-id", type=int, help="reuse an existing running Vast.ai instance ID (never auto-destroyed)")
+    vast_group.add_argument("--keep-instance", action="store_true", help="do not destroy a newly created Vast.ai instance after completion")
 
     args = parser.parse_args(argv)
     args.word = args.word.strip()
@@ -1568,26 +3132,52 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--word must be a non-empty printable phrase")
     if not args.language:
         args.language = detect_language(args.word)
-        note(f"auto-detected language={args.language} ({LANGUAGES[args.language]})")
+        script = _script_family(args.word)
+        hint = " (pass --language explicitly for non-English Latin or kanji-only Japanese words)" if script in ("latin", "han") else ""
+        note(f"auto-detected language={args.language} ({LANGUAGES[args.language]}){hint}")
     if not args.model_id:
         args.model_id = derive_model_id(args.word)
         note(f"derived model_id={args.model_id}")
-    if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", args.model_id):
+    if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", args.model_id) or args.model_id in (
+        "training-receipt",
+        "negatives.provenance",
+    ):
         parser.error("invalid Capsulad --model-id")
     if args.output is None:
         stamp = time.strftime("%Y%m%d-%H%M%S")
         args.output = Path("wakeword-results") / f"{args.model_id}-{stamp}"
     if not 6 <= args.takes <= 1024 or not 1 <= args.batch_size <= 16 or not 0 <= args.seed < 2**64:
         parser.error("require 6–1024 takes, batch size 1–16 and an unsigned 64-bit seed")
+    if not 1 <= args.confusable_voices <= 8:
+        parser.error("--confusable-voices must be between 1 and 8")
     if not 1 <= args.candidate_seeds <= 10:
         parser.error("--candidate-seeds must be between 1 and 10")
-    if args.max_price <= 0 or args.min_vram_gb < 8 or args.disk_gb < 20:
+    if (
+        not math.isfinite(args.max_price)
+        or not math.isfinite(args.min_vram_gb)
+        or not math.isfinite(args.max_runtime_minutes)
+        or args.max_price <= 0
+        or args.min_vram_gb < 8
+        or args.disk_gb < 20
+        or args.max_runtime_minutes < 5
+    ):
         parser.error("invalid Vast.ai resource bounds")
+    if args.instance_id is not None and args.instance_id <= 0:
+        parser.error("--instance-id must be a positive integer")
 
     def stop(_signum: int, _frame: object) -> None:
         raise KeyboardInterrupt
 
-    signal.signal(signal.SIGTERM, stop)
+    prev_sig_handlers: dict[int, object] = {}
+    term_sigs = [signal.SIGTERM]
+    if hasattr(signal, "SIGHUP"):
+        term_sigs.append(signal.SIGHUP)
+    try:
+        for sig in term_sigs:
+            prev_sig_handlers[sig] = signal.getsignal(sig)
+            signal.signal(sig, stop)
+    except ValueError:
+        prev_sig_handlers.clear()
     try:
         if args.local:
             train(args)
@@ -1603,6 +3193,13 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, ValueError, RuntimeError, ImportError, VastError, corpus.CorpusError) as exc:
         note(f"failed: {exc}")
         return 1
+    finally:
+        for sig, prev in prev_sig_handlers.items():
+            try:
+                if prev is not None:
+                    signal.signal(sig, prev)
+            except ValueError:
+                pass
     return 0
 
 
