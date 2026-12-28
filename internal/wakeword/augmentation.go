@@ -31,12 +31,12 @@ const (
 	roomNoiseMaxDB     = -10.0
 	speechLevelMinDB   = -6.0
 	speechLevelMaxDB   = 3.0
-	followLevelMinDB   = -4.0 // trailing command speech relative to the word
-	followLevelMaxDB   = 3.0
-	bgSpeechMinDB      = -26.0 // overlapping background speech relative to the word
-	bgSpeechMaxDB      = -10.0
-	augSpeedMin        = 0.85
-	augSpeedMax        = 1.18
+	followLevelMinDB   = -8.0 // trailing command speech relative to the word
+	followLevelMaxDB   = -1.0
+	bgSpeechMinDB      = -28.0 // overlapping background speech relative to the word
+	bgSpeechMaxDB      = -16.0
+	augSpeedMin        = 0.88
+	augSpeedMax        = 1.14
 	maxNegativeTakeNS  = 30 * enrollmentSampleRate
 )
 
@@ -297,32 +297,32 @@ type augmentParams struct {
 
 func sampleAugmentParams(rng *rand.Rand) augmentParams {
 	// Near/normal/far loudness tiers mirror real room speech levels:
-	// 55% conversational, 25% loud/close, 20% quiet/distant.
+	// 60% conversational, 20% loud/close, 20% quiet/distant.
 	u := rng.Float64()
 	var gainDB float64
 	switch {
-	case u < 0.55:
-		gainDB = -8 + rng.Float64()*12 // -8..+4 dB
+	case u < 0.60:
+		gainDB = -7 + rng.Float64()*10 // -7..+3 dB
 	case u < 0.80:
-		gainDB = 2 + rng.Float64()*6 // +2..+8 dB
+		gainDB = 2 + rng.Float64()*5 // +2..+7 dB
 	default:
-		gainDB = -14 + rng.Float64()*8 // -14..-6 dB
+		gainDB = -11 + rng.Float64()*6 // -11..-5 dB
 	}
-	// Log-uniform EQ center frequency in 400..3500 Hz, +/-6 dB coloration.
+	// Log-uniform EQ center frequency in 400..3500 Hz, +/-4 dB coloration.
 	eqFreq := 400.0 * math.Pow(3500.0/400.0, rng.Float64())
 	return augmentParams{
 		speed:      augSpeedMin + rng.Float64()*(augSpeedMax-augSpeedMin),
 		gainDB:     gainDB,
 		roomDB:     roomNoiseMinDB + rng.Float64()*(roomNoiseMaxDB-roomNoiseMinDB),
 		withTalk:   rng.Float64() < 0.50,
-		withFollow: rng.Float64() < 0.50,
-		withBgTalk: rng.Float64() < 0.35,
-		withReverb: rng.Float64() < 0.45,
-		reverbRT60: 0.12 + rng.Float64()*0.43, // 0.12..0.55 s
-		reverbWet:  0.35 + rng.Float64()*0.45, // 0.35..0.80
-		withEQ:     rng.Float64() < 0.50,
+		withFollow: rng.Float64() < 0.30,
+		withBgTalk: rng.Float64() < 0.20,
+		withReverb: rng.Float64() < 0.30,
+		reverbRT60: 0.12 + rng.Float64()*0.26, // 0.12..0.38 s
+		reverbWet:  0.18 + rng.Float64()*0.24, // 0.18..0.42
+		withEQ:     rng.Float64() < 0.35,
 		eqFreqHz:   eqFreq,
-		eqGainDB:   -6 + rng.Float64()*12,
+		eqGainDB:   -4 + rng.Float64()*8,
 	}
 }
 
@@ -507,14 +507,15 @@ func augmentWordTake(rng *rand.Rand, take []int16, wordStart, wordEnd int, rooms
 		}
 	}
 
-	// Trailing speech/command continuation (0..350 ms after the word) teaches
-	// the detector to fire reliably when a command immediately follows the word.
+	// Trailing speech/command continuation (160..420 ms after the word) teaches
+	// the detector to fire reliably when a command follows the word without
+	// flooding the core two-window detection streak right after wordEnd.
 	if params.withFollow && wordRMS > 0 {
 		if spSeg := sampleSpeechSnippet(rng, speech, 6400, 16000); len(spSeg) > 0 {
 			spRMS := rmsInt16(spSeg)
 			if spRMS > 0 {
 				level := wordRMS * dbToAmp(followLevelMinDB+rng.Float64()*(followLevelMaxDB-followLevelMinDB)) / spRMS
-				gap := rng.IntN(5601) // 0..350 ms after word end
+				gap := 2560 + rng.IntN(4161) // 160..420 ms after word end
 				off := preLen + wordOutEnd + gap
 				for i, v := range spSeg {
 					if off+i >= len(mix) {
@@ -659,19 +660,19 @@ func augmentNegativeTake(rng *rand.Rand, pcm []int16, rooms [][]int16) []int16 {
 	total := preLen + len(seg) + postLen
 	mix := make([]float64, total)
 
-	gainDB := -12 + rng.Float64()*18 // -12..+6 dB
+	gainDB := -10 + rng.Float64()*16 // -10..+6 dB
 	gain := dbToAmp(gainDB)
 	dry := make([]float64, len(seg))
 	for i, v := range seg {
 		dry[i] = float64(v) * gain
 	}
-	if rng.Float64() < 0.50 {
+	if rng.Float64() < 0.35 {
 		eqFreq := 400.0 * math.Pow(3500.0/400.0, rng.Float64())
-		applyPeakingEQ(dry, eqFreq, -6+rng.Float64()*12)
+		applyPeakingEQ(dry, eqFreq, -4+rng.Float64()*8)
 	}
-	if rng.Float64() < 0.40 {
-		rt60 := 0.12 + rng.Float64()*0.38
-		wet := 0.35 + rng.Float64()*0.40
+	if rng.Float64() < 0.30 {
+		rt60 := 0.12 + rng.Float64()*0.26
+		wet := 0.18 + rng.Float64()*0.24
 		applyRoomReverb(rng, mix, preLen, dry, rt60, wet)
 	} else {
 		copy(mix[preLen:], dry)

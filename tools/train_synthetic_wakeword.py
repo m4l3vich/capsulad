@@ -96,7 +96,7 @@ STYLES = (
     "Speak clearly and slightly faster than usual.",
 )
 
-PUNCTUATION_VARIANTS = ("{word}", "{word}!", "{word}?", "{word}.")
+PUNCTUATION_VARIANTS = ("{word}", "{word}!", "{word}.")
 
 COMMON_CONFUSABLE_POOL: dict[str, tuple[str, ...]] = {
     "ru": (
@@ -655,25 +655,33 @@ def _trim_positive_tts_pcm(pcm, rate: int):
     rms_peak = float(np.max(rms))
     if rms_peak < 1e-4:
         return None
-    # Active speech frames (>= 8% of peak RMS) exclude trailing breath/sighs
-    # that would otherwise stretch trimWord's wordEnd past the spoken word.
-    active = np.flatnonzero(rms >= rms_peak * 0.08)
+    # Active speech frames (>= 12% of peak RMS, matching trimWord's boundary)
+    # exclude trailing breath/sighs and drawn-out vowel tails that would stretch
+    # wordEnd past the spoken word and trigger premature-activation failures.
+    active = np.flatnonzero(rms >= rms_peak * 0.12)
     if active.size < 12:
         return None
-    # Reject clips with an internal silence gap > 250 ms (25 frames): usually a
-    # repeated word or trailing hallucinated syllable.
+    # Reject clips with an internal silence gap > 120 ms (12 frames): prevents
+    # repeated words or detached trailing breaths from being bridged by trimWord.
     gaps = np.diff(active)
-    if gaps.size > 0 and int(np.max(gaps)) > 25:
+    if gaps.size > 0 and int(np.max(gaps)) > 12:
         return None
     first_frame = int(active[0])
     last_frame = int(active[-1])
-    margin = int(0.04 * rate)  # keep 40 ms natural onset/decay
+    margin = int(0.03 * rate)  # keep 30 ms natural onset/decay
     lo = max(0, first_frame * hop - margin)
     hi = min(pcm.size, last_frame * hop + frame + margin)
     dur = (hi - lo) / rate
-    if not 0.18 <= dur <= 1.45:
+    if not 0.18 <= dur <= 1.35:
         return None
-    return pcm[lo:hi]
+    trimmed = np.array(pcm[lo:hi], dtype=np.float32, copy=True)
+    # Apply a brief 25 ms cosine fade-out on the trimmed edge so no sharp click
+    # or quiet breath tail extends trimWord's energy boundary.
+    fade = min(int(0.025 * rate), trimmed.size // 4)
+    if fade > 1:
+        ramp = 0.5 * (1.0 + np.cos(np.linspace(0.0, math.pi, fade, dtype=np.float32)))
+        trimmed[-fade:] *= ramp
+    return trimmed
 
 
 def _mix_room_floor_wav(
@@ -1472,7 +1480,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--takes", type=int, default=64, help="number of verified positive utterances (default: 64)")
     parser.add_argument("--batch-size", type=int, default=6, help="TTS utterances per GPU batch (default: 6)")
     parser.add_argument("--seed", type=int, default=1)
-    parser.add_argument("--candidate-seeds", type=int, default=3, help="candidate seeds evaluated on tune before final test (default: 3)")
+    parser.add_argument("--candidate-seeds", type=int, default=5, help="candidate seeds evaluated on tune before final test (default: 5)")
     parser.add_argument("--asr-model", default=DEFAULT_ASR_MODEL, help="faster-whisper model for clip verification (default: small)")
     parser.add_argument("--no-asr-verify", action="store_true", help="skip Whisper ASR verification of synthesized clips")
     parser.add_argument("--no-synthetic-negatives", action="store_true", help="skip same-voice synthetic hard negatives and commands")

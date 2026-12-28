@@ -273,19 +273,24 @@ func TestCalibrateThreshold(t *testing.T) {
 	if tuning.feasibleWidth <= 0 {
 		t.Fatalf("feasibleWidth = %v, want > 0", tuning.feasibleWidth)
 	}
-	// Multi-seed tune ranking prefers higher recall, then wider feasible margin,
-	// then higher threshold.
+	// Multi-seed tune ranking prefers zero/fewer aux-tune false activations,
+	// then higher local recall, then wider feasible margin, then higher threshold.
+	cleanAux := gateMetrics{}
+	dirtyAux := gateMetrics{FalseActivations: 1}
 	a := calibration{chosen: gateMetrics{WordRecordings: 4, Detected: 4}, feasibleWidth: 0.30, threshold: 0.50}
 	b := calibration{chosen: gateMetrics{WordRecordings: 4, Detected: 3}, feasibleWidth: 0.60, threshold: 0.70}
 	c := calibration{chosen: gateMetrics{WordRecordings: 4, Detected: 4}, feasibleWidth: 0.50, threshold: 0.45}
 	d := calibration{chosen: gateMetrics{WordRecordings: 4, Detected: 4}, feasibleWidth: 0.50, threshold: 0.65}
-	if !betterTuneCandidate(a, b) || betterTuneCandidate(b, a) {
+	if !betterTuneCandidate(b, cleanAux, a, dirtyAux) || betterTuneCandidate(a, dirtyAux, b, cleanAux) {
+		t.Fatal("clean auxiliary tune candidate did not beat vetoed candidate")
+	}
+	if !betterTuneCandidate(a, cleanAux, b, cleanAux) || betterTuneCandidate(b, cleanAux, a, cleanAux) {
 		t.Fatal("higher tune recall did not win")
 	}
-	if !betterTuneCandidate(c, a) || betterTuneCandidate(a, c) {
+	if !betterTuneCandidate(c, cleanAux, a, cleanAux) || betterTuneCandidate(a, cleanAux, c, cleanAux) {
 		t.Fatal("wider feasible threshold interval did not win on tied recall")
 	}
-	if !betterTuneCandidate(d, c) || betterTuneCandidate(c, d) {
+	if !betterTuneCandidate(d, cleanAux, c, cleanAux) || betterTuneCandidate(c, cleanAux, d, cleanAux) {
 		t.Fatal("higher threshold did not break margin tie")
 	}
 

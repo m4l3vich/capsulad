@@ -200,9 +200,9 @@ microphone unmuted.
    Six word takes give two fitting, two tuning and two final-test recordings. Exact duplicates are
    refused. Six is both the API minimum and the guided target; extra independent takes are optional.
 5. Waveform augmentation is produced lazily before embedding extraction with bounded workers and
-   memory: speed perturbation (0.85–1.18×), near/normal/far loudness tiers (−14 to +8 dB),
-   peak-aligned sparse room reverberation, 2nd-order peaking EQ coloration (±6 dB, 400–3500 Hz),
-   room noise, preceding speech, trailing command speech (0–350 ms after word end) and overlapping
+   memory: speed perturbation (0.88–1.14×), near/normal/far loudness tiers (−11 to +7 dB),
+   peak-aligned sparse room reverberation, 2nd-order peaking EQ coloration (±4 dB, 400–3500 Hz),
+   room noise, preceding speech, trailing command speech (160–420 ms after word end) and overlapping
    background speech during the word. Only complete-word windows become positive examples; word
    fragments, post-word tail windows and clean pre-word contexts are negatives. Local
    room/speech/false-trigger clips receive real-room preroll from their own partition. Every valid
@@ -538,7 +538,7 @@ In default (Vast.ai) mode the script:
    TTS voices so the classifier cannot shortcut on TTS-vs-human acoustic artifacts. Every clip is
    padded with a quiet real room noise floor (never digital zeros) and verified with local Whisper
    ASR (`faster-whisper`, skip with `--no-asr-verify`).
-5. Builds the warm `CNEG0002` corpus, runs multi-seed native `waketrain` (`--candidate-seeds 3`,
+5. Builds the warm `CNEG0002` corpus, runs multi-seed native `waketrain` (`--candidate-seeds 5`,
    selecting the best seed on `tune` before evaluating `final_test` once), verifies the artifact
    with `wakeprobe`, downloads `<model-id>.json`, `training-receipt.json` and
    `negatives.provenance.json.gz` atomically into `--output`, and **destroys the Vast.ai instance

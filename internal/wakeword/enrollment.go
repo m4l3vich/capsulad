@@ -47,19 +47,19 @@ const (
 	augmentPerTakeFloor     = 16
 	augmentMaxSignals       = 640
 	augmentPerTakeCap       = 96
-	augmentFalseMaxSignals  = 160
+	augmentFalseMaxSignals  = 320
 	augmentFalsePerTakeCap  = 6
 
 	trainingEpochs          = 40
 	trainingBatchSize       = 64
 	trainingLearningRate    = 0.001
-	trainingPositiveWeight  = 2.0
-	trainingNegativesPerPos = 4
+	trainingPositiveWeight  = 1.25
+	trainingNegativesPerPos = 6
 	trainingGradClip        = 2.0
 	trainingEMADecay        = 0.99
-	trainingFeatureNoise    = 0.02
-	trainingChannelJitter   = 0.03
-	trainingTimeMaskProb    = 0.08
+	trainingFeatureNoise    = 0.01
+	trainingChannelJitter   = 0.02
+	trainingTimeMaskProb    = 0.05
 	trainingHardBatchFrac   = 0.20
 	trainingHardBatchBoost  = 2.0
 
@@ -511,12 +511,15 @@ func Train(ctx context.Context, en Enrollment, opts TrainOptions) (*Classifier, 
 	localNegatives = append(localNegatives, prefixNegatives...)
 
 	// Clean pre-word contexts, word partials and recorded negatives all belong
-	// to the user's domain. Balance that whole local pool against the corpus,
-	// and give explicit false-trigger / confusable recordings enough sampling
-	// share that easy silence prefixes cannot drown them out.
+	// to the user's domain. Balance that whole local pool against the corpus
+	// without letting local views drown out CNEG real human speech, while
+	// keeping explicit confusables and word-onset partials well represented.
 	repeat := 1
 	if len(corpusNegatives) > 0 && len(localNegatives) > 0 {
-		repeat = min(maxLocalNegativeRepeat, (len(corpusNegatives)+len(localNegatives)-1)/len(localNegatives))
+		// Target ~75% of corpus size for the base local block so adding extra
+		// false/partial views lands close to 50/50 corpus vs local overall.
+		targetBase := max(len(localNegatives), (len(corpusNegatives)*3)/4)
+		repeat = min(maxLocalNegativeRepeat, max(1, targetBase/len(localNegatives)))
 	}
 	localViews := len(localNegatives) * repeat
 	falseExtraRepeat := 0
@@ -661,7 +664,7 @@ func Train(ctx context.Context, en Enrollment, opts TrainOptions) (*Classifier, 
 			}
 		} else {
 			cand.auxTune = measurePolicy(nil, tuneAuxEvals, tuning.threshold)
-			if chosen == nil || betterTuneCandidate(cand.tuning, chosen.tuning) {
+			if chosen == nil || betterTuneCandidate(cand.tuning, cand.auxTune, chosen.tuning, chosen.auxTune) {
 				chosen = cand
 			}
 		}
@@ -1473,10 +1476,15 @@ type calibration struct {
 	bestAt        float64
 }
 
-// betterTuneCandidate ranks passing tune-split candidates strictly on local
-// tune metrics: higher recall first, then wider feasible threshold interval
-// (stronger margin between positives and negatives), then higher threshold.
-func betterTuneCandidate(a, b calibration) bool {
+// betterTuneCandidate ranks passing tune-split candidates strictly on
+// tune-stage metrics (never touching final_test): fewer auxiliary CNEG tune
+// false activations first (so a seed passing the aux-tune veto beats one that
+// would be vetoed), then higher local tune recall, then wider feasible
+// threshold interval (stronger margin), then higher threshold.
+func betterTuneCandidate(a calibration, auxA gateMetrics, b calibration, auxB gateMetrics) bool {
+	if auxA.FalseActivations != auxB.FalseActivations {
+		return auxA.FalseActivations < auxB.FalseActivations
+	}
 	if a.chosen.Detected != b.chosen.Detected {
 		return a.chosen.Detected > b.chosen.Detected
 	}
@@ -1632,7 +1640,7 @@ func provenance(p trainingProvenance) map[string]any {
 			"augmented_variants": p.augmented,
 			"positive_windows":   p.positiveWindows,
 			"speed_range":        []float64{augSpeedMin, augSpeedMax},
-			"gain_db":            []float64{-14, 8},
+			"gain_db":            []float64{-11, 7},
 			"room_noise_db":      []float64{roomNoiseMinDB, roomNoiseMaxDB},
 			"preceding_speech":   true,
 			"trailing_speech":    true,
