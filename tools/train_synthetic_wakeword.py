@@ -1636,6 +1636,12 @@ def _parse_offer_price(value: object) -> float | None:
     return price
 
 
+VAST_OFFER_POOL_SIZE = 10
+MAX_VAST_BOOTSTRAP_ATTEMPTS = 4
+MAX_VAST_CREATE_REJECTIONS = 12
+VAST_SSH_WAIT_TIMEOUT_S = 240.0
+
+
 def _select_valid_offers(offers: list[object], *, max_price: float) -> list[tuple[int, float, dict]]:
     """Filter Vast.ai offers to valid positive integer IDs and finite positive prices <= max_price."""
     valid: list[tuple[int, float, dict]] = []
@@ -1657,6 +1663,51 @@ def _select_valid_offers(offers: list[object], *, max_price: float) -> list[tupl
         valid.append((offer_id, dph, offer))
     valid.sort(key=lambda item: (item[1], item[0]))
     return valid
+
+
+def _offer_host_key(offer: dict, offer_id: int) -> str:
+    """Identify the underlying physical host so retries avoid the same broken machine."""
+    for field in ("machine_id", "host_id"):
+        val = offer.get(field)
+        if type(val) is int and val > 0:
+            return f"{field}:{val}"
+        if isinstance(val, str) and val.strip():
+            return f"{field}:{val.strip()}"
+    return f"offer:{offer_id}"
+
+
+def _choose_offer_candidates(
+    valid_offers: list[tuple[int, float, dict]],
+    *,
+    pool_size: int = VAST_OFFER_POOL_SIZE,
+    rng: random.Random | None = None,
+) -> list[tuple[int, float, dict]]:
+    """Deduplicate offers by physical host and randomize the cheapest pool.
+
+    Taking one offer per machine/host first prevents retries from landing on the
+    same broken server, and shuffling the cheapest ``pool_size`` distinct hosts
+    with a fresh RNG avoids repeatedly picking a dead #1 cheapest listing.
+    """
+    if len(valid_offers) <= 1:
+        return list(valid_offers)
+    picker = rng if rng is not None else random.SystemRandom()
+    primary: list[tuple[int, float, dict]] = []
+    secondary: list[tuple[int, float, dict]] = []
+    seen_hosts: set[str] = set()
+    for item in valid_offers:
+        offer_id, _dph, offer = item
+        host_key = _offer_host_key(offer, offer_id)
+        if host_key in seen_hosts:
+            secondary.append(item)
+        else:
+            seen_hosts.add(host_key)
+            primary.append(item)
+    cap = max(1, min(pool_size, len(primary)))
+    top_pool = primary[:cap]
+    rest = primary[cap:]
+    picker.shuffle(top_pool)
+    picker.shuffle(rest)
+    return top_pool + rest + secondary
 
 
 MAX_VAST_RESPONSE_BYTES = 4 * 1024 * 1024
@@ -1977,13 +2028,18 @@ class VastClient:
             "disk_space": {"gte": int(disk_gb)},
             "allocated_storage": float(disk_gb),
             "cuda_max_good": {"gte": 12.4},
+            "reliability2": {"gte": 0.95},
             "inet_down": {"gte": 150},
             "dph_total": {"lte": float(max_price)},
             "order": [["dph_total", "asc"]],
-            "limit": 20,
+            "limit": 40,
         }
         if gpu_name:
             query["gpu_name"] = {"eq": gpu_name}
+        else:
+            # Exclude Pascal and older GPUs (e.g. Tesla P40, compute_cap 610)
+            # that lack FP16 Tensor Cores and struggle with CUDA 12.4 / PyTorch 2.5.
+            query["compute_cap"] = {"gte": 750}
         resp = (
             self._request("POST", "/bundles/", query, deadline=deadline)
             if deadline is not None and _accepts_kwarg(self._request, "deadline")
@@ -2230,6 +2286,7 @@ def _ssh_base_cmd(key_path: Path, host: str, port: int, *, known_hosts: Path | N
     )
     return [
         "ssh",
+        "-T",
         "-i", str(key_path),
         "-o", "IdentitiesOnly=yes",
         "-o", "BatchMode=yes",
@@ -2284,6 +2341,9 @@ def _wait_for_instance_ssh(
         host = str(info.get("ssh_host") or "").strip()
         parsed_port = _parse_positive_int_id(info.get("ssh_port"))
         port = parsed_port if parsed_port is not None and parsed_port <= 65535 else 0
+        if status != "running":
+            # Container restarted or is still loading; re-attach SSH key once running again.
+            key_reattached = False
         if status == "running" and host and port > 0:
             if not key_reattached:
                 if wait_deadline - time.monotonic() <= 0:
@@ -2301,13 +2361,14 @@ def _wait_for_instance_ssh(
                 break
             try:
                 probe = subprocess.run(
-                    [*_ssh_base_cmd(key_path, host, port, known_hosts=known_hosts), "true"],
+                    [*_ssh_base_cmd(key_path, host, port, known_hosts=known_hosts), "echo __CAPSULAD_SSH_READY__"],
                     stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
                     stderr=subprocess.DEVNULL,
+                    text=True,
                     timeout=min(20.0, rem_probe),
                 )
-                if probe.returncode == 0:
+                if probe.returncode == 0 and "__CAPSULAD_SSH_READY__" in probe.stdout:
                     note(f"SSH connected to root@{host}:{port}")
                     return host, port
             except subprocess.TimeoutExpired:
@@ -2332,8 +2393,8 @@ if [ "${{avail_kb:-0}}" -lt 10485760 ]; then
 fi
 
 if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1 || ! command -v sox >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1 || ! python3 -m venv --help >/dev/null 2>&1; then
-  apt-get update -qq
-  apt-get install -y -qq --no-install-recommends ffmpeg sox curl ca-certificates python3-venv
+  apt-get -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 update -qq
+  apt-get -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 install -y -qq --no-install-recommends ffmpeg sox curl ca-certificates python3-venv
 fi
 
 if ! command -v go >/dev/null 2>&1 || ! go version | grep -qE 'go1\\.(2[2-9]|[3-9][0-9])'; then
@@ -2346,7 +2407,7 @@ if ! command -v go >/dev/null 2>&1 || ! go version | grep -qE 'go1\\.(2[2-9]|[3-
   mkdir -p /workspace/.tools
   tmp_go="$(mktemp -d /workspace/.tools/.go-install-XXXXXX)"
   trap 'rm -rf "$tmp_go"' EXIT
-  curl -fsSL "https://dl.google.com/go/go{DEFAULT_GO_VERSION}.linux-${{goarch}}.tar.gz" -o "$tmp_go/go.tar.gz"
+  curl -fsSL --connect-timeout 15 --max-time 180 "https://dl.google.com/go/go{DEFAULT_GO_VERSION}.linux-${{goarch}}.tar.gz" -o "$tmp_go/go.tar.gz"
   tar -C "$tmp_go" -xzf "$tmp_go/go.tar.gz"
   "$tmp_go/go/bin/go" version >/dev/null
   if [ ! -x "{go_cache}/bin/go" ]; then
@@ -2361,8 +2422,8 @@ VENV=/workspace/.venv-waketrain-v1
 if [ ! -x "$VENV/bin/python" ]; then
   python3 -m venv --system-site-packages "$VENV"
 fi
-"$VENV/bin/python" -m pip install -q --upgrade pip
-"$VENV/bin/python" -m pip install -q 'qwen-tts==0.1.1' 'soundfile>=0.12.1,<1' 'faster-whisper>=1.1.0,<2'
+"$VENV/bin/python" -m pip install --timeout 30 -q --upgrade pip
+"$VENV/bin/python" -m pip install --timeout 30 -q 'qwen-tts==0.1.1' 'soundfile>=0.12.1,<1' 'faster-whisper>=1.1.0,<2'
 "$VENV/bin/python" -c "import torch, soundfile, qwen_tts, faster_whisper; assert torch.cuda.is_available(), 'CUDA unavailable on worker'; print('preflight OK:', torch.cuda.get_device_name(0))"
 """
 
@@ -2742,6 +2803,41 @@ def _reconcile_created_instance(
     return None
 
 
+def _upload_bytes_ssh(
+    ssh_cmd: list[str],
+    remote_cmd: str,
+    payload: bytes,
+    *,
+    label: str,
+    cap_s: float,
+    job_deadline: float,
+    retries: int = 2,
+    retry_delay_s: float = 3.0,
+) -> None:
+    for attempt in range(1, retries + 1):
+        rem = job_deadline - time.monotonic()
+        if rem <= 5.0:
+            raise VastError(f"timed out before uploading {label} to Vast.ai worker")
+        try:
+            res = subprocess.run(
+                [*ssh_cmd, remote_cmd],
+                input=payload,
+                timeout=min(cap_s, rem),
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise VastError(f"timed out while uploading {label} to Vast.ai worker") from exc
+        if res.returncode == 0:
+            return
+        if res.returncode == 255 and attempt < retries:
+            sleep_for = min(retry_delay_s, max(0.0, job_deadline - time.monotonic() - 5.0))
+            if sleep_for > 0:
+                note(f"SSH dropped while uploading {label} (exit 255); retrying once in {sleep_for:.0f}s")
+                time.sleep(sleep_for)
+                continue
+        raise VastError(f"failed to upload {label} to Vast.ai worker (exit {res.returncode})")
+
+
 def run_on_vast(args: argparse.Namespace) -> None:
     output = args.output.absolute()
     if output.exists() or output.is_symlink():
@@ -2782,7 +2878,6 @@ def run_on_vast(args: argparse.Namespace) -> None:
     with tempfile.TemporaryDirectory(prefix="capsulad-vast-") as tmp:
         tmp_dir = Path(tmp)
         key_path = tmp_dir / "id_ed25519"
-        known_hosts = tmp_dir / "known_hosts"
         run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key_path], timeout=30)
         pub_key = (tmp_dir / "id_ed25519.pub").read_text(encoding="utf-8").strip()
 
@@ -2792,7 +2887,118 @@ def run_on_vast(args: argparse.Namespace) -> None:
         create_attempted = False
         create_confirmed_rejected = False
         reconciliation_exhausted = False
+        archive_cache: bytes | None = None
+
+        def _mark_budget_verified(actual_dph: float) -> None:
+            nonlocal budget_verified, rented_dph
+            budget_verified = True
+            rented_dph = actual_dph
+
+        def _provision_and_bootstrap(target_id: int, attempt_known_hosts: Path) -> list[str]:
+            nonlocal force_destroy, archive_cache
+            remaining_s(30)
+            note(f"attaching ephemeral SSH key to Vast.ai instance {target_id}")
+            try:
+                if _accepts_kwarg(client.attach_ssh_key, "deadline"):
+                    client.attach_ssh_key(target_id, pub_key, deadline=job_deadline)
+                else:
+                    client.attach_ssh_key(target_id, pub_key)
+            except VastError as exc:
+                note(f"initial SSH key attach deferred ({exc}); will retry once running")
+
+            ssh_wait_cap = VAST_SSH_WAIT_TIMEOUT_S if created_by_us else 600.0
+            try:
+                host, port = _wait_for_instance_ssh(
+                    client,
+                    target_id,
+                    key_path,
+                    pub_key,
+                    known_hosts=attempt_known_hosts,
+                    max_price=args.max_price if created_by_us else None,
+                    on_budget_verified=_mark_budget_verified if created_by_us else None,
+                    timeout_s=remaining_s(ssh_wait_cap),
+                    deadline=job_deadline,
+                )
+            except VastBudgetError:
+                force_destroy = True
+                raise
+            cmd = _ssh_base_cmd(key_path, host, port, known_hosts=attempt_known_hosts)
+
+            note(f"uploading Capsulad wakeword sources to {remote_src}")
+            if archive_cache is None:
+                archive_cache = build_worker_archive(ROOT)
+            _upload_bytes_ssh(
+                cmd,
+                f"mkdir -p {shlex.quote(remote_src)} && tar -C {shlex.quote(remote_src)} -xzf -",
+                archive_cache,
+                label="sources",
+                cap_s=120.0,
+                job_deadline=job_deadline,
+            )
+
+            if confusables_list:
+                conf_bytes = ("\n".join(confusables_list) + "\n").encode("utf-8")
+                _upload_bytes_ssh(
+                    cmd,
+                    f"cat > {shlex.quote(remote_conf)}",
+                    conf_bytes,
+                    label="confusables list",
+                    cap_s=60.0,
+                    job_deadline=job_deadline,
+                )
+
+            note("bootstrapping Go, ffmpeg, Qwen3-TTS, Whisper and CUDA preflight on worker")
+            try:
+                boot = subprocess.run(
+                    [*cmd, "bash -s"],
+                    input=_remote_bootstrap_script(remote_src).encode("utf-8"),
+                    timeout=remaining_s(600),
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise VastError("remote worker bootstrap timed out") from exc
+            if boot.returncode != 0:
+                raise VastError(f"remote worker bootstrap failed (exit {boot.returncode})")
+            return cmd
+
+        def _destroy_before_failover(failed_id: int, failed_label: str) -> None:
+            nonlocal instance_id, create_attempted
+            cleanup_deadline = time.monotonic() + 60.0
+            with _defer_interrupts():
+                note(f"destroying failed Vast.ai instance {failed_id} before trying another offer")
+                try:
+                    if _accepts_kwarg(client.destroy_instance, "deadline"):
+                        client.destroy_instance(failed_id, deadline=cleanup_deadline)
+                    else:
+                        client.destroy_instance(failed_id)
+                    note(f"destroyed Vast.ai instance {failed_id}")
+                    instance_id = None
+                    create_attempted = False
+                except _DestroyedAfterInterrupt:
+                    note(f"destroyed Vast.ai instance {failed_id}")
+                    instance_id = None
+                    create_attempted = False
+                    raise
+                except BaseException as exc:
+                    detail = exc.__cause__ if isinstance(exc, KeyboardInterrupt) and exc.__cause__ is not None else exc
+                    note(
+                        f"\n*** BILLING WARNING: FAILED TO DESTROY VAST.AI INSTANCE {failed_id} "
+                        f"(label {failed_label!r}) ***\n"
+                        f"Reason: {detail}\n"
+                        f"Destroy it manually NOW in https://cloud.vast.ai/instances/ or run:\n"
+                        f"  curl -X DELETE -H \"Authorization: Bearer $VAST_API_KEY\" "
+                        f"https://console.vast.ai/api/v0/instances/{failed_id}/"
+                    )
+                    instance_id = None
+                    create_attempted = False
+                    if isinstance(exc, KeyboardInterrupt):
+                        raise
+                    raise VastError(
+                        f"aborting failover because Vast.ai instance {failed_id} could not be confirmed destroyed ({detail})"
+                    ) from exc
+
         try:
+            ssh_cmd: list[str] | None = None
             if instance_id is not None:
                 note(f"reusing existing Vast.ai instance {instance_id} (will NOT be auto-destroyed)")
                 remaining_s(30)
@@ -2802,6 +3008,7 @@ def run_on_vast(args: argparse.Namespace) -> None:
                     else client.get_instance(instance_id)
                 )
                 rented_dph = _parse_offer_price(info.get("dph_total")) or 0.0
+                ssh_cmd = _provision_and_bootstrap(instance_id, tmp_dir / "known_hosts")
             else:
                 note(
                     f"searching Vast.ai GPU offers (>= {args.min_vram_gb:.0f} GB VRAM, "
@@ -2827,15 +3034,38 @@ def run_on_vast(args: argparse.Namespace) -> None:
                     raise VastError(
                         f"no Vast.ai GPU offers had a valid positive id and price <= ${args.max_price:.2f}/hr"
                     )
+                candidates = _choose_offer_candidates(valid_offers)
+                distinct_hosts = len({_offer_host_key(o, oid) for oid, _, o in valid_offers})
+                pool_n = min(VAST_OFFER_POOL_SIZE, distinct_hosts)
+                if len(candidates) > 1:
+                    note(
+                        f"found {len(valid_offers)} matching Vast.ai offers across {distinct_hosts} host(s); "
+                        f"selecting randomly from cheapest {pool_n} host(s) with automatic failover"
+                    )
                 last_rent_err: Exception | None = None
                 use_create_deadline = _accepts_kwarg(client.create_instance, "deadline")
-                for offer_id, dph, offer in valid_offers[:5]:
+                failed_hosts: set[str] = set()
+                bootstrap_attempts = 0
+                create_rejections = 0
+
+                for cand_idx, (offer_id, dph, offer) in enumerate(candidates):
+                    if bootstrap_attempts >= MAX_VAST_BOOTSTRAP_ATTEMPTS:
+                        break
+                    host_key = _offer_host_key(offer, offer_id)
+                    if host_key in failed_hosts:
+                        continue
                     remaining_s(30)
                     gpu = offer.get("gpu_name", "GPU")
-                    note(f"renting Vast.ai offer {offer_id} ({gpu}, ${dph:.3f}/hr)")
+                    loc = str(offer.get("geolocation") or "").strip()
+                    loc_part = f", {loc}" if loc else ""
+                    instance_label = f"capsulad-ww-{args.model_id}-{run_id}-a{cand_idx}"
+                    note(f"renting Vast.ai offer {offer_id} ({gpu}, ${dph:.3f}/hr{loc_part})")
                     create_attempted = True
                     create_confirmed_rejected = False
                     reconciliation_exhausted = False
+                    force_destroy = False
+                    budget_verified = False
+                    over_budget_err: VastBudgetError | None = None
                     try:
                         create_kw: dict = {
                             "image": args.vast_image,
@@ -2846,12 +3076,14 @@ def run_on_vast(args: argparse.Namespace) -> None:
                             create_kw["deadline"] = job_deadline
                         instance_id = client.create_instance(offer_id, **create_kw)
                         rented_dph = dph
-                        break
                     except VastError as exc:
                         if isinstance(exc, VastHTTPError) and exc.status_code in (400, 404, 409, 410, 422):
                             note(f"offer {offer_id} unavailable ({exc}); trying next offer")
                             create_confirmed_rejected = True
                             last_rent_err = exc
+                            create_rejections += 1
+                            if create_rejections >= MAX_VAST_CREATE_REJECTIONS:
+                                break
                             continue
                         note(f"ambiguous creation outcome ({exc}); reconciling active Vast.ai instances by label {instance_label!r}")
                         reconcile_window_end = min(job_deadline, time.monotonic() + RECONCILE_WINDOW_S)
@@ -2868,86 +3100,53 @@ def run_on_vast(args: argparse.Namespace) -> None:
                             actual_dph = _parse_offer_price(row.get("dph_total"))
                             if actual_dph is None or actual_dph > args.max_price:
                                 force_destroy = True
-                                raise VastBudgetError(
+                                over_budget_err = VastBudgetError(
                                     f"reconciled Vast.ai instance {instance_id} has unverified or over-budget price "
                                     f"{row.get('dph_total')!r} (limit ${args.max_price:.2f}/hr); destroying"
                                 )
-                            rented_dph = actual_dph
-                            budget_verified = True
-                            note(f"recovered created Vast.ai instance {instance_id} by label {instance_label!r}")
-                            break
-                        if rec_status.get("confirmed_absent"):
-                            reconciliation_exhausted = True
-                        raise VastError(
-                            f"creation failed ambiguously ({exc}) and no instance with label {instance_label!r} "
-                            "was confirmed; check https://cloud.vast.ai/instances/ for that label before retrying"
-                        ) from exc
-                if instance_id is None:
-                    raise VastError(f"could not rent any matching Vast.ai offer: {last_rent_err}")
+                            else:
+                                rented_dph = actual_dph
+                                budget_verified = True
+                                note(f"recovered created Vast.ai instance {instance_id} by label {instance_label!r}")
+                        else:
+                            if rec_status.get("confirmed_absent"):
+                                reconciliation_exhausted = True
+                            raise VastError(
+                                f"creation failed ambiguously ({exc}) and no instance with label {instance_label!r} "
+                                "was confirmed; check https://cloud.vast.ai/instances/ for that label before retrying"
+                            ) from exc
 
-            remaining_s(30)
-            note(f"attaching ephemeral SSH key to Vast.ai instance {instance_id}")
-            try:
-                if _accepts_kwarg(client.attach_ssh_key, "deadline"):
-                    client.attach_ssh_key(instance_id, pub_key, deadline=job_deadline)
-                else:
-                    client.attach_ssh_key(instance_id, pub_key)
-            except VastError as exc:
-                note(f"initial SSH key attach deferred ({exc}); will retry once running")
+                    assert instance_id is not None
+                    bootstrap_attempts += 1
+                    try:
+                        if over_budget_err is not None:
+                            raise over_budget_err
+                        ssh_cmd = _provision_and_bootstrap(instance_id, tmp_dir / f"known_hosts_{cand_idx}")
+                        break
+                    except VastError as exc:
+                        last_rent_err = exc
+                        failed_hosts.add(host_key)
+                        has_more_candidates = any(
+                            _offer_host_key(o, oid) not in failed_hosts
+                            for oid, _, o in candidates[cand_idx + 1 :]
+                        )
+                        has_time = (job_deadline - time.monotonic()) > 120.0
+                        if bootstrap_attempts < MAX_VAST_BOOTSTRAP_ATTEMPTS and has_more_candidates and has_time:
+                            note(
+                                f"Vast.ai instance {instance_id} failed during bootstrap ({exc}); "
+                                f"switching to another host ({bootstrap_attempts}/{MAX_VAST_BOOTSTRAP_ATTEMPTS} tried)"
+                            )
+                            _destroy_before_failover(instance_id, instance_label)
+                            rented_dph = 0.0
+                            force_destroy = False
+                            budget_verified = False
+                            create_confirmed_rejected = False
+                            reconciliation_exhausted = False
+                            continue
+                        raise
 
-            def _mark_budget_verified(actual_dph: float) -> None:
-                nonlocal budget_verified, rented_dph
-                budget_verified = True
-                rented_dph = actual_dph
-
-            try:
-                host, port = _wait_for_instance_ssh(
-                    client,
-                    instance_id,
-                    key_path,
-                    pub_key,
-                    known_hosts=known_hosts,
-                    max_price=args.max_price if created_by_us else None,
-                    on_budget_verified=_mark_budget_verified if created_by_us else None,
-                    timeout_s=remaining_s(600),
-                    deadline=job_deadline,
-                )
-            except VastBudgetError:
-                force_destroy = True
-                raise
-            ssh_cmd = _ssh_base_cmd(key_path, host, port, known_hosts=known_hosts)
-
-            note(f"uploading Capsulad wakeword sources to {remote_src}")
-            archive = build_worker_archive(ROOT)
-            upload = subprocess.run(
-                [*ssh_cmd, f"mkdir -p {shlex.quote(remote_src)} && tar -C {shlex.quote(remote_src)} -xzf -"],
-                input=archive,
-                timeout=remaining_s(120),
-                check=False,
-            )
-            if upload.returncode != 0:
-                raise VastError(f"failed to upload sources to Vast.ai worker (exit {upload.returncode})")
-
-            if confusables_list:
-                conf_bytes = ("\n".join(confusables_list) + "\n").encode("utf-8")
-                up_conf = subprocess.run(
-                    [*ssh_cmd, f"cat > {shlex.quote(remote_conf)}"],
-                    input=conf_bytes,
-                    timeout=remaining_s(60),
-                    check=False,
-                )
-                if up_conf.returncode != 0:
-                    raise VastError(f"failed to upload confusables list (exit {up_conf.returncode})")
-
-            note("bootstrapping Go, ffmpeg, Qwen3-TTS, Whisper and CUDA preflight on worker")
-            boot = subprocess.run(
-                [*ssh_cmd, "bash -s"],
-                input=_remote_bootstrap_script(remote_src).encode("utf-8"),
-                timeout=remaining_s(600),
-                check=False,
-            )
-            if boot.returncode != 0:
-                raise VastError(f"remote worker bootstrap failed (exit {boot.returncode})")
+                if ssh_cmd is None or instance_id is None:
+                    raise VastError(f"could not provision any matching Vast.ai offer: {last_rent_err}")
 
             note(f"running automatic dataset fetch, synthesis, ASR verification and training on worker (instance {instance_id})")
             try:

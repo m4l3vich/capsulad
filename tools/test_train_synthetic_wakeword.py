@@ -567,6 +567,8 @@ class SyntheticWakewordTest(unittest.TestCase):
             offers = client.search_offers(min_vram_gb=20, disk_gb=40, max_price=0.8)
             self.assertEqual(len(offers), 1)
             self.assertEqual(calls[0][3].get("allocated_storage"), 40.0)
+            self.assertEqual(calls[0][3].get("compute_cap"), {"gte": 750})
+            self.assertEqual(calls[0][3].get("reliability2"), {"gte": 0.95})
             inst_id = client.create_instance(101, image="pytorch/pytorch:latest", disk_gb=40, label="test")
             self.assertEqual(inst_id, 555)
             client.attach_ssh_key(inst_id, "ssh-ed25519 AAAA test@host")
@@ -574,6 +576,10 @@ class SyntheticWakewordTest(unittest.TestCase):
             self.assertEqual(info["ssh_host"], "ssh1.vast.ai")
             self.assertEqual(info["ssh_port"], 22222)
             client.destroy_instance(inst_id)
+            # Explicit --gpu override must omit the default compute_cap filter.
+            client.search_offers(min_vram_gb=20, disk_gb=40, max_price=0.8, gpu_name="Tesla_P40")
+            self.assertNotIn("compute_cap", calls[-1][3])
+            self.assertEqual(calls[-1][3].get("gpu_name"), {"eq": "Tesla_P40"})
             # Non-object JSON ('null'), non-integer/float contract IDs, and truncated HTTP errors must raise VastError.
             with self.assertRaises(job.VastError):
                 client.create_instance(102, image="pytorch/pytorch:latest", disk_gb=40, label="bad-null")
@@ -628,6 +634,25 @@ class SyntheticWakewordTest(unittest.TestCase):
                 max_price=0.80,
             )
             self.assertEqual([(oid, dph) for oid, dph, _ in filtered], [(209, 0.40), (208, 0.75)])
+
+            # Candidate ordering must deduplicate physical hosts first and shuffle within the cheapest pool.
+            pool_raw = job._select_valid_offers(
+                [
+                    {"id": 301, "dph_total": 0.10, "machine_id": 10},
+                    {"id": 302, "dph_total": 0.11, "machine_id": 10},  # duplicate physical host
+                    {"id": 303, "dph_total": 0.12, "machine_id": 20},
+                    {"id": 304, "dph_total": 0.15, "machine_id": 30},
+                    {"id": 305, "dph_total": 0.50, "machine_id": 40},  # outside top-3 pool
+                ],
+                max_price=0.80,
+            )
+            chosen_a = [oid for oid, _, _ in job._choose_offer_candidates(pool_raw, pool_size=3, rng=random.Random(1))]
+            chosen_b = [oid for oid, _, _ in job._choose_offer_candidates(pool_raw, pool_size=3, rng=random.Random(9))]
+            # Top-3 distinct hosts (301, 303, 304) come before expensive host 305, and duplicate host 302 is last.
+            self.assertEqual(set(chosen_a[:3]), {301, 303, 304})
+            self.assertEqual(chosen_a[3:], [305, 302])
+            self.assertEqual(set(chosen_b[:3]), {301, 303, 304})
+            self.assertNotEqual(chosen_a[:3], chosen_b[:3])
         finally:
             server.shutdown()
             server.server_close()
@@ -1425,6 +1450,145 @@ class SyntheticWakewordTest(unittest.TestCase):
                         self.assertEqual(boundary_destroyed, [614])
                         self.assertGreaterEqual(poll_times[-1], 15.0)
                         self.assertTrue(poll_budgets and all(b > 1.0 for b in poll_budgets))
+
+                # 15) _wait_for_instance_ssh must reject a Vast.ai proxy greeting that exits 0
+                #     without printing the sentinel token, and accept once the sentinel appears.
+                probe_calls = 0
+
+                class SentinelSSHClient:
+                    def get_instance(self, _iid: int, *, deadline=None) -> dict:
+                        return {
+                            "id": 910, "dph_total": 0.30, "actual_status": "running",
+                            "ssh_host": "ssh8.vast.ai", "ssh_port": 21336,
+                        }
+
+                    def attach_ssh_key(self, _iid: int, _pk: str, *, deadline=None) -> None:
+                        return
+
+                orig_sub_run = job.subprocess.run
+                orig_sleep = job.time.sleep
+
+                def fake_sentinel_probe(cmd, *a, **kw):
+                    nonlocal probe_calls
+                    if cmd and str(cmd[0]) == "ssh":
+                        probe_calls += 1
+                        out = "Welcome to vast.ai.\n" if probe_calls == 1 else "Welcome to vast.ai.\n__CAPSULAD_SSH_READY__\n"
+                        return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+                    return orig_sub_run(cmd, *a, **kw)
+
+                job.subprocess.run = fake_sentinel_probe
+                job.time.sleep = lambda _s: None
+                try:
+                    host_ok, port_ok = job._wait_for_instance_ssh(
+                        SentinelSSHClient(), 910, Path("/dev/null"), "ssh-ed25519 AAAA",
+                        max_price=0.80, timeout_s=30.0, poll_interval_s=0.01,
+                    )
+                finally:
+                    job.subprocess.run = orig_sub_run
+                    job.time.sleep = orig_sleep
+                self.assertEqual((host_ok, port_ok), ("ssh8.vast.ai", 21336))
+                self.assertEqual(probe_calls, 2)
+
+                # 16) Automatic bootstrap failover: when host 1 drops SSH during source upload (exit 255),
+                #     run_on_vast must destroy it, skip another offer on the same physical machine_id,
+                #     fail over to a distinct host, complete training, and destroy the final instance.
+                #     If destroying the failed instance fails, failover must abort immediately without
+                #     renting another instance.
+                for fail_destroy_first, want_rc, want_rented, want_destroyed in (
+                    (False, 0, [401, 403], [701, 703]),
+                    (True, 1, [401], []),
+                ):
+                    rented_offers: list[int] = []
+                    failover_destroyed: list[int] = []
+                    labels_seen: list[str] = []
+
+                    class FailoverClient(orig_client_cls):
+                        def __init__(self) -> None:
+                            super().__init__("test-token", base_url="http://127.0.0.1:1")
+
+                        def search_offers(self, **_kw):
+                            return [
+                                {"id": 401, "gpu_name": "RTX_3090", "dph_total": 0.25, "machine_id": 11, "geolocation": "HK"},
+                                {"id": 402, "gpu_name": "RTX_3090", "dph_total": 0.26, "machine_id": 11, "geolocation": "HK"},
+                                {"id": 403, "gpu_name": "RTX_4090", "dph_total": 0.35, "machine_id": 22, "geolocation": "DE"},
+                            ]
+
+                        def create_instance(self, offer_id: int, *, image: str, disk_gb: int, label: str, deadline=None) -> int:
+                            rented_offers.append(offer_id)
+                            labels_seen.append(label)
+                            return 700 + (offer_id - 400)
+
+                        def attach_ssh_key(self, _iid: int, _pk: str, *, deadline=None) -> None:
+                            return
+
+                        def destroy_instance(self, iid: int, *, retry_delay_s: float = 2.0, deadline=None) -> None:
+                            if fail_destroy_first and iid == 701:
+                                raise job.VastError("cannot destroy 701")
+                            failover_destroyed.append(iid)
+
+                    orig_choose = job._choose_offer_candidates
+                    orig_wait_ssh = job._wait_for_instance_ssh
+                    orig_dl = job._download_remote_dir
+                    orig_val = job._validate_downloaded_artifacts
+                    orig_sub_run = job.subprocess.run
+                    orig_job_run = job.run
+                    orig_sleep = job.time.sleep
+
+                    def deterministic_choose(valid_offers, **_kw):
+                        return orig_choose(valid_offers, pool_size=1, rng=random.Random(0))
+
+                    def fake_failover_wait(_c, iid, *_a, on_budget_verified=None, **_kw):
+                        if on_budget_verified is not None:
+                            on_budget_verified(0.25 if iid == 701 else 0.35)
+                        return (f"ssh{iid}.vast.ai", 22000 + iid)
+
+                    def fake_failover_sub_run(cmd, *a, **kw):
+                        if cmd and str(cmd[0]) == "ssh":
+                            if any("ssh701.vast.ai" in str(x) for x in cmd):
+                                return subprocess.CompletedProcess(cmd, 255)
+                            return subprocess.CompletedProcess(cmd, 0)
+                        return orig_sub_run(cmd, *a, **kw)
+
+                    def fake_failover_job_run(cmd, *a, **kw):
+                        if cmd and str(cmd[0]) == "ssh":
+                            return None
+                        return orig_job_run(cmd, *a, **kw)
+
+                    def fake_failover_dl(_ssh_cmd, _remote_dir, local_out: Path, *, timeout: float):
+                        staging = local_out.parent / f".fake-stage-{local_out.name}" / "extracted"
+                        staging.mkdir(parents=True, exist_ok=True)
+                        (staging / "word.test.json").write_text("{}", encoding="utf-8")
+                        return staging
+
+                    job.VastClient = lambda *_a, **_kw: FailoverClient()
+                    job._choose_offer_candidates = deterministic_choose
+                    job._wait_for_instance_ssh = fake_failover_wait
+                    job._download_remote_dir = fake_failover_dl
+                    job._validate_downloaded_artifacts = lambda *_a, **_kw: None
+                    job.subprocess.run = fake_failover_sub_run
+                    job.run = fake_failover_job_run
+                    job.time.sleep = lambda _s: None
+                    out_dir = Path(temp) / f"out-failover-{fail_destroy_first}"
+                    try:
+                        rc = job.main([
+                            "--word", "test", "--language", "en",
+                            "--output", str(out_dir),
+                            "--max-price", "0.80",
+                        ])
+                    finally:
+                        job._choose_offer_candidates = orig_choose
+                        job._wait_for_instance_ssh = orig_wait_ssh
+                        job._download_remote_dir = orig_dl
+                        job._validate_downloaded_artifacts = orig_val
+                        job.subprocess.run = orig_sub_run
+                        job.run = orig_job_run
+                        job.time.sleep = orig_sleep
+                    self.assertEqual(rc, want_rc)
+                    self.assertEqual(rented_offers, want_rented)
+                    self.assertEqual(failover_destroyed, want_destroyed)
+                    self.assertEqual(len(set(labels_seen)), len(labels_seen))
+                    if want_rc == 0:
+                        self.assertTrue((out_dir / "word.test.json").is_file())
             finally:
                 sys.stderr = orig_stderr
                 job.VastClient = orig_client_cls
