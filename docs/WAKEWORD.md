@@ -200,13 +200,22 @@ microphone unmuted.
    Six word takes give two fitting, two tuning and two final-test recordings. Exact duplicates are
    refused. Six is both the API minimum and the guided target; extra independent takes are optional.
 5. Waveform augmentation is produced lazily before embedding extraction with bounded workers and
-   memory. Only complete-word windows become positive examples; word fragments and clean pre-word
-   contexts are negatives. Local room/speech/false-trigger clips receive real-room preroll from their
-   own partition. Every valid 80 ms negative context stays eligible as a view, without feature copies.
-   Each epoch draws at least 6,000 fresh random negatives from the whole pool plus a separate hard set
-   of at least 1,000, refreshed periodically by bounded mining; mining never replaces the random draw
-   and addresses each distinct window once (see [Negative mining](#negative-mining-refusals-and-measured-quality)).
-   Adam uses a 0.001 learning rate, 64-example batches and 40 epochs.
+   memory: speed perturbation (0.85–1.18×), near/normal/far loudness tiers (−18 to +10 dB),
+   peak-aligned sparse room reverberation, 2nd-order peaking EQ coloration (±6 dB, 400–3500 Hz),
+   room noise, preceding speech, trailing command speech (0–350 ms after word end) and overlapping
+   background speech during the word. Only complete-word windows become positive examples; word
+   fragments, post-word tail windows and clean pre-word contexts are negatives. Local
+   room/speech/false-trigger clips receive real-room preroll from their own partition. Every valid
+   80 ms negative context stays eligible as a view, without feature copies. Each epoch draws at
+   least 6,000 fresh random negatives from the whole pool plus a separate hard set of at least
+   1,000, refreshed periodically by bounded mining after two warmup epochs; mining never replaces
+   the random draw and addresses each distinct window once (see
+   [Negative mining](#negative-mining-refusals-and-measured-quality)). Adam uses a 0.001 initial
+   learning rate with cosine decay, gradient norm clipping (2.0), EMA weight averaging (0.99),
+   embedding-space regularization (Gaussian jitter, per-channel scaling, occasional single-step
+   time masking), in-batch hard-negative upweighting (top 20% × 2.5), 64-example batches and 40
+   epochs. Offline runs may also evaluate multiple candidate seeds (`-seeds N`) strictly on the
+   tune split before running the untouched final test once.
 6. Threshold tuning replays the actual 80 ms, two-score, 2.9-second-cooldown policy. The emitted
    decision's window must contain the complete labelled word and arrive within one second after it; a
    score earlier in the streak may precede completion and is not a separate activation, while a truly
@@ -496,62 +505,63 @@ sums only original bodies, so borrowed preroll is not counted twice.
 
 ### Unattended synthetic training on Vast.ai
 
-`tools/train_synthetic_wakeword.py` runs the whole job on a worker you provision. Its default
-TTS model is [Qwen3-TTS VoiceDesign](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign):
-it generates varied voices from text descriptions and needs neither voice reference clips nor
-a connection to the speaker. `--tts-model` accepts another compatible VoiceDesign snapshot
-(local directory or Hugging Face model ID); use `--tts-revision` to pin a Hub commit.
-`--language` selects the spoken language and the Capsulad artifact language.
-
-Prepare a [negative dataset manifest](../tools/build_wakeword_negatives.py) and its local audio
-files **on the worker**. Include unrelated speech (preferably in the target language, with
-confusable phrases), room noise, and optionally music. Nothing in that dataset should contain
-the target wake phrase. Keep recordings and their derivatives together when assigning splits.
-Provide at least three separate noise files and two separate speech files per `train`, `tune` and
-`test` split. The job reserves whole files for the offline trainer's room and speech takes and
-leaves at least two noise files in each split, so each corpus noise stream can warm up using a
-different file. Use noise clips at least 1 s long and speech clips at least 0.5 s long;
-the existing corpus size and license limits still apply.
-
-On an [SSH-enabled Vast.ai PyTorch instance](https://docs.vast.ai/pytorch), use a persistent
-directory for the checkout, inputs, Hugging Face cache and results. The commands below assume
-Python 3.12 with `venv`, a CUDA-capable PyTorch image, Go 1.22.6 or newer on `PATH`, and Linux
-packages `ffmpeg`, `sox` and `tmux`. A 24 GB GPU is a conservative starting choice, not a
-measured minimum. Synthesis uses CUDA by default; `--device cpu` is available. The corpus
-builder and Capsulad fitter use CPU either way.
-
-In the Capsulad checkout on the instance:
+`tools/train_synthetic_wakeword.py` handles the entire Vast.ai workflow automatically from your
+local machine. You only need a Vast.ai API key (`VAST_API_KEY`, `~/.config/vastai/vast_api_key`,
+`--vast-api-key-file`, or the interactive hidden prompt), local `ssh`/`ssh-keygen`, and the target
+wake word:
 
 ```sh
-python3 -m venv --system-site-packages .venv-waketrain
-.venv-waketrain/bin/python -m pip install 'qwen-tts==0.1.1'
-tmux new -s wakeword
+export VAST_API_KEY=...
+python3 tools/train_synthetic_wakeword.py --word 'Командир'
 ```
 
-In that tmux session, run the job (adjust the manifest and output paths):
+Language (`--language`) is auto-detected from the word's script (override for Latin languages other
+than English, e.g. `--language de`), `--model-id` is derived from the word (e.g. `word.komandir`),
+and `--output` defaults to `./wakeword-results/<model-id>-<timestamp>`. Add domain-specific
+confusable words with `--confusables 'команда,командировка,мундир'` (or `@confusables.txt`).
+
+In default (Vast.ai) mode the script:
+
+1. Generates an ephemeral Ed25519 SSH keypair, searches verified on-demand Vast.ai GPU offers
+   (default `>= 20 GB` VRAM, `>= 40 GB` disk, `<= $0.80/hr`; tune with `--min-vram-gb`,
+   `--max-price`, `--gpu`), rents the cheapest matching worker and attaches the ephemeral key.
+2. Uploads the minimal Capsulad Go/Python wakeword sources and bootstraps `ffmpeg`, `sox`, Go
+   1.22.6, `qwen-tts==0.1.1`, `soundfile` and `faster-whisper` on the worker.
+3. Automatically downloads and caches license-clean negative datasets via
+   `tools/fetch_wakeword_corpus.py`: MS-SNSD Freesound noise (CC0), Kevin MacLeod music
+   (CC-BY-4.0), LibriSpeech `test-clean` (CC-BY-4.0, MD5-verified) and Google FLEURS `dev` for the
+   target language (CC-BY-4.0), filtering out any negative utterance whose transcript contains the
+   target wake word (`--exclude-text`).
+4. Synthesizes positive takes across 24 voice descriptions, 8 delivery styles and punctuation
+   variants using [Qwen3-TTS VoiceDesign](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign),
+   **plus same-voice confusable hard negatives and everyday commands/phrases** using the exact same
+   TTS voices so the classifier cannot shortcut on TTS-vs-human acoustic artifacts. Every clip is
+   padded with a quiet real room noise floor (never digital zeros) and verified with local Whisper
+   ASR (`faster-whisper`, skip with `--no-asr-verify`).
+5. Builds the warm `CNEG0002` corpus, runs multi-seed native `waketrain` (`--candidate-seeds 3`,
+   selecting the best seed on `tune` before evaluating `final_test` once), verifies the artifact
+   with `wakeprobe`, downloads `<model-id>.json`, `training-receipt.json` and
+   `negatives.provenance.json.gz` atomically into `--output`, and **destroys the Vast.ai instance
+   automatically** in a `finally` block (including on error or `Ctrl-C`; pass `--keep-instance`
+   only for debugging).
+
+To run directly on an already-provisioned GPU machine instead of renting through Vast.ai, pass
+`--local` (datasets are still downloaded automatically unless `--negatives PATH` is supplied):
 
 ```sh
-set -o pipefail
-.venv-waketrain/bin/python tools/train_synthetic_wakeword.py \
+python3 tools/train_synthetic_wakeword.py --local \
   --word 'Маруся' --language ru --model-id word.marusia \
-  --negatives /workspace/negatives/dataset.json \
-  --output /workspace/results/marusia \
-  2>&1 | tee /workspace/marusia-training.log
+  --dataset-cache /workspace/capsulad-datasets \
+  --output /workspace/results/marusia
 ```
-
-Detach with `Ctrl-b d`; reattach with `tmux attach -t wakeword`. `Ctrl-C` cancels the job. The
-command logs corpus preparation, synthesis progress and native training stages. The output must
-be a new directory. A failed gate, synthesis error or cancellation before publication leaves
-no result directory and does not change an earlier run. The job doesn't rent or stop the Vast
-instance; copy the results off the worker before terminating it.
 
 Success publishes `<model-id>.json`, `training-receipt.json` and `negatives.provenance.json.gz`.
-The receipt identifies the weights or Hub revision, synthetic prompts, dataset inputs and model
-checksum. Copy only `<model-id>.json` for use with Capsulad's [model store](#multiple-wakewords-and-app-binding);
-this job doesn't install or enable it. The native gate tests held-out utterances, not held-out
-speakers: it splits independent synthesized takes by content, so train and test can share
-voice descriptions. Passing certifies those inputs, not recall or false activations on a real
-microphone. Validate on new live utterances and background before enabling the model by default.
+The receipt identifies the weights or Hub revision, synthetic prompts, ASR verification counts,
+confusable/command negatives, dataset inputs and model checksum. Copy only `<model-id>.json` for
+use with Capsulad's [model store](#multiple-wakewords-and-app-binding); this job doesn't install
+or enable it. Passing certifies those synthetic and corpus inputs, not recall or false activations
+on a real microphone; validate on new live utterances and background before enabling the model by
+default.
 
 ## Resource and operational limits
 

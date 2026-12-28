@@ -14,6 +14,9 @@ type networkScratch struct {
 	// once for the float64 kernel. It exists so the two entry points share one
 	// implementation instead of two copies of the same arithmetic.
 	widened [ContextFrames * EmbeddingDim]float64
+	// augInput holds one perturbed embedding window during training so
+	// feature-space regularization allocates nothing per example.
+	augInput [ContextFrames * EmbeddingDim]float32
 
 	dProj   [ContextFrames * ProjectionWidth]float64
 	dHidden [HiddenWidth]float64

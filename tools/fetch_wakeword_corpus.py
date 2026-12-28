@@ -51,6 +51,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import urllib.parse
 import urllib.request
@@ -103,15 +104,118 @@ SOURCES = {
     },
 }
 
+FLEURS_LANGUAGES = {
+    "zh": ("cmn_hans_cn", "Chinese"),
+    "en": ("en_us", "English"),
+    "ja": ("ja_jp", "Japanese"),
+    "ko": ("ko_kr", "Korean"),
+    "de": ("de_de", "German"),
+    "fr": ("fr_fr", "French"),
+    "ru": ("ru_ru", "Russian"),
+    "pt": ("pt_br", "Portuguese"),
+    "es": ("es_419", "Spanish"),
+    "it": ("it_it", "Italian"),
+}
+
 FLEURS_RU_DEV = {
     "primary": "https://huggingface.co/datasets/google/fleurs",
     "url": "https://huggingface.co/datasets/google/fleurs/resolve/main/data/ru_ru/audio/dev.tar.gz",
+    "tsv_url": "https://huggingface.co/datasets/google/fleurs/resolve/main/data/ru_ru/dev.tsv",
     "bytes": 187377526,
     "sha256": "4dc533cd0f312f749bd6d0fe968f3183288d938e07ed97dc141d9f10570457f9",
     "metadata": "data/ru_ru/dev.tsv",
     "license": "CC-BY-4.0",
     "language": "ru",
 }
+
+
+def fleurs_source(language: str) -> dict:
+    if language == "ru":
+        return SOURCES["fleurs-ru"]
+    if language not in FLEURS_LANGUAGES:
+        fail(f"unsupported FLEURS language {language!r} (supported: {', '.join(sorted(FLEURS_LANGUAGES))})")
+    return {
+        "id": f"fleurs-{language}",
+        "url": "https://huggingface.co/datasets/google/fleurs",
+        "license": "CC-BY-4.0",
+        "attribution": (
+            "Google FLEURS (Conneau et al., 2022), CC-BY-4.0; "
+            "https://huggingface.co/datasets/google/fleurs"
+        ),
+        "language": language,
+    }
+
+
+def fleurs_dev_spec(language: str) -> dict:
+    if language == "ru":
+        return FLEURS_RU_DEV
+    if language not in FLEURS_LANGUAGES:
+        fail(f"unsupported FLEURS language {language!r}")
+    code, _ = FLEURS_LANGUAGES[language]
+    return {
+        "primary": "https://huggingface.co/datasets/google/fleurs",
+        "url": f"https://huggingface.co/datasets/google/fleurs/resolve/main/data/{code}/audio/dev.tar.gz",
+        "tsv_url": f"https://huggingface.co/datasets/google/fleurs/resolve/main/data/{code}/dev.tsv",
+        "metadata": f"data/{code}/dev.tsv",
+        "license": "CC-BY-4.0",
+        "language": language,
+    }
+
+
+def _normalize_text(text: str) -> str:
+    import re
+    cleaned = re.sub(r"[^\w\s]", " ", text.casefold().replace("ё", "е"))
+    return " ".join(cleaned.split())
+
+
+def _text_matches_excluded(text: str, excluded: list[str]) -> bool:
+    if not text or not excluded:
+        return False
+    norm = _normalize_text(text)
+    if not norm:
+        return False
+    compact = norm.replace(" ", "")
+    padded = f" {norm} "
+    for term in excluded:
+        t = _normalize_text(term)
+        if not t:
+            continue
+        if f" {t} " in padded or (len(t.replace(" ", "")) >= 3 and t.replace(" ", "") in compact):
+            return True
+    return False
+
+
+def load_librispeech_transcripts(roots: list[Path]) -> dict[str, str]:
+    transcripts: dict[str, str] = {}
+    for root in roots:
+        for trans in root.rglob("*.trans.txt"):
+            try:
+                for line in trans.read_text(encoding="utf-8", errors="replace").splitlines():
+                    parts = line.strip().split(None, 1)
+                    if len(parts) == 2:
+                        transcripts[parts[0]] = parts[1]
+            except OSError:
+                continue
+    return transcripts
+
+
+def load_fleurs_transcripts(tsv_path: Path | None, root: Path) -> dict[str, str]:
+    candidates = [tsv_path] if tsv_path is not None else [root / "dev.tsv", root.parent / "dev.tsv"]
+    transcripts: dict[str, str] = {}
+    for path in candidates:
+        if path is None or not path.is_file():
+            continue
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            cols = line.split("\t")
+            if len(cols) >= 3:
+                # FLEURS dev.tsv: id, filename, raw_transcription, transcription, ...
+                filename = Path(cols[1].strip()).name
+                raw_text = cols[2].strip()
+                norm_text = cols[3].strip() if len(cols) >= 4 else ""
+                transcripts[filename] = f"{raw_text} {norm_text}".strip()
+        if transcripts:
+            break
+    return transcripts
 
 LIBRISPEECH_ARCHIVES = {
     "dev-clean": {
@@ -466,6 +570,9 @@ def speech_manifest(args: argparse.Namespace) -> dict:
     if not files:
         fail("no .flac files found under --root")
     split_map = assign_speakers(groups)
+    excluded_terms = list(getattr(args, "exclude_text", None) or [])
+    transcripts = load_librispeech_transcripts(roots) if excluded_terms else {}
+    excluded_count = 0
     streams = []
     total_seconds = 0.0
     for (set_name, speaker), paths in sorted(files.items()):
@@ -473,6 +580,9 @@ def speech_manifest(args: argparse.Namespace) -> dict:
         budget = float(args.seconds_per_speaker)
         used = 0.0
         for path in sorted(paths, key=lambda p: p.name):
+            if excluded_terms and _text_matches_excluded(transcripts.get(path.stem, ""), excluded_terms):
+                excluded_count += 1
+                continue
             duration = probe_duration(path, args.ffprobe)
             if duration < args.min_duration:
                 continue
@@ -527,7 +637,8 @@ def speech_manifest(args: argparse.Namespace) -> dict:
         by_split[stream["split"]] = by_split.get(stream["split"], 0) + 1
     print(
         f"fetch-wakeword-corpus: wrote {out}: {len(streams)} streams, "
-        f"{total_seconds / 60:.1f} min, speakers/split {by_split}",
+        f"{total_seconds / 60:.1f} min, speakers/split {by_split}"
+        + (f", excluded {excluded_count} matching wakeword" if excluded_count else ""),
         file=sys.stderr,
     )
     return manifest
@@ -540,12 +651,25 @@ def fleurs_manifest(args: argparse.Namespace) -> dict:
     wavs = sorted(root.rglob("*.wav"))
     if not wavs:
         fail(f"no .wav files under {root}")
-    source = SOURCES["fleurs-ru"]
+    language = getattr(args, "language", "ru") or "ru"
+    source = fleurs_source(language)
+    spec = fleurs_dev_spec(language)
+    excluded_terms = list(getattr(args, "exclude_text", None) or [])
+    tsv_arg = getattr(args, "tsv", None)
+    transcripts = load_fleurs_transcripts(Path(tsv_arg).expanduser().resolve() if tsv_arg else None, root) if excluded_terms else {}
+    excluded_count = 0
+    max_streams = int(getattr(args, "max_streams", 0) or 0)
     splits = ["train", "tune", "test"]
     totals = {split: 0.0 for split in splits}
     streams = []
     skipped = 0
     for index, path in enumerate(wavs):
+        if max_streams > 0 and len(streams) >= max_streams:
+            skipped += 1
+            continue
+        if excluded_terms and _text_matches_excluded(transcripts.get(path.name, ""), excluded_terms):
+            excluded_count += 1
+            continue
         duration = probe_duration(path, args.ffprobe)
         if duration < args.min_duration:
             skipped += 1
@@ -564,14 +688,14 @@ def fleurs_manifest(args: argparse.Namespace) -> dict:
         totals[chosen] += duration
         streams.append(
             {
-                "id": "fleurs-ru-" + path.stem,
-                "source_id": "fleurs-ru",
+                "id": f"fleurs-{language}-" + path.stem,
+                "source_id": source["id"],
                 "path": str(path),
-                "url": FLEURS_RU_DEV["url"],
+                "url": spec["url"],
                 "source_ref": str(path.relative_to(root)),
                 "kind": "speech",
                 "split": chosen,
-                "language": "ru",
+                "language": language,
             }
         )
     if not streams:
@@ -581,13 +705,138 @@ def fleurs_manifest(args: argparse.Namespace) -> dict:
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     print(
-        f"fetch-wakeword-corpus: wrote {out}: {len(streams)} Russian streams, "
+        f"fetch-wakeword-corpus: wrote {out}: {len(streams)} {language} streams, "
         f"{sum(totals.values()) / 60:.1f} min "
         f"({', '.join(f'{s}={totals[s] / 60:.1f}m' for s in splits)}), "
-        f"skipped {skipped}",
+        f"skipped {skipped}"
+        + (f", excluded {excluded_count} matching wakeword" if excluded_count else ""),
         file=sys.stderr,
     )
     return manifest
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def safe_extract_tar(archive: Path, dest: Path) -> None:
+    """Extract tar.gz into dest, refusing path traversal or links outside dest."""
+    dest.mkdir(parents=True, exist_ok=True)
+    root = dest.resolve()
+    with tarfile.open(archive, "r:*") as tf:
+        members = tf.getmembers()
+        for member in members:
+            target = (root / member.name).resolve()
+            if root != target and root not in target.parents:
+                fail(f"{archive}: unsafe tar entry {member.name!r}")
+            if member.issym() or member.islnk():
+                fail(f"{archive}: refusing link entry {member.name!r}")
+        tf.extractall(root, members=members)
+
+
+def prepare_default_dataset(
+    cache_dir: Path,
+    out_manifest: Path,
+    *,
+    language: str = "ru",
+    exclude_text: list[str] | None = None,
+    ffprobe: str = "ffprobe",
+    force: bool = False,
+) -> Path:
+    """Download license-clean noise, music, LibriSpeech and FLEURS, then merge a manifest."""
+    cache_dir = cache_dir.expanduser().resolve()
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    excluded = [t for t in (exclude_text or []) if t and t.strip()]
+
+    # 1. Noise (MS-SNSD Freesound CC0) + Music (Kevin MacLeod CC-BY-4.0)
+    media_dir = cache_dir / "media"
+    build_manifest_from_media(media_dir, ffprobe, force)
+    media_manifest = media_dir / "manifest-noise-music.json"
+
+    manifests: list[Path] = [media_manifest]
+
+    # 2. LibriSpeech test-clean (CC-BY-4.0, ~346 MB, 40 speakers)
+    ls_info = LIBRISPEECH_ARCHIVES["test-clean"]
+    ls_archive = cache_dir / "archives" / "librispeech-test-clean.tar.gz"
+    if force or not ls_archive.exists() or md5_file(ls_archive) != ls_info["md5"]:
+        try:
+            download(ls_info["url"], ls_archive, force=True)
+        except Exception as primary_exc:
+            print(f"fetch-wakeword-corpus: primary LibriSpeech failed ({primary_exc}), trying mirror", file=sys.stderr)
+            download(ls_info["mirror"], ls_archive, force=True)
+        got_md5 = md5_file(ls_archive)
+        if got_md5 != ls_info["md5"]:
+            ls_archive.unlink(missing_ok=True)
+            fail(f"LibriSpeech test-clean MD5 mismatch: got {got_md5}, want {ls_info['md5']}")
+    ls_extract = cache_dir / "librispeech"
+    ls_marker = ls_extract / ".extracted-test-clean"
+    if force or not ls_marker.exists():
+        safe_extract_tar(ls_archive, ls_extract)
+        ls_marker.write_text(ls_info["md5"] + "\n", encoding="utf-8")
+    ls_root = ls_extract / "LibriSpeech" / "test-clean"
+    if not ls_root.is_dir():
+        ls_root = ls_extract
+    ls_manifest = cache_dir / "manifest-librispeech.json"
+    speech_manifest(argparse.Namespace(
+        root=[str(ls_root)],
+        out=str(ls_manifest),
+        ffprobe=ffprobe,
+        seconds_per_speaker=90.0,
+        min_duration=0.8,
+        exclude_text=excluded,
+    ))
+    manifests.append(ls_manifest)
+
+    # 3. Google FLEURS target-language dev audio + transcripts (CC-BY-4.0)
+    if language in FLEURS_LANGUAGES:
+        spec = fleurs_dev_spec(language)
+        fleurs_dir = cache_dir / f"fleurs-{language}"
+        fleurs_archive = cache_dir / "archives" / f"fleurs-{language}-dev.tar.gz"
+        expected_sha = spec.get("sha256")
+        need_dl = force or not fleurs_archive.exists() or (
+            expected_sha is not None and sha256_file(fleurs_archive) != expected_sha
+        )
+        if need_dl:
+            download(spec["url"], fleurs_archive, force=True)
+            if expected_sha is not None:
+                got_sha = sha256_file(fleurs_archive)
+                if got_sha != expected_sha:
+                    fleurs_archive.unlink(missing_ok=True)
+                    fail(f"FLEURS {language} SHA256 mismatch: got {got_sha}, want {expected_sha}")
+        tsv_path = fleurs_dir / "dev.tsv"
+        if force or not tsv_path.exists():
+            try:
+                download(spec["tsv_url"], tsv_path, force=True)
+            except Exception as exc:
+                print(f"fetch-wakeword-corpus: warning: could not fetch FLEURS {language} dev.tsv ({exc})", file=sys.stderr)
+                tsv_path = None
+        fleurs_marker = fleurs_dir / ".extracted"
+        if force or not fleurs_marker.exists():
+            safe_extract_tar(fleurs_archive, fleurs_dir)
+            fleurs_marker.write_text("ok\n", encoding="utf-8")
+        fleurs_manifest_path = cache_dir / f"manifest-fleurs-{language}.json"
+        # Cap FLEURS at 360 streams / 1200s per split so merged CNEG0002 stays
+        # comfortably inside the 32 MiB logical container bound for every language.
+        fleurs_manifest(argparse.Namespace(
+            root=str(fleurs_dir),
+            out=str(fleurs_manifest_path),
+            language=language,
+            tsv=str(tsv_path) if tsv_path and tsv_path.is_file() else None,
+            ffprobe=ffprobe,
+            max_seconds_per_split=1200.0,
+            max_streams=360,
+            min_duration=0.8,
+            exclude_text=excluded,
+        ))
+        manifests.append(fleurs_manifest_path)
+
+    out_manifest = out_manifest.expanduser().resolve()
+    merge_manifests(manifests, out_manifest)
+    return out_manifest
 
 
 def merge_manifests(inputs: list[Path], out: Path) -> dict:
@@ -612,11 +861,16 @@ def merge_manifests(inputs: list[Path], out: Path) -> dict:
             if stid in stream_ids:
                 fail(f"duplicate stream id {stid!r} across manifests")
             stream_ids.add(stid)
-            key = os.path.realpath(str(stream.get("path", "")))
+            raw_path = Path(str(stream.get("path", ""))).expanduser()
+            resolved = raw_path if raw_path.is_absolute() else (path.parent / raw_path)
+            key = os.path.realpath(str(resolved))
             if key in paths:
                 fail(f"duplicate input file {key} across manifests")
             paths.add(key)
-            streams.append(stream)
+            entry = dict(stream)
+            if not raw_path.is_absolute() and path.parent.resolve() != out.parent.resolve():
+                entry["path"] = str(resolved.resolve())
+            streams.append(entry)
     for stream in streams:
         if stream.get("source_id") not in sources:
             fail(f"stream {stream.get('id')!r}: unknown source_id")
@@ -649,19 +903,35 @@ def main(argv: list[str] | None = None) -> int:
     p_speech.add_argument("--ffprobe", default="ffprobe")
     p_speech.add_argument("--seconds-per-speaker", type=float, default=135.0)
     p_speech.add_argument("--min-duration", type=float, default=0.8)
+    p_speech.add_argument("--exclude-text", action="append", default=[], help="exclude clips whose transcript contains this phrase")
 
     p_fleurs = sub.add_parser(
-        "fleurs-manifest", help="manifest from an extracted Google FLEURS ru dev WAV set"
+        "fleurs-manifest", help="manifest from an extracted Google FLEURS dev WAV set"
     )
     p_fleurs.add_argument("--root", required=True)
     p_fleurs.add_argument("--out", required=True)
+    p_fleurs.add_argument("--language", default="ru", choices=sorted(FLEURS_LANGUAGES))
+    p_fleurs.add_argument("--tsv", help="optional path to FLEURS dev.tsv for transcript filtering")
     p_fleurs.add_argument("--ffprobe", default="ffprobe")
     p_fleurs.add_argument("--max-seconds-per-split", type=float, default=600.0)
+    p_fleurs.add_argument("--max-streams", type=int, default=0)
     p_fleurs.add_argument("--min-duration", type=float, default=0.8)
+    p_fleurs.add_argument("--exclude-text", action="append", default=[], help="exclude clips whose transcript contains this phrase")
 
     p_merge = sub.add_parser("merge", help="merge source manifests")
     p_merge.add_argument("--input", action="append", required=True)
     p_merge.add_argument("--out", required=True)
+
+    p_all = sub.add_parser(
+        "fetch-all",
+        help="download MS-SNSD noise, Kevin MacLeod music, LibriSpeech and FLEURS and write a merged manifest",
+    )
+    p_all.add_argument("--cache", required=True, help="directory for downloaded archives and extracted audio")
+    p_all.add_argument("--out", required=True, help="merged manifest JSON path")
+    p_all.add_argument("--language", default="ru", choices=sorted(FLEURS_LANGUAGES))
+    p_all.add_argument("--exclude-text", action="append", default=[])
+    p_all.add_argument("--ffprobe", default="ffprobe")
+    p_all.add_argument("--force", action="store_true")
 
     p_lic = sub.add_parser("licenses", help="print the policy and excluded DEMAND files")
     p_lic.add_argument("--json", action="store_true", default=True)
@@ -681,6 +951,15 @@ def main(argv: list[str] | None = None) -> int:
         merge_manifests(
             [Path(p).expanduser().resolve() for p in args.input],
             Path(args.out).expanduser().resolve(),
+        )
+    elif args.command == "fetch-all":
+        prepare_default_dataset(
+            Path(args.cache),
+            Path(args.out),
+            language=args.language,
+            exclude_text=args.exclude_text,
+            ffprobe=args.ffprobe,
+            force=args.force,
         )
     elif args.command == "licenses":
         print(

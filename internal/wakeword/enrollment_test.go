@@ -270,6 +270,24 @@ func TestCalibrateThreshold(t *testing.T) {
 	if tuning.chosen.Detected != 2 || tuning.chosen.FalseActivations != 0 {
 		t.Fatalf("metrics = %+v", tuning.chosen)
 	}
+	if tuning.feasibleWidth <= 0 {
+		t.Fatalf("feasibleWidth = %v, want > 0", tuning.feasibleWidth)
+	}
+	// Multi-seed tune ranking prefers higher recall, then wider feasible margin,
+	// then higher threshold.
+	a := calibration{chosen: gateMetrics{WordRecordings: 4, Detected: 4}, feasibleWidth: 0.30, threshold: 0.50}
+	b := calibration{chosen: gateMetrics{WordRecordings: 4, Detected: 3}, feasibleWidth: 0.60, threshold: 0.70}
+	c := calibration{chosen: gateMetrics{WordRecordings: 4, Detected: 4}, feasibleWidth: 0.50, threshold: 0.45}
+	d := calibration{chosen: gateMetrics{WordRecordings: 4, Detected: 4}, feasibleWidth: 0.50, threshold: 0.65}
+	if !betterTuneCandidate(a, b) || betterTuneCandidate(b, a) {
+		t.Fatal("higher tune recall did not win")
+	}
+	if !betterTuneCandidate(c, a) || betterTuneCandidate(a, c) {
+		t.Fatal("wider feasible threshold interval did not win on tied recall")
+	}
+	if !betterTuneCandidate(d, c) || betterTuneCandidate(c, d) {
+		t.Fatal("higher threshold did not break margin tie")
+	}
 
 	loud := evalSignal{scores: []float64{0.9, 0.9, 0.9, 0.9}, wordStart: -1}
 	weak := evalSignal{

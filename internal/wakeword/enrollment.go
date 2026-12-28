@@ -50,6 +50,18 @@ const (
 	trainingLearningRate    = 0.001
 	trainingPositiveWeight  = 2.0
 	trainingNegativesPerPos = 4
+	trainingGradClip        = 2.0
+	trainingEMADecay        = 0.99
+	trainingFeatureNoise    = 0.04
+	trainingChannelJitter   = 0.05
+	trainingTimeMaskProb    = 0.15
+	trainingHardBatchFrac   = 0.20
+	trainingHardBatchBoost  = 2.5
+
+	// Post-word tail negatives start at least 240 ms after the positive grace
+	// band so trailing commands teach the score to drop promptly after the word.
+	tailNegativeOffset = 3
+	tailNegativeCap    = 3
 
 	// Every epoch draws fresh random negatives from the whole pool; hard
 	// negatives are an additional set refreshed by periodic mining. Both floors
@@ -103,6 +115,10 @@ type TrainOptions struct {
 	// legacy files of the raw physical tap, converted offline onto
 	// InputProcessing. It is provenance, not a setting.
 	RawTakesConverted int
+	// CandidateSeeds trains this many independent seeds (Seed, Seed+1, ...) and
+	// picks the best candidate strictly on the tune split before evaluating
+	// final_test once. Values <= 1 run a single seed (the on-device default).
+	CandidateSeeds int
 	// Progress reports monotonic 0..1 fractions within each stage. It may be
 	// called concurrently from embedding workers and is serialized here.
 	Progress func(stage string, fraction float64)
@@ -409,6 +425,7 @@ func Train(ctx context.Context, en Enrollment, opts TrainOptions) (*Classifier, 
 	cleanPrefixCount := max(0, (minPrecontext-oww.FirstEmbeddingSamples)/oww.StepSamples-ContextFrames+2)
 	prefixNegatives := make([]TrainingExample, 0, trainCount*cleanPrefixCount)
 	var partialNegatives []TrainingExample
+	var tailNegatives []TrainingExample
 	var windowFailures failureCollector
 	for i := trainStart; i < trainStart+trainCount; i++ {
 		sig := &embedded[i]
@@ -425,6 +442,13 @@ func Train(ctx context.Context, en Enrollment, opts TrainOptions) (*Classifier, 
 		start := max(first-4, ContextFrames-1)
 		for e := start; e < first; e++ {
 			partialNegatives = append(partialNegatives, TrainingExample{Features: sig.window(e), Positive: false})
+		}
+		// Post-word tail negatives after the positive grace band teach the
+		// detector to drop its score promptly during trailing commands.
+		tailStart := last + tailNegativeOffset
+		tailLimit := min(sig.count, tailStart+tailNegativeCap)
+		for e := tailStart; e < tailLimit; e++ {
+			tailNegatives = append(tailNegatives, TrainingExample{Features: sig.window(e), Positive: false})
 		}
 	}
 	if err := windowFailures.err(); err != nil {
@@ -455,6 +479,7 @@ func Train(ctx context.Context, en Enrollment, opts TrainOptions) (*Classifier, 
 		}
 	}
 	localNegatives = append(localNegatives, partialNegatives...)
+	localNegatives = append(localNegatives, tailNegatives...)
 	localNegatives = append(localNegatives, prefixNegatives...)
 
 	// Clean pre-word contexts, word partials and recorded negatives all belong
@@ -483,74 +508,126 @@ func Train(ctx context.Context, en Enrollment, opts TrainOptions) (*Classifier, 
 	}
 	progress("negatives", 1)
 
-	// Stage: train. Only train-split material is fitted; the classifier is
-	// seeded so runs are reproducible.
+	// Stage: train + calibrate. Only train-split material is fitted; when
+	// CandidateSeeds > 1 each candidate is evaluated strictly on the tune split
+	// and the strongest passing candidate advances to the single final test.
 	progress("train", 0)
-	clf := NewClassifier(opts.ID, opts.Display, opts.Language, opts.Seed)
-	fitLosses := make([]float64, 0, trainingEpochs)
+	candidates := opts.CandidateSeeds
+	if candidates < 1 {
+		candidates = 1
+	}
 	// Fresh random coverage every epoch, with a separate additive hard set.
 	// FitClassifier clamps both requests: random to the pool size, hard to the
 	// number of distinct windows and miningPoolCap.
 	randomPerEpoch := max(trainingNegativesPerPos*len(positives), minRandomNegativesPerEpoch)
 	hardPerEpoch := max(len(positives), minHardNegativesPerEpoch)
-	fitErr := FitClassifier(ctx, clf, positives, negatives, FitOptions{
-		Seed:                    opts.Seed,
-		Epochs:                  trainingEpochs,
-		BatchSize:               trainingBatchSize,
-		LearningRate:            trainingLearningRate,
-		RandomNegativesPerEpoch: randomPerEpoch,
-		HardNegativesPerEpoch:   hardPerEpoch,
-		NegativePool:            poolShape,
-		PositiveWeight:          trainingPositiveWeight,
-		Progress: func(epoch int, loss float64) {
-			if math.IsNaN(loss) || math.IsInf(loss, 0) {
-				loss = -1
-			}
-			progressMu.Lock()
-			fitLosses = append(fitLosses, loss)
-			progressMu.Unlock()
-			progress("train", float64(epoch)/float64(trainingEpochs))
-		},
-	})
-	if fitErr != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, fitErr
-		}
-		return nil, &TrainingFailure{Causes: []FailureCause{CauseFitFailed},
-			Detail: fmt.Sprintf("fitting the classifier failed: %v", fitErr)}
-	}
 
-	// Stage: calibrate. The threshold is chosen on the tune split only. The
-	// policy certificate uses the local processed takes; CNEG streams are
-	// precomputed from external audio and stay auxiliary/off-policy.
-	progress("calibrate", 0)
-	tuneWordEvals, err := evalFromEmbedded(ctx, clf, embedded[tuneWordStart:tuneWordStart+tuneWordCount], false)
-	if err != nil {
-		return nil, heldoutWordFailure(err, embedded[tuneWordStart:tuneWordStart+tuneWordCount], wordSplit.Tune)
+	type seedCandidate struct {
+		seed         uint64
+		clf          *Classifier
+		losses       []float64
+		tuning       calibration
+		tuneErr      error
+		tuneWords    []evalSignal
+		tuneNegs     []evalSignal
+		auxTune      gateMetrics
 	}
-	tuneNegEvals, tuneAuxEvals, err := evalNegativeSignals(ctx, clf, neg, "tune", embedded[tuneNegStart:tuneNegStart+tuneNegCount])
-	if err != nil {
-		return nil, evalFailure(err)
+	var chosen *seedCandidate
+	var firstTuneFailure *seedCandidate
+	for c := range candidates {
+		candSeed := opts.Seed + uint64(c)
+		candClf := NewClassifier(opts.ID, opts.Display, opts.Language, candSeed)
+		candLosses := make([]float64, 0, trainingEpochs)
+		candIndex := c
+		fitErr := FitClassifier(ctx, candClf, positives, negatives, FitOptions{
+			Seed:                    candSeed,
+			Epochs:                  trainingEpochs,
+			BatchSize:               trainingBatchSize,
+			LearningRate:            trainingLearningRate,
+			RandomNegativesPerEpoch: randomPerEpoch,
+			HardNegativesPerEpoch:   hardPerEpoch,
+			NegativePool:            poolShape,
+			PositiveWeight:          trainingPositiveWeight,
+			CosineDecay:             true,
+			GradClip:                trainingGradClip,
+			EMADecay:                trainingEMADecay,
+			FeatureNoise:            trainingFeatureNoise,
+			ChannelScaleJitter:      trainingChannelJitter,
+			TimeMaskProb:            trainingTimeMaskProb,
+			HardBatchFrac:           trainingHardBatchFrac,
+			HardBatchBoost:          trainingHardBatchBoost,
+			Progress: func(epoch int, loss float64) {
+				if math.IsNaN(loss) || math.IsInf(loss, 0) {
+					loss = -1
+				}
+				progressMu.Lock()
+				candLosses = append(candLosses, loss)
+				progressMu.Unlock()
+				progress("train", (float64(candIndex)+float64(epoch)/float64(trainingEpochs))/float64(candidates))
+			},
+		})
+		if fitErr != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, fitErr
+			}
+			return nil, &TrainingFailure{Causes: []FailureCause{CauseFitFailed},
+				Detail: fmt.Sprintf("fitting the classifier failed: %v", fitErr)}
+		}
+
+		// Evaluate candidate on tune split only; final_test stays untouched.
+		if c == 0 {
+			progress("calibrate", 0)
+		}
+		tuneWordEvals, err := evalFromEmbedded(ctx, candClf, embedded[tuneWordStart:tuneWordStart+tuneWordCount], false)
+		if err != nil {
+			return nil, heldoutWordFailure(err, embedded[tuneWordStart:tuneWordStart+tuneWordCount], wordSplit.Tune)
+		}
+		tuneNegEvals, tuneAuxEvals, err := evalNegativeSignals(ctx, candClf, neg, "tune", embedded[tuneNegStart:tuneNegStart+tuneNegCount])
+		if err != nil {
+			return nil, evalFailure(err)
+		}
+		if countScoreWindows(tuneNegEvals) == 0 {
+			return nil, failureWithTakes(CauseInsufficientHeldout,
+				fmt.Sprintf("held-out tune room/speech takes are too short for a %d-embedding window; record longer independent takes", ContextFrames),
+				shortNegativeTakes(embedded[tuneNegStart:tuneNegStart+tuneNegCount], roomSplit.Tune, speechSplit.Tune, falseSplit.Tune))
+		}
+		tuning, tuneErr := calibrateThreshold(tuneWordEvals, tuneNegEvals)
+		cand := &seedCandidate{
+			seed:      candSeed,
+			clf:       candClf,
+			losses:    candLosses,
+			tuning:    tuning,
+			tuneErr:   tuneErr,
+			tuneWords: tuneWordEvals,
+			tuneNegs:  tuneNegEvals,
+		}
+		if tuneErr != nil {
+			if firstTuneFailure == nil || cand.tuning.best.Detected > firstTuneFailure.tuning.best.Detected {
+				firstTuneFailure = cand
+			}
+		} else {
+			cand.auxTune = measurePolicy(nil, tuneAuxEvals, tuning.threshold)
+			if chosen == nil || betterTuneCandidate(cand.tuning, chosen.tuning) {
+				chosen = cand
+			}
+		}
+		progress("calibrate", float64(c+1)/float64(candidates))
 	}
-	if countScoreWindows(tuneNegEvals) == 0 {
-		return nil, failureWithTakes(CauseInsufficientHeldout,
-			fmt.Sprintf("held-out tune room/speech takes are too short for a %d-embedding window; record longer independent takes", ContextFrames),
-			shortNegativeTakes(embedded[tuneNegStart:tuneNegStart+tuneNegCount], roomSplit.Tune, speechSplit.Tune, falseSplit.Tune))
-	}
-	tuning, err := calibrateThreshold(tuneWordEvals, tuneNegEvals)
-	if err != nil {
+	if chosen == nil {
 		var failure *TrainingFailure
-		if errors.As(err, &failure) {
-			addGateTakeFailures(failure, CauseTuneGateFailed, tuning.bestAt,
-				tuneWordEvals, wordSplit.Tune, tuneNegEvals, roomSplit.Tune, speechSplit.Tune, falseSplit.Tune,
+		if errors.As(firstTuneFailure.tuneErr, &failure) {
+			addGateTakeFailures(failure, CauseTuneGateFailed, firstTuneFailure.tuning.bestAt,
+				firstTuneFailure.tuneWords, wordSplit.Tune, firstTuneFailure.tuneNegs, roomSplit.Tune, speechSplit.Tune, falseSplit.Tune,
 				"the tune split never detected this recording at a feasible threshold", "this recording false-fired on the tune split")
 		}
-		return nil, err
+		return nil, firstTuneFailure.tuneErr
 	}
-	threshold := tuning.threshold
-	tuneMetrics := tuning.chosen
-	auxTuneMetrics := measurePolicy(nil, tuneAuxEvals, threshold)
-	progress("calibrate", 1)
+	clf := chosen.clf
+	fitLosses := chosen.losses
+	threshold := chosen.tuning.threshold
+	tuneMetrics := chosen.tuning.chosen
+	auxTuneMetrics := chosen.auxTune
+	selectedSeed := chosen.seed
 
 	// Stage: final test. Evaluated once with the calibrated threshold; it never
 	// chooses the threshold or changes the model. Only processed local takes
@@ -603,7 +680,10 @@ func Train(ctx context.Context, en Enrollment, opts TrainOptions) (*Classifier, 
 		localViews:      localViews,
 		localRepeat:     repeat,
 		partialWindows:  len(partialNegatives),
+		tailWindows:     len(tailNegatives),
 		prefixWindows:   len(prefixNegatives),
+		selectedSeed:    selectedSeed,
+		candidateSeeds:  candidates,
 		fitLosses:       fitLosses,
 		tuneMetrics:     tuneMetrics,
 		finalMetrics:    testMetrics,
@@ -1319,10 +1399,24 @@ func finalGateError(test, auxTune, auxTest gateMetrics, threshold float64) error
 // produced the strongest candidate, so a refusal can report the numbers and the
 // takes it actually measured instead of an arbitrary point of the grid.
 type calibration struct {
-	threshold float64
-	chosen    gateMetrics
-	best      gateMetrics
-	bestAt    float64
+	threshold     float64
+	feasibleWidth float64
+	chosen        gateMetrics
+	best          gateMetrics
+	bestAt        float64
+}
+
+// betterTuneCandidate ranks passing tune-split candidates strictly on local
+// tune metrics: higher recall first, then wider feasible threshold interval
+// (stronger margin between positives and negatives), then higher threshold.
+func betterTuneCandidate(a, b calibration) bool {
+	if a.chosen.Detected != b.chosen.Detected {
+		return a.chosen.Detected > b.chosen.Detected
+	}
+	if math.Abs(a.feasibleWidth-b.feasibleWidth) > 1e-9 {
+		return a.feasibleWidth > b.feasibleWidth
+	}
+	return a.threshold > b.threshold
 }
 
 // calibrateThreshold searches the tune split for a feasible operating point.
@@ -1366,10 +1460,11 @@ func calibrateThreshold(words, negatives []evalSignal) (calibration, error) {
 		}
 	}
 	return calibration{
-		threshold: chosen,
-		chosen:    measurePolicy(words, negatives, chosen),
-		best:      best,
-		bestAt:    bestAt,
+		threshold:     chosen,
+		feasibleWidth: feasible[len(feasible)-1] - feasible[0],
+		chosen:        measurePolicy(words, negatives, chosen),
+		best:          best,
+		bestAt:        bestAt,
 	}, nil
 }
 
@@ -1395,7 +1490,10 @@ type trainingProvenance struct {
 	localViews      int
 	localRepeat     int
 	partialWindows  int
+	tailWindows     int
 	prefixWindows   int
+	selectedSeed    uint64
+	candidateSeeds  int
 	fitLosses       []float64
 	tuneMetrics     gateMetrics
 	finalMetrics    gateMetrics
@@ -1427,9 +1525,11 @@ func provenance(p trainingProvenance) map[string]any {
 	return map[string]any{
 		"schema":   1,
 		"method":   "oww-google-v1 embeddings + on-device classifier",
-		"word":     p.opts.ID,
-		"language": p.opts.Language,
-		"seed":     p.opts.Seed,
+		"word":            p.opts.ID,
+		"language":        p.opts.Language,
+		"seed":            p.opts.Seed,
+		"selected_seed":   p.selectedSeed,
+		"candidate_seeds": max(1, p.candidateSeeds),
 		// Input provenance is explicit: a model trained on the raw vendor tap
 		// is not interchangeable with one trained on framework.dsp.v1. Legacy
 		// raw takes are converted before embedding and counted here; the CNEG
@@ -1464,10 +1564,14 @@ func provenance(p trainingProvenance) map[string]any {
 			"training_signals":   p.trainingSignals,
 			"augmented_variants": p.augmented,
 			"positive_windows":   p.positiveWindows,
-			"speed_range":        []float64{0.9, 1.1},
-			"gain_db":            []float64{-6, 6},
+			"speed_range":        []float64{augSpeedMin, augSpeedMax},
+			"gain_db":            []float64{-18, 10},
 			"room_noise_db":      []float64{roomNoiseMinDB, roomNoiseMaxDB},
 			"preceding_speech":   true,
+			"trailing_speech":    true,
+			"background_speech":  true,
+			"room_reverb":        true,
+			"peaking_eq":         true,
 		},
 		"negatives": map[string]any{
 			"file":                    filepath.Base(p.opts.NegativesPath),
@@ -1487,6 +1591,7 @@ func provenance(p trainingProvenance) map[string]any {
 			"local_repeat_factor":     p.localRepeat,
 			"local_preroll_ms":        minPrecontext * 1000 / enrollmentSampleRate,
 			"partial_word_windows":    p.partialWindows,
+			"post_word_tail_windows":  p.tailWindows,
 			"pre_word_prefix_windows": p.prefixWindows,
 			"training_windows":        p.corpusWindows + p.localViews,
 		},

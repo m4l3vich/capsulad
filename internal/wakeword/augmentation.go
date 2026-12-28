@@ -27,10 +27,16 @@ const (
 	precontextJitter   = 9600  // up to 0.6 s of extra leading context
 	minPostSlack       = 12800 // 0.8 s of audio after the word
 	postSlackJitter    = 9600  // up to 0.6 s of extra trailing slack
-	roomNoiseMinDB     = -24.0 // background noise level relative to the word
+	roomNoiseMinDB     = -26.0 // background noise level relative to the word
 	roomNoiseMaxDB     = -10.0
 	speechLevelMinDB   = -6.0
 	speechLevelMaxDB   = 3.0
+	followLevelMinDB   = -4.0 // trailing command speech relative to the word
+	followLevelMaxDB   = 3.0
+	bgSpeechMinDB      = -24.0 // overlapping background speech relative to the word
+	bgSpeechMaxDB      = -6.0
+	augSpeedMin        = 0.85
+	augSpeedMax        = 1.18
 	maxNegativeTakeNS  = 30 * enrollmentSampleRate
 )
 
@@ -275,25 +281,167 @@ func resampleLinear(src []int16, ratio float64) []int16 {
 
 // augmentParams is one deterministic augmentation draw.
 type augmentParams struct {
-	speed    float64
-	gainDB   float64
-	roomDB   float64
-	withTalk bool
+	speed      float64
+	gainDB     float64
+	roomDB     float64
+	withTalk   bool
+	withFollow bool
+	withBgTalk bool
+	withReverb bool
+	reverbRT60 float64
+	reverbWet  float64
+	withEQ     bool
+	eqFreqHz   float64
+	eqGainDB   float64
 }
 
 func sampleAugmentParams(rng *rand.Rand) augmentParams {
+	// Near/normal/far loudness tiers mirror real room speech levels:
+	// 55% conversational, 25% loud/close (can softly saturate), 20% quiet/distant.
+	u := rng.Float64()
+	var gainDB float64
+	switch {
+	case u < 0.55:
+		gainDB = -10 + rng.Float64()*14 // -10..+4 dB
+	case u < 0.80:
+		gainDB = 2 + rng.Float64()*8 // +2..+10 dB
+	default:
+		gainDB = -18 + rng.Float64()*10 // -18..-8 dB
+	}
+	// Log-uniform EQ center frequency in 400..3500 Hz, +/-6 dB coloration.
+	eqFreq := 400.0 * math.Pow(3500.0/400.0, rng.Float64())
 	return augmentParams{
-		speed:    0.9 + rng.Float64()*0.2,
-		gainDB:   -6 + rng.Float64()*12,
-		roomDB:   roomNoiseMinDB + rng.Float64()*(roomNoiseMaxDB-roomNoiseMinDB),
-		withTalk: rng.Float64() < 0.6,
+		speed:      augSpeedMin + rng.Float64()*(augSpeedMax-augSpeedMin),
+		gainDB:     gainDB,
+		roomDB:     roomNoiseMinDB + rng.Float64()*(roomNoiseMaxDB-roomNoiseMinDB),
+		withTalk:   rng.Float64() < 0.50,
+		withFollow: rng.Float64() < 0.50,
+		withBgTalk: rng.Float64() < 0.45,
+		withReverb: rng.Float64() < 0.50,
+		reverbRT60: 0.12 + rng.Float64()*0.43, // 0.12..0.55 s
+		reverbWet:  0.35 + rng.Float64()*0.50, // 0.35..0.85
+		withEQ:     rng.Float64() < 0.60,
+		eqFreqHz:   eqFreq,
+		eqGainDB:   -6 + rng.Float64()*12,
 	}
 }
 
+// applyPeakingEQ filters x in place with an RBJ 2nd-order peaking EQ biquad
+// (Q = 1.0) to simulate microphone/room coloration and head orientation.
+func applyPeakingEQ(x []float64, freqHz, gainDB float64) {
+	if len(x) == 0 || math.Abs(gainDB) < 0.1 {
+		return
+	}
+	a := math.Pow(10, gainDB/40)
+	w0 := 2 * math.Pi * freqHz / enrollmentSampleRate
+	cosW0 := math.Cos(w0)
+	alpha := math.Sin(w0) / 2.0 // Q = 1.0
+	b0 := 1 + alpha*a
+	b1 := -2 * cosW0
+	b2 := 1 - alpha*a
+	a0 := 1 + alpha/a
+	a1 := -2 * cosW0
+	a2 := 1 - alpha/a
+	invA0 := 1 / a0
+	b0 *= invA0
+	b1 *= invA0
+	b2 *= invA0
+	a1 *= invA0
+	a2 *= invA0
+
+	var x1, x2, y1, y2 float64
+	for i, x0 := range x {
+		y0 := b0*x0 + b1*x1 + b2*x2 - a1*y1 - a2*y2
+		x2, x1 = x1, x0
+		y2, y1 = y1, y0
+		x[i] = y0
+	}
+}
+
+// applyRoomReverb adds a lightweight peak-aligned sparse synthetic room impulse
+// response onto dst starting at wordOff, using src as the dry segment. Keeping
+// the direct path at tap 0 ensures wordStart/wordEnd never shift.
+func applyRoomReverb(rng *rand.Rand, dst []float64, wordOff int, dry []float64, rt60, wet float64) {
+	if len(dry) == 0 || rt60 <= 0 || wet <= 0 {
+		return
+	}
+	const numTaps = 12
+	type tap struct {
+		delay int
+		gain  float64
+	}
+	var taps [numTaps]tap
+	// Exponential decay: amplitude reaches 1e-3 (-60 dB) at rt60.
+	decay := math.Log(1000.0) / (rt60 * enrollmentSampleRate)
+	var energy float64
+	for k := range numTaps {
+		// Spread reflections from 8 ms to ~220 ms with per-tap jitter.
+		lo := 128 + k*260
+		delay := lo + rng.IntN(220)
+		amp := math.Exp(-decay * float64(delay))
+		if rng.IntN(2) == 0 {
+			amp = -amp
+		}
+		taps[k] = tap{delay: delay, gain: amp}
+		energy += amp * amp
+	}
+	if energy <= 0 {
+		return
+	}
+	// Normalize wet energy so reverb does not inflate overall loudness.
+	norm := wet / math.Sqrt(1+energy)
+	dryScale := 1 / math.Sqrt(1+wet*wet)
+	for i, v := range dry {
+		idx := wordOff + i
+		if idx < len(dst) {
+			dst[idx] = v * dryScale
+		}
+	}
+	for _, t := range taps {
+		g := t.gain * norm
+		for i, v := range dry {
+			idx := wordOff + i + t.delay
+			if idx >= len(dst) {
+				break
+			}
+			dst[idx] += v * g
+		}
+	}
+}
+
+// sampleSpeechSnippet draws a deterministic non-empty slice of unrelated speech
+// between minLen and maxLen samples, returning nil if none is usable.
+func sampleSpeechSnippet(rng *rand.Rand, speech [][]int16, minLen, maxLen int) []int16 {
+	if len(speech) == 0 {
+		return nil
+	}
+	sp := speech[rng.IntN(len(speech))]
+	if len(sp) < enrollmentSampleRate/4 {
+		return nil
+	}
+	if len(sp) < minLen {
+		minLen = len(sp)
+	}
+	if maxLen > len(sp) {
+		maxLen = len(sp)
+	}
+	if maxLen < minLen {
+		maxLen = minLen
+	}
+	spLen := minLen + rng.IntN(maxLen-minLen+1)
+	spStart := 0
+	if len(sp) > spLen {
+		spStart = rng.IntN(len(sp) - spLen + 1)
+	}
+	return sp[spStart : spStart+spLen]
+}
+
 // augmentWordTake builds one synthetic positive take. The word is resampled,
-// gained, placed after at least minPrecontext of audio, optionally preceded by
-// unrelated speech, and mixed with an independent room-noise recording from the
-// training split. The returned bounds mark the word in the synthetic stream.
+// optionally colored with EQ and peak-aligned room reverb, gained, placed after
+// at least minPrecontext of audio, optionally preceded by unrelated speech,
+// optionally followed by a command snippet, optionally overlapped with quiet
+// background speech, and mixed with an independent room-noise recording from
+// the training split. The returned bounds mark the word in the synthetic stream.
 func augmentWordTake(rng *rand.Rand, take []int16, wordStart, wordEnd int, rooms, speech [][]int16) ([]int16, int, int, error) {
 	if wordStart < 0 || wordEnd > len(take) || wordEnd <= wordStart {
 		return nil, 0, 0, fmt.Errorf("invalid word bounds %d..%d", wordStart, wordEnd)
@@ -326,33 +474,27 @@ func augmentWordTake(rng *rand.Rand, take []int16, wordStart, wordEnd int, rooms
 	mix := make([]float64, total)
 
 	wordGain := dbToAmp(params.gainDB)
+	dry := make([]float64, len(seg))
 	for i, v := range seg {
-		mix[preLen+i] = float64(v) * wordGain
+		dry[i] = float64(v) * wordGain
+	}
+	if params.withEQ {
+		applyPeakingEQ(dry, params.eqFreqHz, params.eqGainDB)
+	}
+	if params.withReverb {
+		applyRoomReverb(rng, mix, preLen, dry, params.reverbRT60, params.reverbWet)
+	} else {
+		copy(mix[preLen:], dry)
 	}
 	wordRMS := rmsInt16(seg) * wordGain
 
-	if params.withTalk && len(speech) > 0 {
-		sp := speech[rng.IntN(len(speech))]
-		if len(sp) >= enrollmentSampleRate/4 {
-			maxLen := 14400 // 0.9 s
-			minLen := 6400  // 0.4 s
-			if len(sp) < minLen {
-				minLen = len(sp)
-			}
-			if maxLen > len(sp) {
-				maxLen = len(sp)
-			}
-			spLen := minLen + rng.IntN(maxLen-minLen+1)
-			spStart := 0
-			if len(sp) > spLen {
-				spStart = rng.IntN(len(sp) - spLen + 1)
-			}
-			spSeg := sp[spStart : spStart+spLen]
+	if params.withTalk && wordRMS > 0 {
+		if spSeg := sampleSpeechSnippet(rng, speech, 6400, 14400); len(spSeg) > 0 {
 			spRMS := rmsInt16(spSeg)
-			if spRMS > 0 && wordRMS > 0 {
+			if spRMS > 0 {
 				level := wordRMS * dbToAmp(speechLevelMinDB+rng.Float64()*(speechLevelMaxDB-speechLevelMinDB)) / spRMS
 				gap := 1600 + rng.IntN(4000)
-				off := preLen - gap - spLen
+				off := preLen - gap - len(spSeg)
 				if off < 1600 {
 					off = 1600
 				}
@@ -361,6 +503,37 @@ func augmentWordTake(rng *rand.Rand, take []int16, wordStart, wordEnd int, rooms
 						mix[off+i] += float64(v) * level
 					}
 				}
+			}
+		}
+	}
+
+	// Trailing speech/command continuation (0..350 ms after the word) teaches
+	// the detector to fire reliably when a command immediately follows the word.
+	if params.withFollow && wordRMS > 0 {
+		if spSeg := sampleSpeechSnippet(rng, speech, 6400, 16000); len(spSeg) > 0 {
+			spRMS := rmsInt16(spSeg)
+			if spRMS > 0 {
+				level := wordRMS * dbToAmp(followLevelMinDB+rng.Float64()*(followLevelMaxDB-followLevelMinDB)) / spRMS
+				gap := rng.IntN(5601) // 0..350 ms after word end
+				off := preLen + wordOutEnd + gap
+				for i, v := range spSeg {
+					if off+i >= len(mix) {
+						break
+					}
+					mix[off+i] += float64(v) * level
+				}
+			}
+		}
+	}
+
+	// Overlapping background speech (e.g. TV or another speaker) during the word.
+	if params.withBgTalk && wordRMS > 0 && len(speech) > 0 {
+		bg := roomNoise(rng, speech, total)
+		bgRMS := rmsInt16(bg)
+		if bgRMS > 0 {
+			level := wordRMS * dbToAmp(bgSpeechMinDB+rng.Float64()*(bgSpeechMaxDB-bgSpeechMinDB)) / bgRMS
+			for i, v := range bg {
+				mix[i] += float64(v) * level
 			}
 		}
 	}

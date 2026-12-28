@@ -45,6 +45,30 @@ type FitOptions struct {
 	// shape one local window would be addressable thousands of times.
 	NegativePool   NegativePoolShape
 	PositiveWeight float64
+	// CosineDecay anneals the learning rate along a cosine curve down to 5% of
+	// LearningRate over the training epochs.
+	CosineDecay bool
+	// GradClip bounds the global L2 gradient norm before each Adam step.
+	// Zero disables clipping.
+	GradClip float64
+	// EMADecay enables exponential moving averaging of weights across optimizer
+	// steps (in (0, 1)); the smoothed weights are written to model on completion.
+	EMADecay float64
+	// FeatureNoise adds zero-mean Gaussian noise with this standard deviation to
+	// input embeddings during training.
+	FeatureNoise float64
+	// ChannelScaleJitter multiplies each embedding channel by a uniform random
+	// factor in [1-ChannelScaleJitter, 1+ChannelScaleJitter] per example.
+	ChannelScaleJitter float64
+	// TimeMaskProb is the probability of zeroing one random time step in a
+	// training window (SpecAugment-style temporal dropout).
+	TimeMaskProb float64
+	// HardBatchFrac and HardBatchBoost implement in-batch hard-negative
+	// upweighting (OHEM): the top HardBatchFrac fraction of highest-scoring
+	// negatives in each minibatch have their loss weight multiplied by
+	// HardBatchBoost (> 1).
+	HardBatchFrac  float64
+	HardBatchBoost float64
 	// Progress is called once per epoch with a 1-based epoch number and the
 	// weighted binary cross-entropy over that epoch.
 	Progress func(epoch int, loss float64)
@@ -133,6 +157,9 @@ func FitClassifier(ctx context.Context, model *Classifier, positives, negatives 
 	if math.IsNaN(positiveWeight) || math.IsInf(positiveWeight, 0) {
 		return fmt.Errorf("wakeword: FitClassifier: positive weight %v is not finite", positiveWeight)
 	}
+	if err := checkFitRegularization(opts); err != nil {
+		return err
+	}
 	randomPerEpoch := opts.RandomNegativesPerEpoch
 	if randomPerEpoch <= 0 || randomPerEpoch > len(negatives) {
 		randomPerEpoch = len(negatives)
@@ -153,20 +180,39 @@ func FitClassifier(ctx context.Context, model *Classifier, positives, negatives 
 	rng := rand.New(rand.NewPCG(opts.Seed, opts.Seed^0x9e3779b97f4a7c15))
 	grads := newGradients()
 	moments := newAdamMoments()
+	var ema *emaWeights
+	if opts.EMADecay > 0 {
+		ema = newEMAWeights()
+	}
 	// One reusable index range and order slice: every epoch reshuffles the same
 	// backing arrays instead of allocating new sampling buffers.
 	indexRange := make([]int, 0, len(negatives))
 	order := make([]int, 0, len(positives)+randomPerEpoch+hardPerEpoch)
+	batchWeights := make([]float64, batchSize)
+	type negScoreSlot struct {
+		pos   int
+		score float64
+	}
+	var negSlots []negScoreSlot
+	useOHEM := opts.HardBatchFrac > 0 && opts.HardBatchBoost > 1
+	if useOHEM {
+		negSlots = make([]negScoreSlot, 0, batchSize)
+	}
+	useFeatureAug := opts.FeatureNoise > 0 || opts.ChannelScaleJitter > 0 || opts.TimeMaskProb > 0
+	var channelScales [EmbeddingDim]float64
 	var hard []int
 	var scratch networkScratch
 	step := 0
 	miningRound := 0
+	// Wait until after 2 warmup epochs before the first hard-negative mine so
+	// mining scores a real decision boundary instead of random initial weights.
+	firstMineEpoch := min(3, epochs)
 
 	for epoch := 1; epoch <= epochs; epoch++ {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if hardPerEpoch > 0 && (epoch == 1 || (epoch-1)%miningInterval == 0) {
+		if hardPerEpoch > 0 && (epoch == firstMineEpoch || (epoch > firstMineEpoch && (epoch-firstMineEpoch)%miningInterval == 0)) {
 			// A per-round stream keeps the sampled slice of the pool changing
 			// between rounds and stays reproducible from the training seed.
 			miningRNG := rand.New(rand.NewPCG(opts.Seed^miningSeedSalt, uint64(miningRound)))
@@ -175,6 +221,12 @@ func FitClassifier(ctx context.Context, model *Classifier, positives, negatives 
 			if err := ctx.Err(); err != nil {
 				return err
 			}
+		}
+
+		epochLR := learningRate
+		if opts.CosineDecay && epochs > 1 {
+			progress := float64(epoch-1) / float64(epochs-1)
+			epochLR = learningRate * (0.05 + 0.95*0.5*(1+math.Cos(math.Pi*progress)))
 		}
 
 		indexRange = fillNegativeIndices(indexRange, len(negatives))
@@ -196,9 +248,37 @@ func FitClassifier(ctx context.Context, model *Classifier, positives, negatives 
 			end := min(start+batchSize, len(order))
 			batch := order[start:end]
 
+			for n, code := range batch {
+				batchWeights[n] = exampleWeight(code, positiveWeight)
+			}
+			if useOHEM {
+				negSlots = negSlots[:0]
+				for n, code := range batch {
+					if code >= 0 {
+						continue
+					}
+					ex := trainingExample(code, positives, negatives)
+					negSlots = append(negSlots, negScoreSlot{pos: n, score: trained.forward(ex.Features, &scratch)})
+				}
+				if k := int(math.Ceil(float64(len(negSlots)) * opts.HardBatchFrac)); k > 0 && len(negSlots) > 0 {
+					sort.Slice(negSlots, func(a, b int) bool {
+						if negSlots[a].score != negSlots[b].score {
+							return negSlots[a].score > negSlots[b].score
+						}
+						return negSlots[a].pos < negSlots[b].pos
+					})
+					if k > len(negSlots) {
+						k = len(negSlots)
+					}
+					for i := range k {
+						batchWeights[negSlots[i].pos] *= opts.HardBatchBoost
+					}
+				}
+			}
+
 			batchWeight := 0.0
-			for _, code := range batch {
-				batchWeight += exampleWeight(code, positiveWeight)
+			for n := range batch {
+				batchWeight += batchWeights[n]
 			}
 			if batchWeight <= 0 {
 				continue
@@ -211,8 +291,11 @@ func FitClassifier(ctx context.Context, model *Classifier, positives, negatives 
 					}
 				}
 				ex := trainingExample(code, positives, negatives)
-				p := accumulateGradient(trained, ex, positiveWeight, &scratch, grads)
-				weight := exampleWeight(code, positiveWeight)
+				if useFeatureAug {
+					ex.Features = augmentEmbeddingWindow(ex.Features, scratch.augInput[:], &channelScales, rng, opts)
+				}
+				weight := batchWeights[n]
+				p := accumulateGradientWithWeight(trained, ex, weight, &scratch, grads)
 				batchLoss += weight * binaryCrossEntropy(p, ex.Positive)
 			}
 			lossSum += batchLoss
@@ -220,10 +303,16 @@ func FitClassifier(ctx context.Context, model *Classifier, positives, negatives 
 
 			scaleGradients(grads, 1/batchWeight)
 			addL2Gradients(trained, grads)
+			if opts.GradClip > 0 {
+				clipGradients(grads, opts.GradClip)
+			}
 			step++
 			bc1 := 1 - math.Pow(adamBeta1, float64(step))
 			bc2 := 1 - math.Pow(adamBeta2, float64(step))
-			applyAdam(trained, grads, moments, bc1, bc2, learningRate)
+			applyAdam(trained, grads, moments, bc1, bc2, epochLR)
+			if ema != nil {
+				ema.update(trained, opts.EMADecay, step == 1)
+			}
 			resetGradients(grads)
 		}
 
@@ -238,6 +327,9 @@ func FitClassifier(ctx context.Context, model *Classifier, positives, negatives 
 
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if ema != nil && step > 0 {
+		ema.applyTo(trained)
 	}
 	if err := trained.Validate(); err != nil {
 		return err
@@ -518,10 +610,18 @@ func addL2Gradients(m *Classifier, g *gradients) {
 // example, adds the gradients, and returns the forward probability for the
 // epoch loss.
 func accumulateGradient(m *Classifier, ex TrainingExample, positiveWeight float64, s *networkScratch, g *gradients) float64 {
-	p := m.forward(ex.Features, s)
-	weight, target := 1.0, 0.0
+	weight := 1.0
 	if ex.Positive {
-		weight, target = positiveWeight, 1
+		weight = positiveWeight
+	}
+	return accumulateGradientWithWeight(m, ex, weight, s, g)
+}
+
+func accumulateGradientWithWeight(m *Classifier, ex TrainingExample, weight float64, s *networkScratch, g *gradients) float64 {
+	p := m.forward(ex.Features, s)
+	target := 0.0
+	if ex.Positive {
+		target = 1
 	}
 	dz := (p - target) * weight
 
@@ -627,4 +727,153 @@ func cloneClassifier(m *Classifier) *Classifier {
 	c.W3 = slices.Clone(m.W3)
 	c.Trained = nil
 	return &c
+}
+
+func checkFitRegularization(opts FitOptions) error {
+	finiteNonNeg := func(name string, v float64) error {
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+			return fmt.Errorf("wakeword: FitClassifier: %s %v must be finite and non-negative", name, v)
+		}
+		return nil
+	}
+	for _, pair := range []struct {
+		name string
+		val  float64
+	}{
+		{"grad clip", opts.GradClip},
+		{"feature noise", opts.FeatureNoise},
+		{"channel scale jitter", opts.ChannelScaleJitter},
+		{"time mask prob", opts.TimeMaskProb},
+		{"ema decay", opts.EMADecay},
+		{"hard batch frac", opts.HardBatchFrac},
+		{"hard batch boost", opts.HardBatchBoost},
+	} {
+		if err := finiteNonNeg(pair.name, pair.val); err != nil {
+			return err
+		}
+	}
+	if opts.TimeMaskProb > 1 {
+		return fmt.Errorf("wakeword: FitClassifier: time mask prob %v must be in [0,1]", opts.TimeMaskProb)
+	}
+	if opts.EMADecay >= 1 {
+		return fmt.Errorf("wakeword: FitClassifier: ema decay %v must be in [0,1)", opts.EMADecay)
+	}
+	if opts.HardBatchFrac > 1 {
+		return fmt.Errorf("wakeword: FitClassifier: hard batch frac %v must be in [0,1]", opts.HardBatchFrac)
+	}
+	return nil
+}
+
+// augmentEmbeddingWindow applies per-example embedding-space regularization
+// (channel scaling, Gaussian jitter, and occasional single-frame time masking)
+// into dst so training allocates nothing per example.
+func augmentEmbeddingWindow(src, dst []float32, scales *[EmbeddingDim]float64, rng *rand.Rand, opts FitOptions) []float32 {
+	jitter := opts.ChannelScaleJitter
+	noise := opts.FeatureNoise
+	if jitter > 0 {
+		for i := range EmbeddingDim {
+			scales[i] = 1 + (rng.Float64()*2-1)*jitter
+		}
+	}
+	maskStep := -1
+	if opts.TimeMaskProb > 0 && rng.Float64() < opts.TimeMaskProb {
+		maskStep = rng.IntN(ContextFrames)
+	}
+	for t := range ContextFrames {
+		base := t * EmbeddingDim
+		if t == maskStep {
+			clear(dst[base : base+EmbeddingDim])
+			continue
+		}
+		for i := range EmbeddingDim {
+			v := float64(src[base+i])
+			if jitter > 0 {
+				v *= scales[i]
+			}
+			if noise > 0 {
+				v += rng.NormFloat64() * noise
+			}
+			dst[base+i] = float32(v)
+		}
+	}
+	return dst
+}
+
+// clipGradients bounds the global L2 norm of g to maxNorm.
+func clipGradients(g *gradients, maxNorm float64) {
+	var sumSq float64
+	for _, v := range g.w1 {
+		sumSq += v * v
+	}
+	for _, v := range g.b1 {
+		sumSq += v * v
+	}
+	for _, v := range g.w2 {
+		sumSq += v * v
+	}
+	for _, v := range g.b2 {
+		sumSq += v * v
+	}
+	for _, v := range g.w3 {
+		sumSq += v * v
+	}
+	sumSq += g.b3 * g.b3
+	norm := math.Sqrt(sumSq)
+	if norm > maxNorm && norm > 0 {
+		scaleGradients(g, maxNorm/norm)
+	}
+}
+
+type emaWeights struct {
+	w1, b1, w2, b2, w3 []float64
+	b3                 float64
+}
+
+func newEMAWeights() *emaWeights {
+	return &emaWeights{
+		w1: make([]float64, ProjectionWidth*EmbeddingDim),
+		b1: make([]float64, ProjectionWidth),
+		w2: make([]float64, HiddenWidth*projectionInputs),
+		b2: make([]float64, HiddenWidth),
+		w3: make([]float64, HiddenWidth),
+	}
+}
+
+func (e *emaWeights) update(m *Classifier, decay float64, init bool) {
+	updateSlice := func(dst []float64, src []float32) {
+		if init {
+			for i, v := range src {
+				dst[i] = float64(v)
+			}
+			return
+		}
+		alpha := 1 - decay
+		for i, v := range src {
+			dst[i] = decay*dst[i] + alpha*float64(v)
+		}
+	}
+	updateSlice(e.w1, m.W1)
+	updateSlice(e.b1, m.B1)
+	updateSlice(e.w2, m.W2)
+	updateSlice(e.b2, m.B2)
+	updateSlice(e.w3, m.W3)
+	if init {
+		e.b3 = float64(m.B3)
+	} else {
+		e.b3 = decay*e.b3 + (1-decay)*float64(m.B3)
+	}
+}
+
+func (e *emaWeights) applyTo(m *Classifier) {
+	copySlice := func(dst []float32, src []float64) {
+		for i, v := range src {
+			dst[i] = float32(v)
+		}
+	}
+	copySlice(m.W1, e.w1)
+	copySlice(m.B1, e.b1)
+	copySlice(m.W2, e.w2)
+	copySlice(m.B2, e.b2)
+	copySlice(m.W3, e.w3)
+	m.B3 = float32(e.b3)
 }

@@ -49,6 +49,7 @@ func run() error {
 		negPath    = flag.String("negatives", "", "CNEG0002 licensed warmed negative-feature corpus (required)")
 		outPath    = flag.String("out", "", "output classifier JSON path (required)")
 		seed       = flag.Uint64("seed", 1, "deterministic training seed")
+		seeds      = flag.Int("seeds", 1, "number of candidate seeds to evaluate on tune before final test")
 		name       = flag.String("name", "", "model id, e.g. hey_capsula (required)")
 		display    = flag.String("display", "", "human-readable model name (defaults to -name)")
 		language   = flag.String("language", "en", "model language tag")
@@ -76,6 +77,7 @@ func run() error {
 		Display:           *display,
 		Language:          *language,
 		Seed:              *seed,
+		CandidateSeeds:    *seeds,
 		NegativesPath:     *negPath,
 		InputProcessing:   inputs.Tap,
 		RawTakesConverted: inputs.RawConverted,

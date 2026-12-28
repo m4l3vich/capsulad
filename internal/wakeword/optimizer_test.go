@@ -724,3 +724,57 @@ func TestFitClassifierDeterministicWithHardNegatives(t *testing.T) {
 		t.Fatalf("got %d epoch losses, want 7", len(aLosses))
 	}
 }
+
+// TestFitClassifierRegularizedDeterministic verifies cosine LR decay, gradient
+// clipping, EMA weight averaging, embedding-space noise/scaling/time-masking,
+// and in-batch OHEM separate cleanly, stay byte-identical for a fixed seed, and
+// reject out-of-range options.
+func TestFitClassifierRegularizedDeterministic(t *testing.T) {
+	positives := featureExamples(16, 1)
+	negatives := featureExamples(32, -1)
+	opts := FitOptions{
+		Seed:                    777,
+		Epochs:                  20,
+		BatchSize:               16,
+		LearningRate:            0.05,
+		RandomNegativesPerEpoch: 24,
+		HardNegativesPerEpoch:   8,
+		PositiveWeight:          2.0,
+		CosineDecay:             true,
+		GradClip:                2.0,
+		EMADecay:                0.95,
+		FeatureNoise:            0.04,
+		ChannelScaleJitter:      0.05,
+		TimeMaskProb:            0.15,
+		HardBatchFrac:           0.25,
+		HardBatchBoost:          2.5,
+	}
+	run := func() *Classifier {
+		model := newTestClassifier(t, 333)
+		if err := FitClassifier(context.Background(), model, positives, negatives, opts); err != nil {
+			t.Fatal(err)
+		}
+		return model
+	}
+	a := run()
+	b := run()
+	if !reflect.DeepEqual(a.W1, b.W1) || !reflect.DeepEqual(a.B1, b.B1) ||
+		!reflect.DeepEqual(a.W2, b.W2) || !reflect.DeepEqual(a.B2, b.B2) ||
+		!reflect.DeepEqual(a.W3, b.W3) || a.B3 != b.B3 {
+		t.Fatal("regularized training is not deterministic for identical seeds")
+	}
+	if pos, neg := a.Score(positives[0].Features), a.Score(negatives[0].Features); pos <= 0.7 || neg >= 0.3 {
+		t.Fatalf("regularized classifier did not separate: pos=%v neg=%v", pos, neg)
+	}
+	for _, bad := range []FitOptions{
+		{GradClip: -1},
+		{EMADecay: 1.0},
+		{TimeMaskProb: 1.5},
+		{HardBatchFrac: 1.2},
+		{FeatureNoise: math.NaN()},
+	} {
+		if err := FitClassifier(context.Background(), newTestClassifier(t, 334), positives, negatives, bad); err == nil {
+			t.Fatalf("invalid regularization option %+v was accepted", bad)
+		}
+	}
+}

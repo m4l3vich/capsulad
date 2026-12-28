@@ -252,8 +252,39 @@ func TestAugmentWordTakeDeterministicAndBounded(t *testing.T) {
 	if awe <= aws {
 		t.Fatalf("degenerate word bounds %d..%d", aws, awe)
 	}
-	if len(a) != len(b) {
-		t.Fatalf("length %d != %d", len(a), len(b))
+	// Verify acoustic helpers preserve peak alignment (reverb direct path at 0)
+	// and apply finite spectral shaping (peaking EQ).
+	dry := make([]float64, 4000)
+	dry[0] = 10000
+	mix := make([]float64, 8000)
+	applyRoomReverb(rand.New(rand.NewPCG(11, 22)), mix, 500, dry, 0.3, 0.6)
+	peakIdx, peakVal := 0, 0.0
+	for i, v := range mix {
+		if a := math.Abs(v); a > peakVal {
+			peakVal, peakIdx = a, i
+		}
+	}
+	if peakIdx != 500 {
+		t.Fatalf("reverb shifted direct peak to %d, want 500", peakIdx)
+	}
+	if rmsTail := math.Abs(mix[500+128]); peakVal <= 0 || math.IsNaN(rmsTail) {
+		t.Fatalf("reverb produced invalid tail value %v", rmsTail)
+	}
+	eqTone := make([]float64, 2000)
+	for i := range eqTone {
+		eqTone[i] = 5000 * math.Sin(2*math.Pi*1000*float64(i)/enrollmentSampleRate)
+	}
+	beforeEQ := 0.0
+	for _, v := range eqTone[200:] {
+		beforeEQ += v * v
+	}
+	applyPeakingEQ(eqTone, 1000, 6.0)
+	afterEQ := 0.0
+	for _, v := range eqTone[200:] {
+		afterEQ += v * v
+	}
+	if afterEQ <= beforeEQ*1.5 {
+		t.Fatalf("peaking EQ +6 dB at 1 kHz did not boost tone energy: before=%.1f after=%.1f", beforeEQ, afterEQ)
 	}
 }
 
