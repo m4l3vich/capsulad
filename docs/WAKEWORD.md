@@ -200,7 +200,7 @@ microphone unmuted.
    Six word takes give two fitting, two tuning and two final-test recordings. Exact duplicates are
    refused. Six is both the API minimum and the guided target; extra independent takes are optional.
 5. Waveform augmentation is produced lazily before embedding extraction with bounded workers and
-   memory: speed perturbation (0.85–1.18×), near/normal/far loudness tiers (−18 to +10 dB),
+   memory: speed perturbation (0.85–1.18×), near/normal/far loudness tiers (−14 to +8 dB),
    peak-aligned sparse room reverberation, 2nd-order peaking EQ coloration (±6 dB, 400–3500 Hz),
    room noise, preceding speech, trailing command speech (0–350 ms after word end) and overlapping
    background speech during the word. Only complete-word windows become positive examples; word
@@ -213,7 +213,7 @@ microphone unmuted.
    [Negative mining](#negative-mining-refusals-and-measured-quality)). Adam uses a 0.001 initial
    learning rate with cosine decay, gradient norm clipping (2.0), EMA weight averaging (0.99),
    embedding-space regularization (Gaussian jitter, per-channel scaling, occasional single-step
-   time masking), in-batch hard-negative upweighting (top 20% × 2.5), 64-example batches and 40
+   time masking), in-batch hard-negative upweighting (top 20% × 2.0), 64-example batches and 40
    epochs. Offline runs may also evaluate multiple candidate seeds (`-seeds N`) strictly on the
    tune split before running the untouched final test once.
 6. Threshold tuning replays the actual 80 ms, two-score, 2.9-second-cooldown policy. The emitted
@@ -542,8 +542,9 @@ In default (Vast.ai) mode the script:
    selecting the best seed on `tune` before evaluating `final_test` once), verifies the artifact
    with `wakeprobe`, downloads `<model-id>.json`, `training-receipt.json` and
    `negatives.provenance.json.gz` atomically into `--output`, and **destroys the Vast.ai instance
-   automatically** in a `finally` block (including on error or `Ctrl-C`; pass `--keep-instance`
-   only for debugging).
+   automatically** in a `finally` block (including on error or `Ctrl-C`; pass `--keep-instance` to
+   keep the worker alive and `--instance-id <id>` to reuse its cached datasets and weights for
+   additional wake words).
 
 To run directly on an already-provisioned GPU machine instead of renting through Vast.ai, pass
 `--local` (datasets are still downloaded automatically unless `--negatives PATH` is supplied):

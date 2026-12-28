@@ -33,8 +33,8 @@ const (
 	speechLevelMaxDB   = 3.0
 	followLevelMinDB   = -4.0 // trailing command speech relative to the word
 	followLevelMaxDB   = 3.0
-	bgSpeechMinDB      = -24.0 // overlapping background speech relative to the word
-	bgSpeechMaxDB      = -6.0
+	bgSpeechMinDB      = -26.0 // overlapping background speech relative to the word
+	bgSpeechMaxDB      = -10.0
 	augSpeedMin        = 0.85
 	augSpeedMax        = 1.18
 	maxNegativeTakeNS  = 30 * enrollmentSampleRate
@@ -297,16 +297,16 @@ type augmentParams struct {
 
 func sampleAugmentParams(rng *rand.Rand) augmentParams {
 	// Near/normal/far loudness tiers mirror real room speech levels:
-	// 55% conversational, 25% loud/close (can softly saturate), 20% quiet/distant.
+	// 55% conversational, 25% loud/close, 20% quiet/distant.
 	u := rng.Float64()
 	var gainDB float64
 	switch {
 	case u < 0.55:
-		gainDB = -10 + rng.Float64()*14 // -10..+4 dB
+		gainDB = -8 + rng.Float64()*12 // -8..+4 dB
 	case u < 0.80:
-		gainDB = 2 + rng.Float64()*8 // +2..+10 dB
+		gainDB = 2 + rng.Float64()*6 // +2..+8 dB
 	default:
-		gainDB = -18 + rng.Float64()*10 // -18..-8 dB
+		gainDB = -14 + rng.Float64()*8 // -14..-6 dB
 	}
 	// Log-uniform EQ center frequency in 400..3500 Hz, +/-6 dB coloration.
 	eqFreq := 400.0 * math.Pow(3500.0/400.0, rng.Float64())
@@ -316,11 +316,11 @@ func sampleAugmentParams(rng *rand.Rand) augmentParams {
 		roomDB:     roomNoiseMinDB + rng.Float64()*(roomNoiseMaxDB-roomNoiseMinDB),
 		withTalk:   rng.Float64() < 0.50,
 		withFollow: rng.Float64() < 0.50,
-		withBgTalk: rng.Float64() < 0.45,
-		withReverb: rng.Float64() < 0.50,
+		withBgTalk: rng.Float64() < 0.35,
+		withReverb: rng.Float64() < 0.45,
 		reverbRT60: 0.12 + rng.Float64()*0.43, // 0.12..0.55 s
-		reverbWet:  0.35 + rng.Float64()*0.50, // 0.35..0.85
-		withEQ:     rng.Float64() < 0.60,
+		reverbWet:  0.35 + rng.Float64()*0.45, // 0.35..0.80
+		withEQ:     rng.Float64() < 0.50,
 		eqFreqHz:   eqFreq,
 		eqGainDB:   -6 + rng.Float64()*12,
 	}

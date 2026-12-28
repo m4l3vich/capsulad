@@ -361,14 +361,50 @@ def asr_contains_exact_word(transcript: str, word: str) -> bool:
     return False
 
 
+def _is_near_homophone(phrase: str, target: str) -> bool:
+    """Return True if phrase is acoustically too close to target to be a valid negative.
+
+    Allows genuine longer derivatives with different rhythm/stress (e.g.
+    'командировка' for 'командир', >= 3 extra letters), while rejecting
+    diminutives or single-vowel/single-consonant rhymes (e.g. 'маруська',
+    'мируся', 'муся' for 'маруся') that would poison zero-tolerance gates.
+    """
+    norm_p = normalize_transcript(phrase).replace(" ", "")
+    norm_t = normalize_transcript(target).replace(" ", "")
+    if not norm_p or not norm_t:
+        return True
+    if norm_p == norm_t:
+        return True
+    # Allow genuinely longer derivatives (e.g. 'командировка' vs 'командир').
+    if len(norm_p) >= len(norm_t) + 3 and norm_t != norm_p:
+        return False
+    # Reject diminutives sharing the whole word stem (e.g. 'маруська' vs 'маруся').
+    if len(norm_t) >= 5 and norm_p.startswith(norm_t[:-1]) and len(norm_p) <= len(norm_t) + 2:
+        return True
+    # Collapse unstressed vowel reductions (а/о, и/е/я, у/ю) for Russian/Latin.
+    def _skeleton(s: str) -> str:
+        s = transliterate_word(s)
+        s = re.sub(r"[ao]", "a", s)
+        s = re.sub(r"[ei]", "e", s)
+        return re.sub(r"[^a-z0-9]", "", s)
+
+    sk_p, sk_t = _skeleton(norm_p), _skeleton(norm_t)
+    if sk_p and sk_t and len(sk_t) >= 4:
+        if _phonetic_similarity(sk_p, sk_t) >= 0.72:
+            return True
+    if len(norm_t) >= 4 and _phonetic_similarity(norm_p, norm_t) >= 0.72:
+        return True
+    return False
+
+
 def generate_confusables(word: str, language: str, extra: list[str] | None = None) -> list[str]:
-    """Build phonetically distinct hard-negative words/phrases without the exact word."""
+    """Build phonetically distinct hard-negative words/phrases without homophones."""
     norm_target = normalize_transcript(word)
-    compact_target = norm_target.replace(" ", "")
     seen: set[str] = set()
     out: list[str] = []
+    skipped_homophones: list[str] = []
 
-    def add(phrase: str, *, allow_similar: bool = False) -> None:
+    def add(phrase: str, *, from_user: bool = False) -> None:
         cleaned = phrase.strip()
         if not cleaned:
             return
@@ -378,23 +414,28 @@ def generate_confusables(word: str, language: str, extra: list[str] | None = Non
         # Never include the exact wakeword standalone.
         if f" {norm_target} " in f" {norm} ":
             return
-        if not allow_similar and len(compact_target) >= 4 and _phonetic_similarity(norm, norm_target) >= 0.78:
+        if _is_near_homophone(cleaned, word):
+            if from_user:
+                skipped_homophones.append(cleaned)
             return
         if norm in seen:
             return
         seen.add(norm)
         out.append(cleaned)
 
-    # User-supplied confusables are explicitly requested (e.g. 'командировка').
     for item in extra or []:
-        add(item, allow_similar=True)
+        add(item, from_user=True)
+    if skipped_homophones:
+        preview = ", ".join(skipped_homophones[:8])
+        more = f" (+{len(skipped_homophones) - 8} more)" if len(skipped_homophones) > 8 else ""
+        note(f"skipped {len(skipped_homophones)} near-homophone confusables too close to {word!r}: {preview}{more}")
 
-    # 1. Partial truncations (<= 65% of length) teach the model not to fire on
+    # 1. Partial truncations (<= 60% of length) teach the model not to fire on
     #    half-spoken prefixes/suffixes without colliding with the full word.
     tokens = word.strip().split()
     base = tokens[-1] if tokens else word.strip()
     if len(base) >= 5:
-        max_cut = max(3, int(len(base) * 0.65))
+        max_cut = max(3, int(len(base) * 0.60))
         for cut in sorted({3, 4, max_cut}):
             if 3 <= cut <= max_cut < len(base):
                 add(base[:cut])
@@ -404,8 +445,8 @@ def generate_confusables(word: str, language: str, extra: list[str] | None = Non
             if len(tok) >= 3:
                 add(tok)
 
-    # 2. Strong consonant-place swaps (never unstressed vowel swaps) on the word
-    #    onset and/or two consonants at once so the word is clearly distinct.
+    # 2. Strong consonant-place swaps (never unstressed vowel swaps) on two
+    #    consonants at once so the word is clearly distinct.
     swap_map = STRONG_CONSONANT_SWAPS_RU if language == "ru" else STRONG_CONSONANT_SWAPS_LATIN
     lowered = base.casefold()
     swap_positions = [i for i, ch in enumerate(lowered) if ch in swap_map]
@@ -424,7 +465,7 @@ def generate_confusables(word: str, language: str, extra: list[str] | None = Non
     for name in COMMON_CONFUSABLE_POOL.get(language, COMMON_CONFUSABLE_POOL["en"]):
         add(name)
 
-    return out[:36]
+    return out[:64]
 
 
 def everyday_negatives(word: str, language: str) -> list[str]:
@@ -815,7 +856,8 @@ def generate(args: argparse.Namespace, work: Path) -> dict:
                         continue
                     if float(np.max(np.abs(pcm))) < 0.005:
                         continue
-                    dst = dest_dir / f"synth-{prefix}-{len(receipts_out):04d}.wav"
+                    slug = corpus.safe_stem(transliterate_word(text))[:24] or "clip"
+                    dst = dest_dir / f"synth-{prefix}-{len(receipts_out):04d}-{slug}.wav"
                     write_16k(pcm, rate, dst)
                     transcript = ""
                     if asr_transcribe is not None:
@@ -832,6 +874,8 @@ def generate(args: argparse.Namespace, work: Path) -> dict:
                         "asr_transcript": transcript,
                         "wav_sha256": corpus.sha256_file(dst),
                     })
+                done = min(start + len(b_prompts), target_count)
+                note(f"synthesized {len(receipts_out)}/{target_count} {prefix} negatives ({done}/{target_count} attempts)")
             return receipts_out
 
         note(f"synthesizing {neg_conf_count} same-voice confusable hard negatives")
@@ -1159,7 +1203,7 @@ fi
 """
 
 
-def _build_remote_worker_command(args: argparse.Namespace) -> str:
+def _build_remote_worker_command(args: argparse.Namespace, *, has_confusables_file: bool = False) -> str:
     cmd = [
         "/workspace/.venv-waketrain/bin/python",
         "tools/train_synthetic_wakeword.py",
@@ -1183,10 +1227,10 @@ def _build_remote_worker_command(args: argparse.Namespace) -> str:
         cmd.append("--no-asr-verify")
     if args.no_synthetic_negatives:
         cmd.append("--no-synthetic-negatives")
-    for item in parse_confusables_arg(args.confusables):
-        cmd.extend(("--confusables", item))
+    if has_confusables_file:
+        cmd.extend(("--confusables", "@/workspace/confusables.txt"))
     return (
-        'export PATH="/usr/local/go/bin:$PATH" && cd /workspace/capsulad && '
+        'export PATH="/usr/local/go/bin:$PATH" && rm -rf /workspace/result && cd /workspace/capsulad && '
         + " ".join(shlex.quote(c) for c in cmd)
     )
 
@@ -1203,23 +1247,9 @@ def run_on_vast(args: argparse.Namespace) -> None:
 
     api_key = resolve_vast_api_key(args)
     client = VastClient(api_key)
-    note(
-        f"searching Vast.ai GPU offers (>= {args.min_vram_gb:.0f} GB VRAM, "
-        f">= {args.disk_gb} GB disk, <= ${args.max_price:.2f}/hr)"
-    )
-    offers = client.search_offers(
-        min_vram_gb=args.min_vram_gb,
-        disk_gb=args.disk_gb,
-        max_price=args.max_price,
-        gpu_name=args.gpu,
-    )
-    if not offers:
-        raise VastError(
-            f"no Vast.ai GPU offers matched (>= {args.min_vram_gb:.0f} GB VRAM, "
-            f"<= ${args.max_price:.2f}/hr); try increasing --max-price or adjusting --gpu"
-        )
+    confusables_list = parse_confusables_arg(args.confusables)
 
-    instance_id: int | None = None
+    instance_id: int | None = getattr(args, "instance_id", None)
     rented_dph = 0.0
     start_time = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="capsulad-vast-") as tmp:
@@ -1228,29 +1258,49 @@ def run_on_vast(args: argparse.Namespace) -> None:
         run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key_path])
         pub_key = (tmp_dir / "id_ed25519.pub").read_text(encoding="utf-8").strip()
 
-        last_rent_err: Exception | None = None
-        for offer in offers[:5]:
-            offer_id = int(offer["id"])
-            gpu = offer.get("gpu_name", "GPU")
-            dph = float(offer.get("dph_total", 0.0))
-            note(f"renting Vast.ai offer {offer_id} ({gpu}, ${dph:.3f}/hr)")
-            try:
-                instance_id = client.create_instance(
-                    offer_id,
-                    image=args.vast_image,
-                    disk_gb=args.disk_gb,
-                    label=f"capsulad-wakeword-{args.model_id}",
+        if instance_id is not None:
+            note(f"reusing existing Vast.ai instance {instance_id}")
+            info = client.get_instance(instance_id)
+            rented_dph = float(info.get("dph_total") or 0.0)
+        else:
+            note(
+                f"searching Vast.ai GPU offers (>= {args.min_vram_gb:.0f} GB VRAM, "
+                f">= {args.disk_gb} GB disk, <= ${args.max_price:.2f}/hr)"
+            )
+            offers = client.search_offers(
+                min_vram_gb=args.min_vram_gb,
+                disk_gb=args.disk_gb,
+                max_price=args.max_price,
+                gpu_name=args.gpu,
+            )
+            if not offers:
+                raise VastError(
+                    f"no Vast.ai GPU offers matched (>= {args.min_vram_gb:.0f} GB VRAM, "
+                    f"<= ${args.max_price:.2f}/hr); try increasing --max-price or adjusting --gpu"
                 )
-                rented_dph = dph
-                break
-            except VastError as exc:
-                note(f"offer {offer_id} unavailable ({exc}); trying next offer")
-                last_rent_err = exc
-        if instance_id is None:
-            raise VastError(f"could not rent any matching Vast.ai offer: {last_rent_err}")
+            last_rent_err: Exception | None = None
+            for offer in offers[:5]:
+                offer_id = int(offer["id"])
+                gpu = offer.get("gpu_name", "GPU")
+                dph = float(offer.get("dph_total", 0.0))
+                note(f"renting Vast.ai offer {offer_id} ({gpu}, ${dph:.3f}/hr)")
+                try:
+                    instance_id = client.create_instance(
+                        offer_id,
+                        image=args.vast_image,
+                        disk_gb=args.disk_gb,
+                        label=f"capsulad-wakeword-{args.model_id}",
+                    )
+                    rented_dph = dph
+                    break
+                except VastError as exc:
+                    note(f"offer {offer_id} unavailable ({exc}); trying next offer")
+                    last_rent_err = exc
+            if instance_id is None:
+                raise VastError(f"could not rent any matching Vast.ai offer: {last_rent_err}")
 
         try:
-            note(f"created Vast.ai instance {instance_id}; attaching ephemeral SSH key")
+            note(f"attaching ephemeral SSH key to Vast.ai instance {instance_id}")
             try:
                 client.attach_ssh_key(instance_id, pub_key)
             except VastError as exc:
@@ -1269,6 +1319,16 @@ def run_on_vast(args: argparse.Namespace) -> None:
             if upload.returncode != 0:
                 raise VastError(f"failed to upload sources to Vast.ai worker (exit {upload.returncode})")
 
+            if confusables_list:
+                conf_bytes = ("\n".join(confusables_list) + "\n").encode("utf-8")
+                up_conf = subprocess.run(
+                    [*ssh_cmd, "cat > /workspace/confusables.txt"],
+                    input=conf_bytes,
+                    check=False,
+                )
+                if up_conf.returncode != 0:
+                    raise VastError(f"failed to upload confusables list (exit {up_conf.returncode})")
+
             note("bootstrapping Go, ffmpeg, Qwen3-TTS and Whisper on worker")
             boot = subprocess.run(
                 [*ssh_cmd, "bash -s"],
@@ -1279,7 +1339,10 @@ def run_on_vast(args: argparse.Namespace) -> None:
                 raise VastError(f"remote worker bootstrap failed (exit {boot.returncode})")
 
             note("running automatic dataset fetch, synthesis, ASR verification and training on worker")
-            run([*ssh_cmd, _build_remote_worker_command(args)])
+            try:
+                run([*ssh_cmd, _build_remote_worker_command(args, has_confusables_file=bool(confusables_list))])
+            except subprocess.CalledProcessError as exc:
+                raise VastError(f"remote training worker failed with exit code {exc.returncode}") from None
 
             note(f"downloading trained artifact to {output}")
             output.parent.mkdir(parents=True, exist_ok=True)
@@ -1319,7 +1382,10 @@ def run_on_vast(args: argparse.Namespace) -> None:
             )
         finally:
             if args.keep_instance:
-                note(f"keeping Vast.ai instance {instance_id} running (--keep-instance)")
+                note(
+                    f"keeping Vast.ai instance {instance_id} running (--keep-instance); "
+                    f"reuse with --instance-id {instance_id}"
+                )
             else:
                 note(f"destroying Vast.ai instance {instance_id}")
                 try:
@@ -1368,7 +1434,8 @@ def main(argv: list[str] | None = None) -> int:
     vast_group.add_argument("--disk-gb", type=int, default=40, help="instance disk size in GB (default: 40)")
     vast_group.add_argument("--gpu", help="optional exact Vast.ai GPU name filter, e.g. RTX_4090")
     vast_group.add_argument("--vast-image", default=DEFAULT_VAST_IMAGE, help=f"Docker image on Vast.ai (default: {DEFAULT_VAST_IMAGE})")
-    vast_group.add_argument("--keep-instance", action="store_true", help="do not destroy the Vast.ai instance after completion (for debugging)")
+    vast_group.add_argument("--instance-id", type=int, help="reuse an existing running Vast.ai instance ID instead of renting a new one")
+    vast_group.add_argument("--keep-instance", action="store_true", help="do not destroy the Vast.ai instance after completion (for reuse or debugging)")
 
     args = parser.parse_args(argv)
     args.word = args.word.strip()
@@ -1404,7 +1471,11 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         note("interrupted")
         return 130
-    except (OSError, ValueError, RuntimeError, ImportError, VastError, corpus.CorpusError, subprocess.CalledProcessError) as exc:
+    except subprocess.CalledProcessError as exc:
+        cmd_name = Path(str(exc.cmd[0])).name if isinstance(exc.cmd, (list, tuple)) and exc.cmd else "subprocess"
+        note(f"failed: {cmd_name} exited with status {exc.returncode}")
+        return 1
+    except (OSError, ValueError, RuntimeError, ImportError, VastError, corpus.CorpusError) as exc:
         note(f"failed: {exc}")
         return 1
     return 0

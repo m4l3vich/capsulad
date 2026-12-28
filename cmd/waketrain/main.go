@@ -66,6 +66,24 @@ func run() error {
 
 	en, inputs, err := loadEnrollment(*samplesDir, *ambientDir, *speechDir, *falseDir)
 	if err != nil {
+		var failure *wakeword.TrainingFailure
+		if errors.As(err, &failure) {
+			if failure.Threshold > 0 {
+				fmt.Fprintf(os.Stderr, "waketrain: measured at threshold %.3f\n", failure.Threshold)
+			}
+			for _, split := range failure.Splits {
+				fmt.Fprintf(os.Stderr, "waketrain: split %s: detected %d/%d (%.0f%%), false activations %d\n",
+					split.Split, split.Detected, split.WordRecordings, split.Recall*100, split.FalseActivations)
+			}
+			for _, take := range failure.Takes {
+				file := inputs.fileFor(take.Partition, take.Index)
+				if file != "" {
+					fmt.Fprintf(os.Stderr, "waketrain: failing %s #%d (%s): %s\n", take.Partition, take.Index, filepath.Base(file), take.Detail)
+				} else {
+					fmt.Fprintf(os.Stderr, "waketrain: failing %s #%d: %s\n", take.Partition, take.Index, take.Detail)
+				}
+			}
+		}
 		return err
 	}
 	fmt.Fprintf(os.Stderr, "waketrain: %d word, %d room, %d speech, %d false-activation recordings; input tap=%q, converted %d legacy raw takes\n",
@@ -97,6 +115,24 @@ func run() error {
 		},
 	})
 	if err != nil {
+		var failure *wakeword.TrainingFailure
+		if errors.As(err, &failure) {
+			if failure.Threshold > 0 {
+				fmt.Fprintf(os.Stderr, "waketrain: measured at threshold %.3f\n", failure.Threshold)
+			}
+			for _, split := range failure.Splits {
+				fmt.Fprintf(os.Stderr, "waketrain: split %s: detected %d/%d (%.0f%%), false activations %d\n",
+					split.Split, split.Detected, split.WordRecordings, split.Recall*100, split.FalseActivations)
+			}
+			for _, take := range failure.Takes {
+				file := inputs.fileFor(take.Partition, take.Index)
+				if file != "" {
+					fmt.Fprintf(os.Stderr, "waketrain: failing %s #%d (%s): %s\n", take.Partition, take.Index, filepath.Base(file), take.Detail)
+				} else {
+					fmt.Fprintf(os.Stderr, "waketrain: failing %s #%d: %s\n", take.Partition, take.Index, take.Detail)
+				}
+			}
+		}
 		return err
 	}
 
@@ -143,10 +179,35 @@ func percentText(v any) string {
 	return "?"
 }
 
-// enrollmentInputs records the preprocessing the loaded takes carry.
+// enrollmentInputs records the preprocessing and file paths the loaded takes carry.
 type enrollmentInputs struct {
 	Tap          string
 	RawConverted int
+	WordFiles    []string
+	RoomFiles    []string
+	SpeechFiles  []string
+	FalseFiles   []string
+}
+
+func (in enrollmentInputs) fileFor(partition string, index int) string {
+	if index < 1 {
+		return ""
+	}
+	var list []string
+	switch partition {
+	case "word":
+		list = in.WordFiles
+	case "room":
+		list = in.RoomFiles
+	case "speech":
+		list = in.SpeechFiles
+	case "false_activation":
+		list = in.FalseFiles
+	}
+	if index > len(list) {
+		return ""
+	}
+	return list[index-1]
 }
 
 // loadEnrollment reads the takes the capture flow writes. Background takes are
@@ -203,12 +264,14 @@ func loadEnrollment(samplesDir, ambientDir, speechDir, falseDir string) (wakewor
 				return en, in, err
 			}
 			en.Takes = append(en.Takes, pcm)
+			in.WordFiles = append(in.WordFiles, path)
 		case strings.HasSuffix(path, "_background.wav"):
 			pcm, err := read(path)
 			if err != nil {
 				return en, in, err
 			}
 			en.Ambient = append(en.Ambient, pcm)
+			in.RoomFiles = append(in.RoomFiles, path)
 		}
 	}
 	if len(en.Takes) == 0 {
@@ -229,6 +292,7 @@ func loadEnrollment(samplesDir, ambientDir, speechDir, falseDir string) (wakewor
 				return en, in, err
 			}
 			en.Ambient = append(en.Ambient, pcm)
+			in.RoomFiles = append(in.RoomFiles, path)
 		}
 	}
 	if speechDir != "" {
@@ -245,6 +309,7 @@ func loadEnrollment(samplesDir, ambientDir, speechDir, falseDir string) (wakewor
 				return en, in, err
 			}
 			en.Speech = append(en.Speech, pcm)
+			in.SpeechFiles = append(in.SpeechFiles, path)
 		}
 	}
 	if falseDir != "" {
@@ -261,6 +326,7 @@ func loadEnrollment(samplesDir, ambientDir, speechDir, falseDir string) (wakewor
 				return en, in, err
 			}
 			en.False = append(en.False, pcm)
+			in.FalseFiles = append(in.FalseFiles, path)
 		}
 	}
 	return en, in, nil

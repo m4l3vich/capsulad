@@ -41,9 +41,12 @@ const (
 	minFalseTakeSamples  = enrollmentSampleRate / 4 // 0.25 s hard negative
 
 	// Aim for a few hundred augmented signals while bounding repetition
-	// of each original when independent recordings are scarce.
-	augmentTarget     = 320
-	augmentPerTakeCap = 96
+	// of each original when independent recordings are scarce, and scaling
+	// gently for larger offline/synthetic enrollments.
+	augmentTarget       = 320
+	augmentPerTakeFloor = 16
+	augmentMaxSignals   = 640
+	augmentPerTakeCap   = 96
 
 	trainingEpochs          = 40
 	trainingBatchSize       = 64
@@ -52,11 +55,11 @@ const (
 	trainingNegativesPerPos = 4
 	trainingGradClip        = 2.0
 	trainingEMADecay        = 0.99
-	trainingFeatureNoise    = 0.04
-	trainingChannelJitter   = 0.05
-	trainingTimeMaskProb    = 0.15
+	trainingFeatureNoise    = 0.02
+	trainingChannelJitter   = 0.03
+	trainingTimeMaskProb    = 0.08
 	trainingHardBatchFrac   = 0.20
-	trainingHardBatchBoost  = 2.5
+	trainingHardBatchBoost  = 2.0
 
 	// Post-word tail negatives start at least 240 ms after the positive grace
 	// band so trailing commands teach the score to drop promptly after the word.
@@ -251,6 +254,9 @@ func Train(ctx context.Context, en Enrollment, opts TrainOptions) (*Classifier, 
 	testRooms := pickTakes(rooms, roomSplit.Test)
 	trainSpeech := pickTakes(speech, speechSplit.Train)
 	perTake := (augmentTarget + len(wordSplit.Train) - 1) / len(wordSplit.Train)
+	if perTake < augmentPerTakeFloor && len(wordSplit.Train) > 0 {
+		perTake = min(augmentPerTakeFloor, max(1, augmentMaxSignals/len(wordSplit.Train)))
+	}
 	if perTake > augmentPerTakeCap {
 		perTake = augmentPerTakeCap
 	}
@@ -466,9 +472,14 @@ func Train(ctx context.Context, en Enrollment, opts TrainOptions) (*Classifier, 
 	// quota that silently drops phases.
 	progress("negatives", 0)
 	corpusNegatives := corpusNegativeWindows(neg)
+	var falseNegatives []TrainingExample
+	for i := trainFalseStart; i < trainFalseStart+trainFalseCount; i++ {
+		sig := &embedded[i]
+		falseNegatives = appendStreamNegativeWindows(falseNegatives, sig.flat, sig.count)
+	}
 	var localNegatives []TrainingExample
+	localNegatives = append(localNegatives, falseNegatives...)
 	localRanges := [][2]int{
-		{trainFalseStart, trainFalseStart + trainFalseCount},
 		{trainRoomStart, trainRoomStart + trainRoomCount},
 		{trainSpeechStart, trainSpeechStart + trainSpeechCount},
 	}
@@ -483,29 +494,44 @@ func Train(ctx context.Context, en Enrollment, opts TrainOptions) (*Classifier, 
 	localNegatives = append(localNegatives, prefixNegatives...)
 
 	// Clean pre-word contexts, word partials and recorded negatives all belong
-	// to the user's domain. Balance that whole local pool against the corpus.
+	// to the user's domain. Balance that whole local pool against the corpus,
+	// and give explicit false-trigger / confusable recordings enough sampling
+	// share that easy silence prefixes cannot drown them out.
 	repeat := 1
 	if len(corpusNegatives) > 0 && len(localNegatives) > 0 {
 		repeat = min(maxLocalNegativeRepeat, (len(corpusNegatives)+len(localNegatives)-1)/len(localNegatives))
 	}
 	localViews := len(localNegatives) * repeat
-	negatives := make([]TrainingExample, 0, len(corpusNegatives)+localViews)
+	falseExtraRepeat := 0
+	if len(falseNegatives) > 0 && localViews > 0 {
+		targetFalseViews := localViews / 4
+		haveFalseViews := len(falseNegatives) * repeat
+		if targetFalseViews > haveFalseViews {
+			falseExtraRepeat = min(maxLocalNegativeRepeat, (targetFalseViews-haveFalseViews+len(falseNegatives)-1)/len(falseNegatives))
+		}
+	}
+	totalLocalViews := localViews + len(falseNegatives)*falseExtraRepeat
+	negatives := make([]TrainingExample, 0, len(corpusNegatives)+totalLocalViews)
 	negatives = append(negatives, corpusNegatives...)
 	for range repeat {
 		negatives = append(negatives, localNegatives...)
+	}
+	for range falseExtraRepeat {
+		negatives = append(negatives, falseNegatives...)
 	}
 	if len(negatives) == 0 {
 		return nil, &TrainingFailure{Causes: []FailureCause{CauseNoNegativeWindows},
 			Detail: "negatives corpus and local room/speech/false recordings produced no training windows"}
 	}
-	// The pool is a structural view: the local block is repeated to balance it
-	// against the corpus, but mining addresses each canonical window once, so a
-	// duplicated view cannot consume several hard slots or a share of the
-	// sampled budget. The shape costs two integers, not a copy per window.
+	// The pool is a structural view: the local block (and explicit false
+	// negatives) are repeated after Canonical to balance sampling, while mining
+	// addresses only canonical indices 0..Canonical-1 so duplicates cannot
+	// consume multiple hard slots.
 	poolShape := NegativePoolShape{
 		Canonical:  len(corpusNegatives) + len(localNegatives),
 		RepeatSpan: len(localNegatives),
 	}
+	localViews = totalLocalViews
 	progress("negatives", 1)
 
 	// Stage: train + calibrate. Only train-split material is fitted; when
@@ -1565,7 +1591,7 @@ func provenance(p trainingProvenance) map[string]any {
 			"augmented_variants": p.augmented,
 			"positive_windows":   p.positiveWindows,
 			"speed_range":        []float64{augSpeedMin, augSpeedMax},
-			"gain_db":            []float64{-18, 10},
+			"gain_db":            []float64{-14, 8},
 			"room_noise_db":      []float64{roomNoiseMinDB, roomNoiseMaxDB},
 			"preceding_speech":   true,
 			"trailing_speech":    true,

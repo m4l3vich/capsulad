@@ -45,6 +45,7 @@ Commands::
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -53,9 +54,18 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
+import time
 import urllib.parse
 import urllib.request
 from pathlib import Path
+
+_LOG_LOCK = threading.Lock()
+
+
+def _log(message: str) -> None:
+    with _LOG_LOCK:
+        print(message, file=sys.stderr, flush=True)
 
 USER_AGENT = "capsulad-wakeword-corpus/1"
 
@@ -311,30 +321,85 @@ def request(url: str) -> urllib.request.Request:
     return urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
 
 
-def download(url: str, dest: Path, force: bool = False) -> None:
+def _format_size(num_bytes: float) -> str:
+    if num_bytes >= 1 << 20:
+        return f"{num_bytes / (1 << 20):.1f} MiB"
+    if num_bytes >= 1 << 10:
+        return f"{num_bytes / (1 << 10):.0f} KiB"
+    return f"{int(num_bytes)} B"
+
+
+def download(url: str, dest: Path, force: bool = False, retries: int = 3) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     if dest.exists() and not force and dest.stat().st_size > 0:
-        print(f"fetch-wakeword-corpus: reuse {dest}", file=sys.stderr)
+        _log(f"fetch-wakeword-corpus: reuse {dest.name}")
         return
-    print(f"fetch-wakeword-corpus: GET {url}", file=sys.stderr)
-    fd, tmp_name = tempfile.mkstemp(prefix=dest.name + ".", suffix=".part", dir=str(dest.parent))
-    try:
-        with os.fdopen(fd, "wb") as out:
-            with urllib.request.urlopen(request(url), timeout=120) as response:
-                if response.status != 200:
-                    fail(f"{url}: HTTP {response.status}")
-                shutil.copyfileobj(response, out, length=1 << 20)
-            out.flush()
-            os.fsync(out.fileno())
-        if os.path.getsize(tmp_name) == 0:
-            fail(f"{url}: empty download")
-        os.replace(tmp_name, dest)
-    except Exception:
+    last_exc: Exception | None = None
+    for attempt in range(1, retries + 1):
+        prefix = f" (retry {attempt}/{retries})" if attempt > 1 else ""
+        _log(f"fetch-wakeword-corpus: GET {url}{prefix}")
+        fd, tmp_name = tempfile.mkstemp(prefix=dest.name + ".", suffix=".part", dir=str(dest.parent))
         try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+            started = time.monotonic()
+            last_report = started
+            received = 0
+            with os.fdopen(fd, "wb") as out:
+                with urllib.request.urlopen(request(url), timeout=60) as response:
+                    if response.status != 200:
+                        fail(f"{url}: HTTP {response.status}")
+                    raw_len = response.headers.get("Content-Length")
+                    total = int(raw_len) if raw_len and raw_len.isdigit() else 0
+                    while True:
+                        chunk = response.read(1 << 17)
+                        if not chunk:
+                            break
+                        out.write(chunk)
+                        received += len(chunk)
+                        now = time.monotonic()
+                        if now - last_report >= 2.0:
+                            elapsed = max(0.001, now - started)
+                            speed = received / elapsed
+                            if total > 0:
+                                pct = min(100.0, received * 100.0 / total)
+                                _log(
+                                    f"fetch-wakeword-corpus: {dest.name}: "
+                                    f"{_format_size(received)}/{_format_size(total)} "
+                                    f"({pct:.0f}%, {_format_size(speed)}/s)"
+                                )
+                            else:
+                                _log(
+                                    f"fetch-wakeword-corpus: {dest.name}: "
+                                    f"{_format_size(received)} ({_format_size(speed)}/s)"
+                                )
+                            last_report = now
+                out.flush()
+                os.fsync(out.fileno())
+            if received == 0:
+                fail(f"{url}: empty download")
+            os.replace(tmp_name, dest)
+            elapsed = max(0.001, time.monotonic() - started)
+            _log(
+                f"fetch-wakeword-corpus: saved {dest.name} "
+                f"({_format_size(received)} in {elapsed:.1f}s, {_format_size(received / elapsed)}/s)"
+            )
+            return
+        except SystemExit:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+        except Exception as exc:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            last_exc = exc
+            if attempt < retries:
+                _log(f"fetch-wakeword-corpus: warning: {dest.name} download failed ({exc}); retrying")
+                time.sleep(2 * attempt)
+    assert last_exc is not None
+    raise last_exc
 
 
 def md5_file(path: Path) -> str:
@@ -429,18 +494,31 @@ def media_plan() -> dict:
 
 def build_manifest_from_media(out: Path, ffprobe: str, force: bool) -> dict:
     sources = [SOURCES["incompetech"], SOURCES["ms-snsd-freesound"]]
+    jobs: list[tuple[str, Path]] = []
+    for track in MUSIC_TRACKS:
+        name = track["file"]
+        jobs.append((MUSIC_URL_BASE + urllib.parse.quote(name, safe=""), out / "music" / name))
+    for split, files in NOISE_FILES.items():
+        for name in files:
+            if name in DEMAND_FILES:
+                fail(f"refusing DEMAND file {name}")
+            jobs.append((NOISE_URL_BASE + urllib.parse.quote(name, safe=""), out / "noise" / name))
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+        futures = [pool.submit(download, url, dest, force) for url, dest in jobs]
+        for fut in concurrent.futures.as_completed(futures):
+            fut.result()
+
     streams = []
     for track in MUSIC_TRACKS:
         name = track["file"]
         dest = out / "music" / name
         url = MUSIC_URL_BASE + urllib.parse.quote(name, safe="")
-        download(url, dest, force=force)
         seconds = probe_duration(dest, ffprobe)
         if abs(seconds - track["seconds"]) > max(3.0, track["seconds"] * 0.05):
-            print(
+            _log(
                 f"fetch-wakeword-corpus: warning: {name} duration {seconds:.1f}s "
-                f"differs from catalog {track['seconds']}s",
-                file=sys.stderr,
+                f"differs from catalog {track['seconds']}s"
             )
         streams.append(
             {
@@ -454,11 +532,8 @@ def build_manifest_from_media(out: Path, ffprobe: str, force: bool) -> dict:
         )
     for split, files in NOISE_FILES.items():
         for name in files:
-            if name in DEMAND_FILES:
-                fail(f"refusing DEMAND file {name}")
             dest = out / "noise" / name
             url = NOISE_URL_BASE + urllib.parse.quote(name, safe="")
-            download(url, dest, force=force)
             seconds = probe_duration(dest, ffprobe)
             if seconds <= 0:
                 fail(f"{dest}: no audio")

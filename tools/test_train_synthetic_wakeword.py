@@ -69,6 +69,17 @@ class SyntheticWakewordTest(unittest.TestCase):
         self.assertNotIn("комондир", norm_confs)
         self.assertTrue(len(confs) >= 10)
 
+        # Near-homophone diminutives/rhymes like 'маруська'/'мируся' must be filtered
+        # out even when passed by the user, while distinct confusables stay.
+        marusya_confs = {
+            job.normalize_transcript(c)
+            for c in job.generate_confusables("Маруся", "ru", ["маруська", "мируся", "маршрутка", "бабуся"])
+        }
+        self.assertNotIn("маруська", marusya_confs)
+        self.assertNotIn("мируся", marusya_confs)
+        self.assertIn("маршрутка", marusya_confs)
+        self.assertIn("бабуся", marusya_confs)
+
         phrases = job.everyday_negatives("Таймер", "ru")
         for p in phrases:
             self.assertNotIn("таймер", job.normalize_transcript(p))
