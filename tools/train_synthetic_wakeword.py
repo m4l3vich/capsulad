@@ -318,12 +318,13 @@ def _phonetic_similarity(a: str, b: str) -> float:
 
 
 def asr_matches_word(transcript: str, word: str) -> bool:
-    """Return True if Whisper's transcript plausibly matches the spoken wakeword.
+    """Return True if Whisper's transcript is ONLY the spoken wakeword.
 
-    Accepts exact matches, substring matches, transliterated matches (e.g.
-    Whisper writing Latin 'Commandir' for Russian 'Командир'), and close edit
-    distance for minor spelling drift while rejecting garbled or hallucinated
-    TTS outputs.
+    Accepts exact matches, transliterated matches (e.g. Whisper writing Latin
+    'Commandir' for Russian 'Командир'), and close edit distance for minor
+    spelling drift, while rejecting extra hallucinated words or repeated words
+    (e.g. 'Маруся, привет' or 'Маруся Маруся') that would stretch trimWord's
+    wordEnd and trigger premature-activation failures.
     """
     norm_t = normalize_transcript(transcript)
     norm_w = normalize_transcript(word)
@@ -331,13 +332,16 @@ def asr_matches_word(transcript: str, word: str) -> bool:
         return False
     compact_t = norm_t.replace(" ", "")
     compact_w = norm_w.replace(" ", "")
-    if compact_w in compact_t:
+    if compact_t == compact_w:
         return True
+    # Reject transcripts with extra words or repeated wakewords.
+    if len(compact_t) > len(compact_w) + max(2, len(compact_w) // 3):
+        return False
     # Compare ASCII transliterations too (handles Latin spellings of Cyrillic words).
     tr_t = re.sub(r"[^a-z0-9]+", "", transliterate_word(norm_t))
     tr_w = re.sub(r"[^a-z0-9]+", "", transliterate_word(norm_w))
     if tr_w and tr_t:
-        if tr_w in tr_t:
+        if tr_t == tr_w:
             return True
         if len(tr_w) >= 4 and _phonetic_similarity(tr_t, tr_w) >= 0.72:
             return True
@@ -625,6 +629,53 @@ def _read_pcm16_wav(path: Path) -> list[int]:
     return list(struct.unpack(f"<{len(frames) // 2}h", frames))
 
 
+def _trim_positive_tts_pcm(pcm, rate: int):
+    """Trim leading/trailing silence/breath from a raw TTS positive clip.
+
+    Returns the trimmed 1-D float array, or None if the clip is silent, has a
+    multi-word pause (> 250 ms, indicating a repeated word or trailing filler),
+    or falls outside a plausible single-wakeword duration (0.18..1.45 s).
+    """
+    import numpy as np
+
+    if pcm.ndim != 1 or pcm.size < int(0.18 * rate) or not np.isfinite(pcm).all():
+        return None
+    peak = float(np.max(np.abs(pcm)))
+    if peak < 0.005:
+        return None
+    frame = max(1, int(0.02 * rate))  # 20 ms
+    hop = max(1, int(0.01 * rate))    # 10 ms
+    n_frames = 1 + (pcm.size - frame) // hop
+    if n_frames <= 0:
+        return None
+    rms = np.array([
+        float(np.sqrt(np.mean(pcm[i * hop : i * hop + frame] ** 2)))
+        for i in range(n_frames)
+    ])
+    rms_peak = float(np.max(rms))
+    if rms_peak < 1e-4:
+        return None
+    # Active speech frames (>= 8% of peak RMS) exclude trailing breath/sighs
+    # that would otherwise stretch trimWord's wordEnd past the spoken word.
+    active = np.flatnonzero(rms >= rms_peak * 0.08)
+    if active.size < 12:
+        return None
+    # Reject clips with an internal silence gap > 250 ms (25 frames): usually a
+    # repeated word or trailing hallucinated syllable.
+    gaps = np.diff(active)
+    if gaps.size > 0 and int(np.max(gaps)) > 25:
+        return None
+    first_frame = int(active[0])
+    last_frame = int(active[-1])
+    margin = int(0.04 * rate)  # keep 40 ms natural onset/decay
+    lo = max(0, first_frame * hop - margin)
+    hi = min(pcm.size, last_frame * hop + frame + margin)
+    dur = (hi - lo) / rate
+    if not 0.18 <= dur <= 1.45:
+        return None
+    return pcm[lo:hi]
+
+
 def _mix_room_floor_wav(
     src_wav: Path,
     dst_wav: Path,
@@ -767,17 +818,16 @@ def generate(args: argparse.Namespace, work: Path) -> dict:
         attempt_idx += len(batch_prompts)
 
         audio, rate = tts.generate_voice_design(
-            text=batch_texts, language=lang, instruct=batch_prompts, max_new_tokens=96
+            text=batch_texts, language=lang, instruct=batch_prompts, max_new_tokens=48
         )
         for pcm, prompt, spoken_text in zip(audio, batch_prompts, batch_texts, strict=True):
             if len(pos_receipts) >= args.takes:
                 break
-            if pcm.ndim != 1 or not 0.15 * rate <= pcm.size <= 3.0 * rate or not np.isfinite(pcm).all():
-                continue
-            if float(np.max(np.abs(pcm))) < 0.005:
+            trimmed = _trim_positive_tts_pcm(pcm, rate)
+            if trimmed is None:
                 continue
             path = samples / f"{len(pos_receipts):04d}_word.wav"
-            write_16k(pcm, rate, path)
+            write_16k(trimmed, rate, path)
             transcript = ""
             if asr_transcribe is not None and not asr_disabled_fallback:
                 transcript = asr_transcribe(path)

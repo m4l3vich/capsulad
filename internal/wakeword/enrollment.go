@@ -852,12 +852,14 @@ func addGateTakeFailures(failure *TrainingFailure, cause FailureCause, threshold
 		if !out.detected {
 			detail := wordDetail
 			if out.falseActivations > 0 {
-				detail = fmt.Sprintf("%s (also had %d premature/spurious activation(s))", wordDetail, out.falseActivations)
+				detail = fmt.Sprintf("%s (also had %d premature/spurious activation(s), first at %+d ms vs wordEnd)",
+					wordDetail, out.falseActivations, out.firstFalseOffsetMS)
 			}
 			failure.Takes = append(failure.Takes, FailingTake{Partition: "word", Index: index, Cause: cause, Detail: detail})
 		} else if out.falseActivations > 0 {
 			failure.Takes = append(failure.Takes, FailingTake{Partition: "word", Index: index, Cause: cause,
-				Detail: fmt.Sprintf("word recording had %d premature/spurious activation(s)", out.falseActivations)})
+				Detail: fmt.Sprintf("word recording had %d premature/spurious activation(s), first at %+d ms vs wordEnd",
+					out.falseActivations, out.firstFalseOffsetMS)})
 		}
 	}
 	refs := negativeRefs(rooms, speech, falses)
@@ -1344,8 +1346,9 @@ func evalNegativeSignals(ctx context.Context, clf *Classifier, neg *Negatives, s
 }
 
 type policyOutcome struct {
-	detected         bool
-	falseActivations int
+	detected           bool
+	falseActivations   int
+	firstFalseOffsetMS int
 }
 
 // evaluatePolicy mirrors the daemon runner: two consecutive windows at or
@@ -1374,6 +1377,9 @@ func evaluatePolicy(sig evalSignal, threshold float64) policyOutcome {
 		} else if end >= sig.wordEnd && windowStart <= sig.wordStart && end <= sig.wordEnd+policyMaxDelaySamples {
 			out.detected = true
 		} else {
+			if out.falseActivations == 0 {
+				out.firstFalseOffsetMS = (end - sig.wordEnd) * 1000 / enrollmentSampleRate
+			}
 			out.falseActivations++
 		}
 		lastFire = end

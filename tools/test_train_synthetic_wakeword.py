@@ -87,6 +87,8 @@ class SyntheticWakewordTest(unittest.TestCase):
         self.assertTrue(job.asr_matches_word("Командир!", "Командир"))
         self.assertTrue(job.asr_matches_word("Commandir", "Командир"))
         self.assertTrue(job.asr_matches_word("камандир", "Командир"))
+        self.assertFalse(job.asr_matches_word("Маруся, привет", "Маруся"))
+        self.assertFalse(job.asr_matches_word("Маруся Маруся", "Маруся"))
         self.assertFalse(job.asr_matches_word("включи свет на кухне", "Командир"))
         self.assertFalse(job.asr_matches_word("", "Командир"))
 
