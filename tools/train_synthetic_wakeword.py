@@ -401,14 +401,21 @@ def _is_near_homophone(phrase: str, target: str) -> bool:
     return False
 
 
-def generate_confusables(word: str, language: str, extra: list[str] | None = None) -> list[str]:
-    """Build phonetically distinct hard-negative words/phrases without homophones."""
+def generate_confusables(word: str, language: str, extra: list[str] | None = None, *, limit: int = 64) -> list[str]:
+    """Build phonetically distinct hard-negative words/phrases without homophones.
+
+    Caps the unique phrase pool (default 64) by spreading evenly across large
+    user lists while keeping high-priority auto-generated onset/suffix
+    truncations and consonant swaps, so each confusable can be synthesized in
+    multiple distinct voices and appear in train as well as held-out splits.
+    """
     norm_target = normalize_transcript(word)
     seen: set[str] = set()
-    out: list[str] = []
+    user_items: list[str] = []
+    auto_items: list[str] = []
     skipped_homophones: list[str] = []
 
-    def add(phrase: str, *, from_user: bool = False) -> None:
+    def add(phrase: str, target_list: list[str], *, from_user: bool = False) -> None:
         cleaned = phrase.strip()
         if not cleaned:
             return
@@ -425,10 +432,10 @@ def generate_confusables(word: str, language: str, extra: list[str] | None = Non
         if norm in seen:
             return
         seen.add(norm)
-        out.append(cleaned)
+        target_list.append(cleaned)
 
     for item in extra or []:
-        add(item, from_user=True)
+        add(item, user_items, from_user=True)
     if skipped_homophones:
         preview = ", ".join(skipped_homophones[:8])
         more = f" (+{len(skipped_homophones) - 8} more)" if len(skipped_homophones) > 8 else ""
@@ -442,12 +449,12 @@ def generate_confusables(word: str, language: str, extra: list[str] | None = Non
         max_cut = max(3, int(len(base) * 0.60))
         for cut in sorted({3, 4, max_cut}):
             if 3 <= cut <= max_cut < len(base):
-                add(base[:cut])
-                add(base[len(base) - cut:])
+                add(base[:cut], auto_items)
+                add(base[len(base) - cut:], auto_items)
     if len(tokens) >= 2:
         for tok in tokens:
             if len(tok) >= 3:
-                add(tok)
+                add(tok, auto_items)
 
     # 2. Strong consonant-place swaps (never unstressed vowel swaps) on two
     #    consonants at once so the word is clearly distinct.
@@ -458,18 +465,34 @@ def generate_confusables(word: str, language: str, extra: list[str] | None = Non
         chars = list(lowered)
         for pos in swap_positions[:2]:
             chars[pos] = swap_map[chars[pos]]
-        add("".join(chars))
+        add("".join(chars), auto_items)
         if len(swap_positions) >= 3:
             chars2 = list(lowered)
             for pos in swap_positions[-2:]:
                 chars2[pos] = swap_map[chars2[pos]]
-            add("".join(chars2))
+            add("".join(chars2), auto_items)
 
     # 3. Curated real words & other assistant wakewords in the target language.
+    fallback_items: list[str] = []
     for name in COMMON_CONFUSABLE_POOL.get(language, COMMON_CONFUSABLE_POOL["en"]):
-        add(name)
+        add(name, fallback_items)
 
-    return out[:128]
+    # Reserve room for auto-generated prefix/suffix truncations & swaps first,
+    # then sample evenly across large user lists so every section (onsets,
+    # rhymes, rhythm, cross-word phrases) is represented and repeated across
+    # multiple voices during synthesis.
+    cap = max(12, limit)
+    selected: list[str] = list(auto_items[: min(8, cap // 4)])
+    user_budget = cap - len(selected)
+    if len(user_items) <= user_budget:
+        selected.extend(user_items)
+    elif user_budget > 0:
+        step = len(user_items) / user_budget
+        for i in range(user_budget):
+            selected.append(user_items[int(i * step)])
+    if len(selected) < cap:
+        selected.extend(fallback_items[: cap - len(selected)])
+    return selected[:cap]
 
 
 def everyday_negatives(word: str, language: str) -> list[str]:
@@ -684,6 +707,44 @@ def _trim_positive_tts_pcm(pcm, rate: int):
     return trimmed
 
 
+def _trim_negative_tts_pcm(pcm, rate: int, *, max_dur_s: float = 6.0):
+    """Trim dead leading/trailing silence from a negative TTS clip."""
+    import numpy as np
+
+    if pcm.ndim != 1 or pcm.size < int(0.18 * rate) or not np.isfinite(pcm).all():
+        return None
+    peak = float(np.max(np.abs(pcm)))
+    if peak < 0.005:
+        return None
+    frame = max(1, int(0.02 * rate))
+    hop = max(1, int(0.01 * rate))
+    n_frames = 1 + (pcm.size - frame) // hop
+    if n_frames <= 0:
+        return None
+    rms = np.array([
+        float(np.sqrt(np.mean(pcm[i * hop : i * hop + frame] ** 2)))
+        for i in range(n_frames)
+    ])
+    rms_peak = float(np.max(rms))
+    if rms_peak < 1e-4:
+        return None
+    active = np.flatnonzero(rms >= rms_peak * 0.06)
+    if active.size < 10:
+        return None
+    margin = int(0.04 * rate)
+    lo = max(0, int(active[0]) * hop - margin)
+    hi = min(pcm.size, int(active[-1]) * hop + frame + margin)
+    dur = (hi - lo) / rate
+    if not 0.18 <= dur <= max_dur_s:
+        return None
+    trimmed = np.array(pcm[lo:hi], dtype=np.float32, copy=True)
+    fade = min(int(0.015 * rate), trimmed.size // 4)
+    if fade > 1:
+        ramp = 0.5 * (1.0 + np.cos(np.linspace(0.0, math.pi, fade, dtype=np.float32)))
+        trimmed[-fade:] *= ramp
+    return trimmed
+
+
 def _mix_room_floor_wav(
     src_wav: Path,
     dst_wav: Path,
@@ -797,13 +858,13 @@ def generate(args: argparse.Namespace, work: Path) -> dict:
     raw = work / "generated.wav"
     norm_16k = work / "generated_16k.wav"
 
-    def write_16k(pcm, rate: int, dst: Path) -> None:
+    def write_16k(pcm, rate: int, dst: Path, *, lead_samples: int = 5600, tail_samples: int = 7200) -> None:
         peak = float(np.max(np.abs(pcm)))
         if peak < 0.005:
             raise ValueError("silent TTS output")
         sf.write(raw, pcm * (0.65 / peak), rate, subtype="PCM_16")
         convert(raw, norm_16k)
-        _mix_room_floor_wav(norm_16k, dst, room_clips, rng)
+        _mix_room_floor_wav(norm_16k, dst, room_clips, rng, lead_samples=lead_samples, tail_samples=tail_samples)
 
     # 1. Synthesize positive takes (oversample when ASR is enabled so rejected
     #    clips are transparently replaced without falling short of --takes).
@@ -884,7 +945,10 @@ def generate(args: argparse.Namespace, work: Path) -> dict:
         speech_dir = work / "speech"
         speech_dir.mkdir(exist_ok=True)
 
-        neg_conf_count = min(max(64, args.takes * 2), len(confusable_phrases) * 3)
+        # Synthesize 3 distinct voices per confusable phrase (e.g. 64 phrases * 3 = 192
+        # clips) so train, tune and test each get independent voices of the same
+        # hard-negative families instead of 1-shot unseen words in tune/test.
+        neg_conf_count = min(max(128, args.takes * 3), len(confusable_phrases) * 3)
         neg_cmd_count = min(max(48, args.takes), len(command_phrases) * 3)
 
         def synth_negative_group(
@@ -894,6 +958,9 @@ def generate(args: argparse.Namespace, work: Path) -> dict:
             prefix: str,
             seed_offset: int,
             max_tokens: int,
+            *,
+            lead_samples: int = 2560,  # 160 ms (warmNegative adds 2.3 s preroll)
+            tail_samples: int = 3200,  # 200 ms
         ) -> list[dict]:
             nonlocal synth_neg_asr_dropped
             if not phrases or target_count <= 0:
@@ -910,13 +977,12 @@ def generate(args: argparse.Namespace, work: Path) -> dict:
                     text=b_texts, language=lang, instruct=b_prompts, max_new_tokens=max_tokens
                 )
                 for pcm, prompt, text in zip(audio, b_prompts, b_texts, strict=True):
-                    if pcm.ndim != 1 or not 0.25 * rate <= pcm.size <= 8.0 * rate or not np.isfinite(pcm).all():
-                        continue
-                    if float(np.max(np.abs(pcm))) < 0.005:
+                    trimmed = _trim_negative_tts_pcm(pcm, rate, max_dur_s=6.0 if prefix == "cmd" else 3.0)
+                    if trimmed is None:
                         continue
                     slug = corpus.safe_stem(transliterate_word(text))[:24] or "clip"
                     dst = dest_dir / f"synth-{prefix}-{len(receipts_out):04d}-{slug}.wav"
-                    write_16k(pcm, rate, dst)
+                    write_16k(trimmed, rate, dst, lead_samples=lead_samples, tail_samples=tail_samples)
                     transcript = ""
                     if asr_transcribe is not None:
                         transcript = asr_transcribe(dst)
@@ -936,13 +1002,14 @@ def generate(args: argparse.Namespace, work: Path) -> dict:
                 note(f"synthesized {len(receipts_out)}/{target_count} {prefix} negatives ({done}/{target_count} attempts)")
             return receipts_out
 
-        note(f"synthesizing {neg_conf_count} same-voice confusable hard negatives")
+        note(f"synthesizing {neg_conf_count} same-voice confusable hard negatives ({len(confusable_phrases)} unique phrases)")
         synth_false_receipts = synth_negative_group(
-            confusable_phrases, neg_conf_count, false_dir, "conf", 101, 96
+            confusable_phrases, neg_conf_count, false_dir, "conf", 101, 64
         )
         note(f"synthesizing {neg_cmd_count} same-voice everyday commands/phrases")
         synth_speech_receipts = synth_negative_group(
-            command_phrases, neg_cmd_count, speech_dir, "cmd", 202, 160
+            command_phrases, neg_cmd_count, speech_dir, "cmd", 202, 160,
+            lead_samples=4000, tail_samples=4800,
         )
         note(
             f"synthesized {len(synth_false_receipts)} hard negatives and "

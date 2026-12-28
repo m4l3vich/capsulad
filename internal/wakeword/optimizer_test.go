@@ -740,6 +740,8 @@ func TestFitClassifierRegularizedDeterministic(t *testing.T) {
 		RandomNegativesPerEpoch: 24,
 		HardNegativesPerEpoch:   8,
 		PositiveWeight:          2.0,
+		WeightDecay:             1e-3,
+		LabelSmoothing:          0.03,
 		CosineDecay:             true,
 		GradClip:                2.0,
 		EMADecay:                0.95,
@@ -772,6 +774,8 @@ func TestFitClassifierRegularizedDeterministic(t *testing.T) {
 		{TimeMaskProb: 1.5},
 		{HardBatchFrac: 1.2},
 		{FeatureNoise: math.NaN()},
+		{WeightDecay: -1e-4},
+		{LabelSmoothing: 0.3},
 	} {
 		if err := FitClassifier(context.Background(), newTestClassifier(t, 334), positives, negatives, bad); err == nil {
 			t.Fatalf("invalid regularization option %+v was accepted", bad)

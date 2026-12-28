@@ -69,6 +69,12 @@ type FitOptions struct {
 	// HardBatchBoost (> 1).
 	HardBatchFrac  float64
 	HardBatchBoost float64
+	// WeightDecay overrides the default L2 regularization strength (l2Decay)
+	// when > 0. Higher decay keeps the small head's logits from saturating.
+	WeightDecay float64
+	// LabelSmoothing softens binary cross-entropy targets from {0, 1} to
+	// {s, 1-s} for s in [0, 0.25), preventing overconfident logit explosion.
+	LabelSmoothing float64
 	// Progress is called once per epoch with a 1-based epoch number and the
 	// weighted binary cross-entropy over that epoch.
 	Progress func(epoch int, loss float64)
@@ -160,6 +166,11 @@ func FitClassifier(ctx context.Context, model *Classifier, positives, negatives 
 	if err := checkFitRegularization(opts); err != nil {
 		return err
 	}
+	weightDecay := opts.WeightDecay
+	if weightDecay <= 0 {
+		weightDecay = l2Decay
+	}
+	labelSmooth := opts.LabelSmoothing
 	randomPerEpoch := opts.RandomNegativesPerEpoch
 	if randomPerEpoch <= 0 || randomPerEpoch > len(negatives) {
 		randomPerEpoch = len(negatives)
@@ -295,14 +306,14 @@ func FitClassifier(ctx context.Context, model *Classifier, positives, negatives 
 					ex.Features = augmentEmbeddingWindow(ex.Features, scratch.augInput[:], &channelScales, rng, opts)
 				}
 				weight := batchWeights[n]
-				p := accumulateGradientWithWeight(trained, ex, weight, &scratch, grads)
-				batchLoss += weight * binaryCrossEntropy(p, ex.Positive)
+				p := accumulateGradientWithSmooth(trained, ex, weight, labelSmooth, &scratch, grads)
+				batchLoss += weight * smoothedBinaryCrossEntropy(p, ex.Positive, labelSmooth)
 			}
 			lossSum += batchLoss
 			weightSum += batchWeight
 
 			scaleGradients(grads, 1/batchWeight)
-			addL2Gradients(trained, grads)
+			addL2Gradients(trained, grads, weightDecay)
 			if opts.GradClip > 0 {
 				clipGradients(grads, opts.GradClip)
 			}
@@ -542,11 +553,23 @@ func canonicalCandidates(canonical, limit int, rng *rand.Rand) []int {
 }
 
 func binaryCrossEntropy(p float64, positive bool) float64 {
+	return smoothedBinaryCrossEntropy(p, positive, 0)
+}
+
+func smoothedBinaryCrossEntropy(p float64, positive bool, smooth float64) float64 {
 	const eps = 1e-12
+	target := smooth
 	if positive {
-		return -math.Log(max(p, eps))
+		target = 1 - smooth
 	}
-	return -math.Log(max(1-p, eps))
+	loss := 0.0
+	if target > 0 {
+		loss -= target * math.Log(max(p, eps))
+	}
+	if target < 1 {
+		loss -= (1 - target) * math.Log(max(1-p, eps))
+	}
+	return loss
 }
 
 // gradients holds one float64 accumulator per parameter. Accumulating in
@@ -594,15 +617,15 @@ func scaleGradients(g *gradients, scale float64) {
 	g.b3 *= scale
 }
 
-func addL2Gradients(m *Classifier, g *gradients) {
+func addL2Gradients(m *Classifier, g *gradients, decay float64) {
 	for i, w := range m.W1 {
-		g.w1[i] += l2Decay * float64(w)
+		g.w1[i] += decay * float64(w)
 	}
 	for i, w := range m.W2 {
-		g.w2[i] += l2Decay * float64(w)
+		g.w2[i] += decay * float64(w)
 	}
 	for i, w := range m.W3 {
-		g.w3[i] += l2Decay * float64(w)
+		g.w3[i] += decay * float64(w)
 	}
 }
 
@@ -614,14 +637,14 @@ func accumulateGradient(m *Classifier, ex TrainingExample, positiveWeight float6
 	if ex.Positive {
 		weight = positiveWeight
 	}
-	return accumulateGradientWithWeight(m, ex, weight, s, g)
+	return accumulateGradientWithSmooth(m, ex, weight, 0, s, g)
 }
 
-func accumulateGradientWithWeight(m *Classifier, ex TrainingExample, weight float64, s *networkScratch, g *gradients) float64 {
+func accumulateGradientWithSmooth(m *Classifier, ex TrainingExample, weight, smooth float64, s *networkScratch, g *gradients) float64 {
 	p := m.forward(ex.Features, s)
-	target := 0.0
+	target := smooth
 	if ex.Positive {
-		target = 1
+		target = 1 - smooth
 	}
 	dz := (p - target) * weight
 
@@ -747,6 +770,8 @@ func checkFitRegularization(opts FitOptions) error {
 		{"ema decay", opts.EMADecay},
 		{"hard batch frac", opts.HardBatchFrac},
 		{"hard batch boost", opts.HardBatchBoost},
+		{"weight decay", opts.WeightDecay},
+		{"label smoothing", opts.LabelSmoothing},
 	} {
 		if err := finiteNonNeg(pair.name, pair.val); err != nil {
 			return err
@@ -760,6 +785,9 @@ func checkFitRegularization(opts FitOptions) error {
 	}
 	if opts.HardBatchFrac > 1 {
 		return fmt.Errorf("wakeword: FitClassifier: hard batch frac %v must be in [0,1]", opts.HardBatchFrac)
+	}
+	if opts.LabelSmoothing >= 0.25 {
+		return fmt.Errorf("wakeword: FitClassifier: label smoothing %v must be in [0,0.25)", opts.LabelSmoothing)
 	}
 	return nil
 }

@@ -55,6 +55,8 @@ const (
 	trainingLearningRate    = 0.001
 	trainingPositiveWeight  = 1.25
 	trainingNegativesPerPos = 6
+	trainingWeightDecay     = 1e-3
+	trainingLabelSmoothing  = 0.03
 	trainingGradClip        = 2.0
 	trainingEMADecay        = 0.99
 	trainingFeatureNoise    = 0.01
@@ -462,7 +464,7 @@ func Train(ctx context.Context, en Enrollment, opts TrainOptions) (*Classifier, 
 		for e := first; e <= last; e++ {
 			positives = append(positives, TrainingExample{Features: sig.window(e), Positive: true})
 		}
-		start := max(first-4, ContextFrames-1)
+		start := max(first-5, ContextFrames-1)
 		for e := start; e < first; e++ {
 			partialNegatives = append(partialNegatives, TrainingExample{Features: sig.window(e), Positive: false})
 		}
@@ -492,7 +494,9 @@ func Train(ctx context.Context, en Enrollment, opts TrainOptions) (*Classifier, 
 	var falseNegatives []TrainingExample
 	for i := trainFalseStart; i < trainFalseStart+trainFalseCount; i++ {
 		sig := &embedded[i]
-		falseNegatives = appendStreamNegativeWindows(falseNegatives, sig.flat, sig.count)
+		// Skip pure-preroll room windows (already covered by room/prefix pools)
+		// so every false-negative slot targets the actual confusable audio.
+		falseNegatives = appendPostPrerollNegativeWindows(falseNegatives, sig.flat, sig.count, minPrecontext)
 	}
 	var localNegatives []TrainingExample
 	localNegatives = append(localNegatives, falseNegatives...)
@@ -532,7 +536,7 @@ func Train(ctx context.Context, en Enrollment, opts TrainOptions) (*Classifier, 
 	}
 	partialExtraRepeat := 0
 	if len(partialNegatives) > 0 && localViews > 0 {
-		targetPartialViews := localViews / 5
+		targetPartialViews := localViews / 4
 		havePartialViews := len(partialNegatives) * repeat
 		if targetPartialViews > havePartialViews {
 			partialExtraRepeat = min(maxLocalNegativeRepeat, (targetPartialViews-havePartialViews+len(partialNegatives)-1)/len(partialNegatives))
@@ -605,6 +609,8 @@ func Train(ctx context.Context, en Enrollment, opts TrainOptions) (*Classifier, 
 			HardNegativesPerEpoch:   hardPerEpoch,
 			NegativePool:            poolShape,
 			PositiveWeight:          trainingPositiveWeight,
+			WeightDecay:             trainingWeightDecay,
+			LabelSmoothing:          trainingLabelSmoothing,
 			CosineDecay:             true,
 			GradClip:                trainingGradClip,
 			EMADecay:                trainingEMADecay,
@@ -1217,6 +1223,26 @@ func appendStreamNegativeWindows(out []TrainingExample, flat []float32, frames i
 		out = append(out, TrainingExample{
 			Features: flat[area*oww.EmbeddingDim : (area+ContextFrames)*oww.EmbeddingDim],
 		})
+	}
+	return out
+}
+
+// appendPostPrerollNegativeWindows adds every full 16-embedding window whose
+// end extends past prerollSamples, falling back to all windows if a clip has
+// none past the preroll boundary.
+func appendPostPrerollNegativeWindows(out []TrainingExample, flat []float32, frames, prerollSamples int) []TrainingExample {
+	before := len(out)
+	for area := 0; area+ContextFrames <= frames; area++ {
+		endIdx := area + ContextFrames - 1
+		if oww.EmbeddingEnd(endIdx) <= prerollSamples {
+			continue
+		}
+		out = append(out, TrainingExample{
+			Features: flat[area*oww.EmbeddingDim : (area+ContextFrames)*oww.EmbeddingDim],
+		})
+	}
+	if len(out) == before {
+		return appendStreamNegativeWindows(out, flat, frames)
 	}
 	return out
 }
