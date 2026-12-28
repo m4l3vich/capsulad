@@ -14,7 +14,7 @@ import tempfile
 import threading
 import unittest
 import wave
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from pathlib import Path
 
 import fetch_wakeword_corpus as fetcher
@@ -135,6 +135,49 @@ class SyntheticWakewordTest(unittest.TestCase):
             trans = fetcher.load_fleurs_transcripts(tsv, root)
             self.assertIn("командир", trans["clip1.wav"].lower())
             self.assertNotIn("командир", trans["clip2.wav"].lower())
+
+    def test_parallel_download_many_runs_concurrently(self):
+        in_flight = 0
+        max_in_flight = 0
+        lock = threading.Lock()
+        barrier = threading.Barrier(3, timeout=3.0)
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_GET(self):
+                nonlocal in_flight, max_in_flight
+                with lock:
+                    in_flight += 1
+                    max_in_flight = max(max_in_flight, in_flight)
+                try:
+                    if self.path.startswith("/barrier/"):
+                        barrier.wait()
+                    body = f"payload:{self.path}".encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                finally:
+                    with lock:
+                        in_flight -= 1
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                base = f"http://127.0.0.1:{server.server_port}"
+                jobs = [(f"{base}/barrier/{i}", root / f"asset-{i}.bin") for i in range(3)]
+                fetcher.download_many(jobs, force=True, max_workers=4)
+                self.assertGreaterEqual(max_in_flight, 3)
+                for i, (_, dest) in enumerate(jobs):
+                    self.assertEqual(dest.read_text(encoding="utf-8"), f"payload:/barrier/{i}")
+        finally:
+            server.shutdown()
+            server.server_close()
 
     def test_vast_client_lifecycle_over_mock_http(self):
         calls = []

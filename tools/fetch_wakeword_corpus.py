@@ -402,6 +402,29 @@ def download(url: str, dest: Path, force: bool = False, retries: int = 3) -> Non
     raise last_exc
 
 
+DEFAULT_DOWNLOAD_WORKERS = 12
+
+
+def download_many(
+    jobs: list[tuple[str, Path]],
+    *,
+    force: bool = False,
+    max_workers: int = DEFAULT_DOWNLOAD_WORKERS,
+) -> None:
+    """Download multiple assets concurrently, bounded by max_workers."""
+    if not jobs:
+        return
+    workers = max(1, min(int(max_workers), len(jobs)))
+    if workers == 1:
+        for url, dest in jobs:
+            download(url, dest, force=force)
+        return
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(download, url, dest, force) for url, dest in jobs]
+        for fut in concurrent.futures.as_completed(futures):
+            fut.result()
+
+
 def md5_file(path: Path) -> str:
     digest = hashlib.md5()
     with path.open("rb") as fh:
@@ -492,29 +515,45 @@ def media_plan() -> dict:
     }
 
 
-def build_manifest_from_media(out: Path, ffprobe: str, force: bool) -> dict:
+def build_manifest_from_media(
+    out: Path,
+    ffprobe: str,
+    force: bool,
+    *,
+    max_workers: int = DEFAULT_DOWNLOAD_WORKERS,
+) -> dict:
     sources = [SOURCES["incompetech"], SOURCES["ms-snsd-freesound"]]
     jobs: list[tuple[str, Path]] = []
-    for track in MUSIC_TRACKS:
-        name = track["file"]
-        jobs.append((MUSIC_URL_BASE + urllib.parse.quote(name, safe=""), out / "music" / name))
+    # Queue fast GitHub noise clips alongside throttled Incompetech tracks so
+    # slow music downloads never starve the smaller WAV downloads.
     for split, files in NOISE_FILES.items():
         for name in files:
             if name in DEMAND_FILES:
                 fail(f"refusing DEMAND file {name}")
             jobs.append((NOISE_URL_BASE + urllib.parse.quote(name, safe=""), out / "noise" / name))
+    for track in MUSIC_TRACKS:
+        name = track["file"]
+        jobs.append((MUSIC_URL_BASE + urllib.parse.quote(name, safe=""), out / "music" / name))
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
-        futures = [pool.submit(download, url, dest, force) for url, dest in jobs]
-        for fut in concurrent.futures.as_completed(futures):
-            fut.result()
+    download_many(jobs, force=force, max_workers=max_workers)
+
+    probe_paths = [out / "music" / track["file"] for track in MUSIC_TRACKS] + [
+        out / "noise" / name for files in NOISE_FILES.values() for name in files
+    ]
+    durations: dict[Path, float] = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, max(1, len(probe_paths)))) as pool:
+        future_map = {pool.submit(probe_duration, p, ffprobe): p for p in probe_paths}
+        for fut in concurrent.futures.as_completed(future_map):
+            durations[future_map[fut]] = fut.result()
 
     streams = []
+    total = 0.0
     for track in MUSIC_TRACKS:
         name = track["file"]
         dest = out / "music" / name
         url = MUSIC_URL_BASE + urllib.parse.quote(name, safe="")
-        seconds = probe_duration(dest, ffprobe)
+        seconds = durations[dest]
+        total += seconds
         if abs(seconds - track["seconds"]) > max(3.0, track["seconds"] * 0.05):
             _log(
                 f"fetch-wakeword-corpus: warning: {name} duration {seconds:.1f}s "
@@ -534,9 +573,10 @@ def build_manifest_from_media(out: Path, ffprobe: str, force: bool) -> dict:
         for name in files:
             dest = out / "noise" / name
             url = NOISE_URL_BASE + urllib.parse.quote(name, safe="")
-            seconds = probe_duration(dest, ffprobe)
+            seconds = durations[dest]
             if seconds <= 0:
                 fail(f"{dest}: no audio")
+            total += seconds
             streams.append(
                 {
                     "id": "ms-snsd-" + Path(name).stem.lower().replace("_", "-"),
@@ -551,18 +591,13 @@ def build_manifest_from_media(out: Path, ffprobe: str, force: bool) -> dict:
     manifest = {"version": 1, "sources": sources, "streams": streams}
     manifest_path = out / "manifest-noise-music.json"
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    total = sum(
-        probe_duration(out / s["path"], ffprobe) for s in streams
-    )
-    print(
+    _log(
         f"fetch-wakeword-corpus: wrote {manifest_path} "
-        f"({len(streams)} streams, {total / 60:.1f} min)",
-        file=sys.stderr,
+        f"({len(streams)} streams, {total / 60:.1f} min)"
     )
-    print(
+    _log(
         "fetch-wakeword-corpus: next: python3 tools/build_wakeword_negatives.py "
-        f"--manifest {manifest_path} --out {out / 'negatives.bin'}",
-        file=sys.stderr,
+        f"--manifest {manifest_path} --out {out / 'negatives.bin'}"
     )
     return manifest
 
@@ -692,10 +727,9 @@ def speech_manifest(args: argparse.Namespace) -> dict:
                 }
             )
         if used == 0:
-            print(
+            _log(
                 f"fetch-wakeword-corpus: warning: no usable audio for "
-                f"{set_name}/{speaker}",
-                file=sys.stderr,
+                f"{set_name}/{speaker}"
             )
     if not streams:
         fail("speech manifest would be empty")
@@ -710,11 +744,10 @@ def speech_manifest(args: argparse.Namespace) -> dict:
     by_split: dict[str, int] = {}
     for stream in streams:
         by_split[stream["split"]] = by_split.get(stream["split"], 0) + 1
-    print(
+    _log(
         f"fetch-wakeword-corpus: wrote {out}: {len(streams)} streams, "
         f"{total_seconds / 60:.1f} min, speakers/split {by_split}"
-        + (f", excluded {excluded_count} matching wakeword" if excluded_count else ""),
-        file=sys.stderr,
+        + (f", excluded {excluded_count} matching wakeword" if excluded_count else "")
     )
     return manifest
 
@@ -779,13 +812,12 @@ def fleurs_manifest(args: argparse.Namespace) -> dict:
     out = Path(args.out).expanduser().resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    print(
+    _log(
         f"fetch-wakeword-corpus: wrote {out}: {len(streams)} {language} streams, "
         f"{sum(totals.values()) / 60:.1f} min "
         f"({', '.join(f'{s}={totals[s] / 60:.1f}m' for s in splits)}), "
         f"skipped {skipped}"
-        + (f", excluded {excluded_count} matching wakeword" if excluded_count else ""),
-        file=sys.stderr,
+        + (f", excluded {excluded_count} matching wakeword" if excluded_count else "")
     )
     return manifest
 
@@ -821,53 +853,56 @@ def prepare_default_dataset(
     exclude_text: list[str] | None = None,
     ffprobe: str = "ffprobe",
     force: bool = False,
+    max_workers: int = DEFAULT_DOWNLOAD_WORKERS,
 ) -> Path:
-    """Download license-clean noise, music, LibriSpeech and FLEURS, then merge a manifest."""
+    """Download license-clean noise, music, LibriSpeech and FLEURS in parallel, then merge."""
     cache_dir = cache_dir.expanduser().resolve()
     cache_dir.mkdir(parents=True, exist_ok=True)
     excluded = [t for t in (exclude_text or []) if t and t.strip()]
 
-    # 1. Noise (MS-SNSD Freesound CC0) + Music (Kevin MacLeod CC-BY-4.0)
-    media_dir = cache_dir / "media"
-    build_manifest_from_media(media_dir, ffprobe, force)
-    media_manifest = media_dir / "manifest-noise-music.json"
+    def prepare_media() -> Path:
+        # 1. Noise (MS-SNSD Freesound CC0) + Music (Kevin MacLeod CC-BY-4.0)
+        media_dir = cache_dir / "media"
+        build_manifest_from_media(media_dir, ffprobe, force, max_workers=max_workers)
+        return media_dir / "manifest-noise-music.json"
 
-    manifests: list[Path] = [media_manifest]
+    def prepare_librispeech() -> Path:
+        # 2. LibriSpeech test-clean (CC-BY-4.0, ~346 MB, 40 speakers)
+        ls_info = LIBRISPEECH_ARCHIVES["test-clean"]
+        ls_archive = cache_dir / "archives" / "librispeech-test-clean.tar.gz"
+        if force or not ls_archive.exists() or md5_file(ls_archive) != ls_info["md5"]:
+            try:
+                download(ls_info["url"], ls_archive, force=True)
+            except Exception as primary_exc:
+                _log(f"fetch-wakeword-corpus: primary LibriSpeech failed ({primary_exc}), trying mirror")
+                download(ls_info["mirror"], ls_archive, force=True)
+            got_md5 = md5_file(ls_archive)
+            if got_md5 != ls_info["md5"]:
+                ls_archive.unlink(missing_ok=True)
+                fail(f"LibriSpeech test-clean MD5 mismatch: got {got_md5}, want {ls_info['md5']}")
+        ls_extract = cache_dir / "librispeech"
+        ls_marker = ls_extract / ".extracted-test-clean"
+        if force or not ls_marker.exists():
+            safe_extract_tar(ls_archive, ls_extract)
+            ls_marker.write_text(ls_info["md5"] + "\n", encoding="utf-8")
+        ls_root = ls_extract / "LibriSpeech" / "test-clean"
+        if not ls_root.is_dir():
+            ls_root = ls_extract
+        ls_manifest = cache_dir / "manifest-librispeech.json"
+        speech_manifest(argparse.Namespace(
+            root=[str(ls_root)],
+            out=str(ls_manifest),
+            ffprobe=ffprobe,
+            seconds_per_speaker=90.0,
+            min_duration=0.8,
+            exclude_text=excluded,
+        ))
+        return ls_manifest
 
-    # 2. LibriSpeech test-clean (CC-BY-4.0, ~346 MB, 40 speakers)
-    ls_info = LIBRISPEECH_ARCHIVES["test-clean"]
-    ls_archive = cache_dir / "archives" / "librispeech-test-clean.tar.gz"
-    if force or not ls_archive.exists() or md5_file(ls_archive) != ls_info["md5"]:
-        try:
-            download(ls_info["url"], ls_archive, force=True)
-        except Exception as primary_exc:
-            print(f"fetch-wakeword-corpus: primary LibriSpeech failed ({primary_exc}), trying mirror", file=sys.stderr)
-            download(ls_info["mirror"], ls_archive, force=True)
-        got_md5 = md5_file(ls_archive)
-        if got_md5 != ls_info["md5"]:
-            ls_archive.unlink(missing_ok=True)
-            fail(f"LibriSpeech test-clean MD5 mismatch: got {got_md5}, want {ls_info['md5']}")
-    ls_extract = cache_dir / "librispeech"
-    ls_marker = ls_extract / ".extracted-test-clean"
-    if force or not ls_marker.exists():
-        safe_extract_tar(ls_archive, ls_extract)
-        ls_marker.write_text(ls_info["md5"] + "\n", encoding="utf-8")
-    ls_root = ls_extract / "LibriSpeech" / "test-clean"
-    if not ls_root.is_dir():
-        ls_root = ls_extract
-    ls_manifest = cache_dir / "manifest-librispeech.json"
-    speech_manifest(argparse.Namespace(
-        root=[str(ls_root)],
-        out=str(ls_manifest),
-        ffprobe=ffprobe,
-        seconds_per_speaker=90.0,
-        min_duration=0.8,
-        exclude_text=excluded,
-    ))
-    manifests.append(ls_manifest)
-
-    # 3. Google FLEURS target-language dev audio + transcripts (CC-BY-4.0)
-    if language in FLEURS_LANGUAGES:
+    def prepare_fleurs() -> Path | None:
+        # 3. Google FLEURS target-language dev audio + transcripts (CC-BY-4.0)
+        if language not in FLEURS_LANGUAGES:
+            return None
         spec = fleurs_dev_spec(language)
         fleurs_dir = cache_dir / f"fleurs-{language}"
         fleurs_archive = cache_dir / "archives" / f"fleurs-{language}-dev.tar.gz"
@@ -875,20 +910,36 @@ def prepare_default_dataset(
         need_dl = force or not fleurs_archive.exists() or (
             expected_sha is not None and sha256_file(fleurs_archive) != expected_sha
         )
-        if need_dl:
+        tsv_path: Path | None = fleurs_dir / "dev.tsv"
+        need_tsv = force or not tsv_path.exists()
+
+        def fetch_archive() -> None:
+            if not need_dl:
+                return
             download(spec["url"], fleurs_archive, force=True)
             if expected_sha is not None:
                 got_sha = sha256_file(fleurs_archive)
                 if got_sha != expected_sha:
                     fleurs_archive.unlink(missing_ok=True)
                     fail(f"FLEURS {language} SHA256 mismatch: got {got_sha}, want {expected_sha}")
-        tsv_path = fleurs_dir / "dev.tsv"
-        if force or not tsv_path.exists():
+
+        def fetch_tsv() -> Path | None:
+            if not need_tsv:
+                return tsv_path
             try:
+                assert tsv_path is not None
                 download(spec["tsv_url"], tsv_path, force=True)
+                return tsv_path
             except Exception as exc:
-                print(f"fetch-wakeword-corpus: warning: could not fetch FLEURS {language} dev.tsv ({exc})", file=sys.stderr)
-                tsv_path = None
+                _log(f"fetch-wakeword-corpus: warning: could not fetch FLEURS {language} dev.tsv ({exc})")
+                return None
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as subpool:
+            fut_archive = subpool.submit(fetch_archive)
+            fut_tsv = subpool.submit(fetch_tsv)
+            fut_archive.result()
+            tsv_path = fut_tsv.result()
+
         fleurs_marker = fleurs_dir / ".extracted"
         if force or not fleurs_marker.exists():
             safe_extract_tar(fleurs_archive, fleurs_dir)
@@ -907,7 +958,18 @@ def prepare_default_dataset(
             min_duration=0.8,
             exclude_text=excluded,
         ))
-        manifests.append(fleurs_manifest_path)
+        return fleurs_manifest_path
+
+    # Fetch and prepare the independent upstream hosts concurrently while
+    # preserving deterministic manifest merge order.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+        fut_media = pool.submit(prepare_media)
+        fut_ls = pool.submit(prepare_librispeech)
+        fut_fleurs = pool.submit(prepare_fleurs)
+        manifests = [fut_media.result(), fut_ls.result()]
+        fleurs_m = fut_fleurs.result()
+        if fleurs_m is not None:
+            manifests.append(fleurs_m)
 
     out_manifest = out_manifest.expanduser().resolve()
     merge_manifests(manifests, out_manifest)
@@ -952,10 +1014,9 @@ def merge_manifests(inputs: list[Path], out: Path) -> dict:
     manifest = {"version": 1, "sources": list(sources.values()), "streams": streams}
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    print(
+    _log(
         f"fetch-wakeword-corpus: wrote {out}: {len(streams)} streams, "
-        f"{len(sources)} sources",
-        file=sys.stderr,
+        f"{len(sources)} sources"
     )
     return manifest
 
@@ -971,6 +1032,7 @@ def main(argv: list[str] | None = None) -> int:
     p_fetch.add_argument("--out", required=True)
     p_fetch.add_argument("--ffprobe", default="ffprobe")
     p_fetch.add_argument("--force", action="store_true")
+    p_fetch.add_argument("--jobs", type=int, default=DEFAULT_DOWNLOAD_WORKERS, help="parallel download workers (default: 12)")
 
     p_speech = sub.add_parser("speech-manifest", help="manifest from extracted LibriSpeech FLACs")
     p_speech.add_argument("--root", action="append", required=True)
@@ -1007,6 +1069,7 @@ def main(argv: list[str] | None = None) -> int:
     p_all.add_argument("--exclude-text", action="append", default=[])
     p_all.add_argument("--ffprobe", default="ffprobe")
     p_all.add_argument("--force", action="store_true")
+    p_all.add_argument("--jobs", type=int, default=DEFAULT_DOWNLOAD_WORKERS, help="parallel download workers for small assets (default: 12)")
 
     p_lic = sub.add_parser("licenses", help="print the policy and excluded DEMAND files")
     p_lic.add_argument("--json", action="store_true", default=True)
@@ -1016,7 +1079,10 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(media_plan(), indent=2))
     elif args.command == "fetch":
         build_manifest_from_media(
-            Path(args.out).expanduser().resolve(), args.ffprobe, args.force
+            Path(args.out).expanduser().resolve(),
+            args.ffprobe,
+            args.force,
+            max_workers=args.jobs,
         )
     elif args.command == "speech-manifest":
         speech_manifest(args)
@@ -1035,6 +1101,7 @@ def main(argv: list[str] | None = None) -> int:
             exclude_text=args.exclude_text,
             ffprobe=args.ffprobe,
             force=args.force,
+            max_workers=args.jobs,
         )
     elif args.command == "licenses":
         print(
