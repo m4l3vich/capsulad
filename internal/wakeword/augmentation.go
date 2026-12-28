@@ -643,6 +643,62 @@ func warmNegative(pcm []int16, rooms [][]int16) []int16 {
 	return out
 }
 
+// augmentNegativeTake builds one deterministic augmented variant of a training
+// hard-negative / confusable recording: speed perturbation, gain, optional
+// peaking EQ and peak-aligned room reverb, real-room preroll and room noise.
+// Only training-split negatives are augmented; tune/final-test stay untouched.
+func augmentNegativeTake(rng *rand.Rand, pcm []int16, rooms [][]int16) []int16 {
+	capped := capPCM(pcm)
+	speed := augSpeedMin + rng.Float64()*(augSpeedMax-augSpeedMin)
+	seg := resampleLinear(capped, speed)
+	if len(seg) == 0 {
+		return warmNegative(capped, rooms)
+	}
+	preLen := minPrecontext + rng.IntN(precontextJitter/2+1)
+	postLen := 4800 + rng.IntN(4800) // 0.3..0.6 s tail for reverb decay
+	total := preLen + len(seg) + postLen
+	mix := make([]float64, total)
+
+	gainDB := -12 + rng.Float64()*18 // -12..+6 dB
+	gain := dbToAmp(gainDB)
+	dry := make([]float64, len(seg))
+	for i, v := range seg {
+		dry[i] = float64(v) * gain
+	}
+	if rng.Float64() < 0.50 {
+		eqFreq := 400.0 * math.Pow(3500.0/400.0, rng.Float64())
+		applyPeakingEQ(dry, eqFreq, -6+rng.Float64()*12)
+	}
+	if rng.Float64() < 0.40 {
+		rt60 := 0.12 + rng.Float64()*0.38
+		wet := 0.35 + rng.Float64()*0.40
+		applyRoomReverb(rng, mix, preLen, dry, rt60, wet)
+	} else {
+		copy(mix[preLen:], dry)
+	}
+	segRMS := rmsInt16(seg) * gain
+	if len(rooms) > 0 {
+		noise := roomNoise(rng, rooms, total)
+		noiseRMS := rmsInt16(noise)
+		if noiseRMS > 0 {
+			roomDB := roomNoiseMinDB + rng.Float64()*(roomNoiseMaxDB-roomNoiseMinDB)
+			refRMS := segRMS
+			if refRMS < 200 {
+				refRMS = 2000
+			}
+			level := refRMS * dbToAmp(roomDB) / noiseRMS
+			for i, v := range noise {
+				mix[i] += float64(v) * level
+			}
+		}
+	}
+	out := make([]int16, total)
+	for i, v := range mix {
+		out[i] = clamp16(v)
+	}
+	return out
+}
+
 // capPCM bounds a negative recording so one long file cannot exhaust device
 // memory during training.
 func capPCM(pcm []int16) []int16 {

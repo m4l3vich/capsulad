@@ -286,6 +286,16 @@ func TestAugmentWordTakeDeterministicAndBounded(t *testing.T) {
 	if afterEQ <= beforeEQ*1.5 {
 		t.Fatalf("peaking EQ +6 dB at 1 kHz did not boost tone energy: before=%.1f after=%.1f", beforeEQ, afterEQ)
 	}
+	negA := augmentNegativeTake(rand.New(rand.NewPCG(9, 10)), take, rooms)
+	negB := augmentNegativeTake(rand.New(rand.NewPCG(9, 10)), take, rooms)
+	if len(negA) < minPrecontext || len(negA) != len(negB) {
+		t.Fatalf("augmented negative length = %d vs %d, want >= %d", len(negA), len(negB), minPrecontext)
+	}
+	for i := range negA {
+		if negA[i] != negB[i] {
+			t.Fatalf("augmentNegativeTake is not deterministic at sample %d", i)
+		}
+	}
 }
 
 func TestPadOriginalBounds(t *testing.T) {

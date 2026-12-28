@@ -465,7 +465,7 @@ def generate_confusables(word: str, language: str, extra: list[str] | None = Non
     for name in COMMON_CONFUSABLE_POOL.get(language, COMMON_CONFUSABLE_POOL["en"]):
         add(name)
 
-    return out[:64]
+    return out[:128]
 
 
 def everyday_negatives(word: str, language: str) -> list[str]:
@@ -826,8 +826,8 @@ def generate(args: argparse.Namespace, work: Path) -> dict:
         speech_dir = work / "speech"
         speech_dir.mkdir(exist_ok=True)
 
-        neg_conf_count = min(max(12, args.takes // 2), len(confusable_phrases) * 2)
-        neg_cmd_count = min(max(12, args.takes // 2), len(command_phrases) * 2)
+        neg_conf_count = min(max(64, args.takes * 2), len(confusable_phrases) * 3)
+        neg_cmd_count = min(max(48, args.takes), len(command_phrases) * 3)
 
         def synth_negative_group(
             phrases: list[str],
@@ -1420,7 +1420,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--tts-revision", help="optional Hugging Face commit, branch or tag")
     parser.add_argument("--device", default="cuda", choices=("cuda", "cpu"), help="synthesis device; fitting always uses CPU")
     parser.add_argument("--takes", type=int, default=64, help="number of verified positive utterances (default: 64)")
-    parser.add_argument("--batch-size", type=int, default=4, help="TTS utterances per GPU batch (default: 4)")
+    parser.add_argument("--batch-size", type=int, default=6, help="TTS utterances per GPU batch (default: 6)")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--candidate-seeds", type=int, default=3, help="candidate seeds evaluated on tune before final test (default: 3)")
     parser.add_argument("--asr-model", default=DEFAULT_ASR_MODEL, help="faster-whisper model for clip verification (default: small)")

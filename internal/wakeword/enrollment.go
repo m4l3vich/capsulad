@@ -43,10 +43,12 @@ const (
 	// Aim for a few hundred augmented signals while bounding repetition
 	// of each original when independent recordings are scarce, and scaling
 	// gently for larger offline/synthetic enrollments.
-	augmentTarget       = 320
-	augmentPerTakeFloor = 16
-	augmentMaxSignals   = 640
-	augmentPerTakeCap   = 96
+	augmentTarget           = 320
+	augmentPerTakeFloor     = 16
+	augmentMaxSignals       = 640
+	augmentPerTakeCap       = 96
+	augmentFalseMaxSignals  = 160
+	augmentFalsePerTakeCap  = 6
 
 	trainingEpochs          = 40
 	trainingBatchSize       = 64
@@ -332,8 +334,23 @@ func Train(ctx context.Context, en Enrollment, opts TrainOptions) (*Classifier, 
 		})
 	}
 	trainFalseStart := len(tasks)
-	for _, ti := range falseSplit.Train {
-		addNegative(falseTakes[ti], trainRooms)
+	falsePerTake := 0
+	if len(falseSplit.Train) > 0 {
+		falsePerTake = min(augmentFalsePerTakeCap, max(1, augmentFalseMaxSignals/len(falseSplit.Train)))
+	}
+	for fi, ti := range falseSplit.Train {
+		rawFalse := falseTakes[ti]
+		addNegative(rawFalse, trainRooms)
+		for v := 0; v < falsePerTake; v++ {
+			idx, variant := fi, v
+			addTask(func() ([]int16, int, int, error) {
+				rng := rand.New(rand.NewPCG(
+					derivedSeed(opts.Seed^0x517cc1b727220a95, idx, variant),
+					derivedSeed(opts.Seed^0x9e3779b97f4a7c15, variant, idx),
+				))
+				return augmentNegativeTake(rng, rawFalse, trainRooms), -1, -1, nil
+			})
+		}
 	}
 	trainFalseCount := len(tasks) - trainFalseStart
 
@@ -510,7 +527,15 @@ func Train(ctx context.Context, en Enrollment, opts TrainOptions) (*Classifier, 
 			falseExtraRepeat = min(maxLocalNegativeRepeat, (targetFalseViews-haveFalseViews+len(falseNegatives)-1)/len(falseNegatives))
 		}
 	}
-	totalLocalViews := localViews + len(falseNegatives)*falseExtraRepeat
+	partialExtraRepeat := 0
+	if len(partialNegatives) > 0 && localViews > 0 {
+		targetPartialViews := localViews / 5
+		havePartialViews := len(partialNegatives) * repeat
+		if targetPartialViews > havePartialViews {
+			partialExtraRepeat = min(maxLocalNegativeRepeat, (targetPartialViews-havePartialViews+len(partialNegatives)-1)/len(partialNegatives))
+		}
+	}
+	totalLocalViews := localViews + len(falseNegatives)*falseExtraRepeat + len(partialNegatives)*partialExtraRepeat
 	negatives := make([]TrainingExample, 0, len(corpusNegatives)+totalLocalViews)
 	negatives = append(negatives, corpusNegatives...)
 	for range repeat {
@@ -518,6 +543,9 @@ func Train(ctx context.Context, en Enrollment, opts TrainOptions) (*Classifier, 
 	}
 	for range falseExtraRepeat {
 		negatives = append(negatives, falseNegatives...)
+	}
+	for range partialExtraRepeat {
+		negatives = append(negatives, partialNegatives...)
 	}
 	if len(negatives) == 0 {
 		return nil, &TrainingFailure{Causes: []FailureCause{CauseNoNegativeWindows},
@@ -816,14 +844,21 @@ func addGateTakeFailures(failure *TrainingFailure, cause FailureCause, threshold
 	words []evalSignal, wordIndices []int, negatives []evalSignal, rooms, speech, falses []int,
 	wordDetail, negativeDetail string) {
 	for i, word := range words {
-		if evaluatePolicy(word, threshold).detected {
-			continue
-		}
+		out := evaluatePolicy(word, threshold)
 		index := i + 1
 		if i < len(wordIndices) {
 			index = wordIndices[i] + 1
 		}
-		failure.Takes = append(failure.Takes, FailingTake{Partition: "word", Index: index, Cause: cause, Detail: wordDetail})
+		if !out.detected {
+			detail := wordDetail
+			if out.falseActivations > 0 {
+				detail = fmt.Sprintf("%s (also had %d premature/spurious activation(s))", wordDetail, out.falseActivations)
+			}
+			failure.Takes = append(failure.Takes, FailingTake{Partition: "word", Index: index, Cause: cause, Detail: detail})
+		} else if out.falseActivations > 0 {
+			failure.Takes = append(failure.Takes, FailingTake{Partition: "word", Index: index, Cause: cause,
+				Detail: fmt.Sprintf("word recording had %d premature/spurious activation(s)", out.falseActivations)})
+		}
 	}
 	refs := negativeRefs(rooms, speech, falses)
 	for i, negative := range negatives {
