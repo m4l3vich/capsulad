@@ -178,6 +178,47 @@ class SyntheticWakewordTest(unittest.TestCase):
             pink_samples = job._read_pcm16_wav(dst_pink)
             self.assertGreater(sum(1 for v in pink_samples[:4000] if v != 0), 3500)
 
+            # Stationary room-floor filter must accept steady noise and reject impulsive door-slam spikes.
+            steady_wav = root / "steady.wav"
+            write_clip(steady_wav, seed=55, amp=2000, frames=32000)
+            self.assertTrue(job._is_stationary_room_floor(steady_wav))
+            impulsive_wav = root / "impulsive.wav"
+            impulsive_pcm = [15 if i % 2 == 0 else -15 for i in range(32000)]
+            for i in range(16000, 18400):
+                impulsive_pcm[i] = 15000 if i % 2 == 0 else -15000
+            with wave.open(str(impulsive_wav), "wb") as wav:
+                wav.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+                wav.writeframes(struct.pack(f"<{len(impulsive_pcm)}h", *impulsive_pcm))
+            self.assertFalse(job._is_stationary_room_floor(impulsive_wav))
+
+            # reserve_synth_floor_noise must prefer steady ambient IDs over impulsive door/typing clips.
+            floor_candidates = [
+                {"id": "ms-snsd-shuttingdoor-1", "kind": "noise", "split": "train", "path": "door.wav"},
+                {"id": "ms-snsd-typing-1", "kind": "noise", "split": "train", "path": "typing.wav"},
+                {"id": "ms-snsd-airconditioner-1", "kind": "noise", "split": "train", "path": "ac.wav"},
+                {"id": "ms-snsd-vacuumcleaner-1", "kind": "noise", "split": "train", "path": "vac.wav"},
+            ]
+            picked_floors = {s["id"] for s in job.reserve_synth_floor_noise(floor_candidates, set(), seed=1)}
+            self.assertEqual(picked_floors, {"ms-snsd-airconditioner-1", "ms-snsd-vacuumcleaner-1"})
+
+            # Positive RMS envelope check must accept a clean single word with a brief consonant dip,
+            # reject two-burst/detached-exhale takes (even when faint 12% breath frames bridge the gap),
+            # and allow moderate inter-word pauses when multi_word=True.
+            clean_word = [0.01] * 10 + [0.8] * 25 + [0.15] * 4 + [0.9] * 25 + [0.01] * 10
+            self.assertEqual(job._find_positive_active_span(clean_word, multi_word=False), (10, 63))
+            detached_exhale = (
+                [0.01] * 10 + [0.9] * 45 + [0.05] * 7 + [0.14] * 4 + [0.05] * 6 + [0.5] * 20 + [0.01] * 10
+            )
+            self.assertIsNone(job._find_positive_active_span(detached_exhale, multi_word=False))
+            multi_word_pause = [0.01] * 10 + [0.8] * 25 + [0.04] * 14 + [0.9] * 30 + [0.01] * 10
+            self.assertIsNone(job._find_positive_active_span(multi_word_pause, multi_word=False))
+            self.assertIsNotNone(job._find_positive_active_span(multi_word_pause, multi_word=True))
+
+            # Adaptive duration bounds around a 600 ms median must exclude clipped (280 ms)
+            # and drawn-out/two-burst (940/1270 ms) outliers.
+            lo_ms, hi_ms = job._positive_duration_bounds_ms([450, 500, 550, 580, 600, 600, 620, 650, 700, 940, 1270])
+            self.assertEqual((lo_ms, hi_ms), (330, 870))
+
     def test_failure_diagnostics_and_model_validation(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

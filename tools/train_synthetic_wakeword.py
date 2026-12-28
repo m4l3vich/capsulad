@@ -102,7 +102,9 @@ STYLES = (
     "Speak clearly and slightly faster than usual.",
 )
 
-PUNCTUATION_VARIANTS = ("{word}", "{word}!", "{word}.")
+# Avoid "!" punctuation: Qwen3-TTS interprets exclamation marks as dramatic
+# yells that frequently append detached trailing exhales or second bursts.
+PUNCTUATION_VARIANTS = ("{word}", "{word}.")
 
 COMMON_CONFUSABLE_POOL: dict[str, tuple[str, ...]] = {
     "ru": (
@@ -661,14 +663,38 @@ def reserve_enrollment(streams: list[dict], seed: int) -> list[dict]:
     return reserved
 
 
+_IMPULSIVE_NOISE_HINTS = (
+    "shuttingdoor", "door", "typing", "keyboard", "clapping", "clap",
+    "munching", "copying", "knock", "cough", "sneeze", "bark", "scream",
+    "babble", "speech", "chatter",
+)
+
+
+def _is_stationary_room_floor(wav_path: Path) -> bool:
+    """Return True if a 16 kHz mono WAV is steady room noise rather than impulsive spikes."""
+    samples = _read_pcm16_wav(wav_path)
+    step = 800  # 50 ms at 16 kHz
+    if len(samples) < step * 4:
+        return False
+    rms_vals = [
+        math.sqrt(sum(v * v for v in samples[i : i + step]) / step)
+        for i in range(0, len(samples) - step + 1, step)
+    ]
+    rms_vals.sort()
+    median = rms_vals[len(rms_vals) // 2]
+    p95 = rms_vals[min(len(rms_vals) - 1, int(len(rms_vals) * 0.95))]
+    return median >= 10.0 and p95 <= median * 3.0
+
+
 def reserve_synth_floor_noise(streams: list[dict], reserved_ids: set[str], seed: int) -> list[dict]:
     """Reserve up to 2 extra train-split noise files strictly for TTS room floors.
 
     These files are excluded from BOTH CNEG and waketrain's -ambient pool so no
     held-out room recording can ever leak into synthesized training/test clips.
-    When a minimal dataset has no spare noise files beyond the 2-file CNEG
-    preroll requirement, returns [] and synthesis falls back to synthetic pink
-    room noise instead of touching -ambient.
+    Prefers stationary room-noise clips over impulsive sound effects (like door
+    slams or typing). When a minimal dataset has no spare noise files beyond the
+    2-file CNEG preroll requirement, returns [] and synthesis falls back to
+    synthetic pink room noise instead of touching -ambient.
     """
     candidates = [
         s for s in streams
@@ -677,8 +703,18 @@ def reserve_synth_floor_noise(streams: list[dict], reserved_ids: set[str], seed:
     if len(candidates) < 4:
         return []
     rng = random.Random(seed ^ 0x5A17)
-    rng.shuffle(candidates)
-    return candidates[: min(2, len(candidates) - 2)]
+    steady: list[dict] = []
+    other: list[dict] = []
+    for s in candidates:
+        ident = f"{s.get('id', '')} {s.get('path', '')}".lower()
+        if any(hint in ident for hint in _IMPULSIVE_NOISE_HINTS):
+            other.append(s)
+        else:
+            steady.append(s)
+    rng.shuffle(steady)
+    rng.shuffle(other)
+    ordered = steady + other
+    return ordered[: min(2, len(candidates) - 2)]
 
 
 def convert(src: Path, dst: Path, *, filters: str | None = None, limit: int | None = None) -> None:
@@ -779,7 +815,12 @@ def prepare_negatives(
         digest = corpus.sha256_file(src)
         dest = work / "synth-floor" / f"{index:04d}-{corpus.safe_stem(stream['id'])}.wav"
         full_pcm_hash, dest_pcm_hash = _convert_and_hash_pcm(src, dest, limit=12)
-        if digest in seen_hashes or full_pcm_hash in seen_pcm_hashes or dest_pcm_hash in seen_pcm_hashes:
+        if (
+            digest in seen_hashes
+            or full_pcm_hash in seen_pcm_hashes
+            or dest_pcm_hash in seen_pcm_hashes
+            or not _is_stationary_room_floor(dest)
+        ):
             try:
                 dest.unlink()
             except FileNotFoundError:
@@ -844,12 +885,51 @@ def _read_pcm16_wav(path: Path) -> list[int]:
     return list(struct.unpack(f"<{len(frames) // 2}h", frames))
 
 
-def _trim_positive_tts_pcm(pcm, rate: int):
+def _find_positive_active_span(rms: list[float], *, multi_word: bool = False) -> tuple[int, int] | None:
+    """Validate a 10 ms-hop RMS envelope for a single clean wakeword utterance.
+
+    Rejects clips that contain an internal pause or low-energy valley separating
+    two distinct bursts (e.g. a spoken wakeword followed by a detached exhale,
+    sigh, or exclamation burst), which would drag trimWord's wordEnd past the
+    actual word and cause premature-activation or missed-word failures.
+    """
+    if not rms:
+        return None
+    rms_peak = max(rms)
+    if rms_peak < 1e-4:
+        return None
+    active = [i for i, v in enumerate(rms) if v >= rms_peak * 0.12]
+    if len(active) < 12:
+        return None
+    max_active_gap = 16 if multi_word else 10
+    for j in range(len(active) - 1):
+        if active[j + 1] - active[j] > max_active_gap:
+            return None
+    core = [i for i, v in enumerate(rms) if v >= rms_peak * 0.20]
+    if len(core) >= 10:
+        max_core_gap = 20 if multi_word else 13
+        for j in range(len(core) - 1):
+            if core[j + 1] - core[j] > max_core_gap:
+                return None
+    return active[0], active[-1]
+
+
+def _positive_duration_bounds_ms(durations_ms: list[int]) -> tuple[int, int]:
+    """Compute an adaptive [min_ms, max_ms] band around the wakeword's median duration."""
+    ordered = sorted(durations_ms)
+    mid = len(ordered) // 2
+    median = ordered[mid] if len(ordered) % 2 == 1 else (ordered[mid - 1] + ordered[mid]) // 2
+    lo = max(180, min(int(median * 0.55), median - 180))
+    hi = min(1350, max(int(median * 1.45), median + 220))
+    return lo, hi
+
+
+def _trim_positive_tts_pcm(pcm, rate: int, *, multi_word: bool = False):
     """Trim leading/trailing silence/breath from a raw TTS positive clip.
 
     Returns the trimmed 1-D float array, or None if the clip is silent, has a
-    multi-word pause (> 250 ms, indicating a repeated word or trailing filler),
-    or falls outside a plausible single-wakeword duration (0.18..1.45 s).
+    detached trailing burst or internal pause, or falls outside a plausible
+    wakeword duration (0.18..1.35 s).
     """
     import numpy as np
 
@@ -863,26 +943,14 @@ def _trim_positive_tts_pcm(pcm, rate: int):
     n_frames = 1 + (pcm.size - frame) // hop
     if n_frames <= 0:
         return None
-    rms = np.array([
+    rms = [
         float(np.sqrt(np.mean(pcm[i * hop : i * hop + frame] ** 2)))
         for i in range(n_frames)
-    ])
-    rms_peak = float(np.max(rms))
-    if rms_peak < 1e-4:
+    ]
+    span = _find_positive_active_span(rms, multi_word=multi_word)
+    if span is None:
         return None
-    # Active speech frames (>= 12% of peak RMS, matching trimWord's boundary)
-    # exclude trailing breath/sighs and drawn-out vowel tails that would stretch
-    # wordEnd past the spoken word and trigger premature-activation failures.
-    active = np.flatnonzero(rms >= rms_peak * 0.12)
-    if active.size < 12:
-        return None
-    # Reject clips with an internal silence gap > 120 ms (12 frames): prevents
-    # repeated words or detached trailing breaths from being bridged by trimWord.
-    gaps = np.diff(active)
-    if gaps.size > 0 and int(np.max(gaps)) > 12:
-        return None
-    first_frame = int(active[0])
-    last_frame = int(active[-1])
+    first_frame, last_frame = span
     margin = int(0.03 * rate)  # keep 30 ms natural onset/decay
     lo = max(0, first_frame * hop - margin)
     hi = min(pcm.size, last_frame * hop + frame + margin)
@@ -1104,17 +1172,21 @@ def generate(args: argparse.Namespace, work: Path, waketrain_bin: Path | None = 
         convert(raw, norm_16k)
         return _mix_room_floor_wav(norm_16k, dst, room_clips, rng, lead_samples=lead_samples, tail_samples=tail_samples)
 
-    # 1. Synthesize positive takes (oversample up to 2.5x so ASR/trim rejections
-    #    are replaced cleanly and --takes is honored strictly).
-    max_attempts = max(args.takes + 16, math.ceil(args.takes * (2.5 if asr_transcribe else 1.5)))
+    # 1. Synthesize positive takes (oversample up to 3.2x so ASR/trim/duration
+    #    outlier rejections are replaced cleanly and --takes is honored strictly).
+    multi_word = len(args.word.split()) >= 2
+    max_attempts = max(args.takes + 24, math.ceil(args.takes * (3.2 if asr_transcribe else 1.8)))
     pos_prompts = voice_plan(max_attempts, args.seed, lang)
     pos_receipts = []
     asr_checked = 0
     asr_rejected = 0
     native_trim_rejected = 0
     py_trim_rejected = 0
+    duration_outlier_rejected = 0
+    dur_bounds: tuple[int, int] | None = None
     asr_rejected_samples: list[str] = []
     attempt_idx = 0
+    next_pos_id = 0
 
     while len(pos_receipts) < args.takes and attempt_idx < len(pos_prompts):
         need = args.takes - len(pos_receipts)
@@ -1132,11 +1204,12 @@ def generate(args: argparse.Namespace, work: Path, waketrain_bin: Path | None = 
         for pcm, prompt, spoken_text in zip(audio, batch_prompts, batch_texts, strict=True):
             if len(pos_receipts) >= args.takes:
                 break
-            trimmed = _trim_positive_tts_pcm(pcm, rate)
+            trimmed = _trim_positive_tts_pcm(pcm, rate, multi_word=multi_word)
             if trimmed is None:
                 py_trim_rejected += 1
                 continue
-            path = samples / f"{len(pos_receipts):04d}_word.wav"
+            path = samples / f"{next_pos_id:04d}_word.wav"
+            next_pos_id += 1
             floor_meta = write_16k(trimmed, rate, path)
             native_meta: dict[str, object] = {}
             if waketrain_bin is not None:
@@ -1145,6 +1218,11 @@ def generate(args: argparse.Namespace, work: Path, waketrain_bin: Path | None = 
                     native_trim_rejected += 1
                     path.unlink(missing_ok=True)
                     continue
+            dur_ms = int(native_meta.get("duration_ms", 0)) if native_meta else int(round(trimmed.size * 1000.0 / rate))
+            if dur_bounds is not None and not (dur_bounds[0] <= dur_ms <= dur_bounds[1]):
+                duration_outlier_rejected += 1
+                path.unlink(missing_ok=True)
+                continue
             transcript = ""
             if asr_transcribe is not None:
                 transcript = asr_transcribe(path)
@@ -1167,20 +1245,40 @@ def generate(args: argparse.Namespace, work: Path, waketrain_bin: Path | None = 
                 "voice_prompt": prompt,
                 "asr_transcript": transcript,
                 "asr_verified": asr_transcribe is not None,
+                "measured_duration_ms": dur_ms,
                 **floor_meta,
                 **({f"native_{k}": v for k, v in native_meta.items() if k != "ok"} if native_meta else {}),
                 "wav_sha256": corpus.sha256_file(path),
             })
+            if dur_bounds is None and args.takes >= 12 and len(pos_receipts) >= 12:
+                dur_bounds = _positive_duration_bounds_ms([int(r["measured_duration_ms"]) for r in pos_receipts])
+                kept: list[dict] = []
+                pruned = 0
+                for rec in pos_receipts:
+                    rec_dur = int(rec["measured_duration_ms"])
+                    if dur_bounds[0] <= rec_dur <= dur_bounds[1]:
+                        kept.append(rec)
+                    else:
+                        pruned += 1
+                        duration_outlier_rejected += 1
+                        (samples / str(rec["file"])).unlink(missing_ok=True)
+                pos_receipts = kept
+                note(
+                    f"calibrated positive duration band {dur_bounds[0]}..{dur_bounds[1]} ms "
+                    f"(pruned {pruned} early outlier(s))"
+                )
         note(
             f"generated {len(pos_receipts)}/{args.takes} verified positive takes "
-            f"(asr_rej={asr_rejected}, trim_rej={py_trim_rejected + native_trim_rejected})"
+            f"(asr_rej={asr_rejected}, trim_rej={py_trim_rejected + native_trim_rejected}, "
+            f"dur_rej={duration_outlier_rejected})"
         )
 
     if len(pos_receipts) < args.takes:
         raise RuntimeError(
             f"only generated {len(pos_receipts)}/{args.takes} usable positive takes "
             f"(asr_rej={asr_rejected}, py_trim_rej={py_trim_rejected}, native_trim_rej={native_trim_rejected}, "
-            f"asr_samples={asr_rejected_samples}); try checking --language or passing --no-asr-verify"
+            f"dur_rej={duration_outlier_rejected}, asr_samples={asr_rejected_samples}); "
+            "try checking --language or passing --no-asr-verify"
         )
 
     # 2. Same-voice synthetic negatives ("KWS.md main rule": synthesize
@@ -1365,6 +1463,8 @@ def generate(args: argparse.Namespace, work: Path, waketrain_bin: Path | None = 
         "asr_rejected_samples": asr_rejected_samples,
         "py_trim_rejected": py_trim_rejected,
         "native_trim_rejected": native_trim_rejected,
+        "duration_outlier_rejected": duration_outlier_rejected,
+        "positive_duration_bounds_ms": list(dur_bounds) if dur_bounds is not None else None,
         "synthetic_negative_asr_dropped": synth_neg_asr_dropped,
         "confusable_phrases_selected": confusable_phrases,
         "takes": pos_receipts,
