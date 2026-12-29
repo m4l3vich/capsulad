@@ -6,9 +6,9 @@ API key (``VAST_API_KEY``, ``~/.config/vastai/vast_api_key``, or interactive
 prompt) and ``--word``. The script provisions a GPU worker, uploads the needed
 Capsulad sources, bootstraps dependencies, downloads license-clean negative
 datasets (filtered to exclude the wakeword), synthesizes diverse positives plus
-same-voice hard negatives and commands, verifies clips with Whisper ASR, runs
-multi-seed native training, downloads the finished model, and destroys the
-Vast.ai instance automatically.
+same-voice hard negatives and commands with OmniVoice, verifies clips with
+Parakeet ASR (via ``onnx-asr``), runs multi-seed native training, downloads the
+finished model, and destroys the Vast.ai instance automatically.
 
 Use ``--local`` to execute the training worker directly on the current machine.
 """
@@ -52,8 +52,11 @@ import fetch_wakeword_corpus as fetcher
 
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_MODEL = "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"
-DEFAULT_ASR_MODEL = "small"
+DEFAULT_MODEL = "k2-fsa/OmniVoice"
+DEFAULT_TTS_STEPS = 32
+DEFAULT_ASR_MODEL = "nemo-parakeet-tdt-0.6b-v3"
+CJK_FALLBACK_ASR_MODEL = "onnx-community/whisper-small"
+PARAKEET_V3_LANGUAGES = frozenset({"en", "de", "fr", "ru", "pt", "es", "it"})
 DEFAULT_VAST_IMAGE = "pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime"
 DEFAULT_VAST_API_BASE = "https://console.vast.ai/api/v0"
 DEFAULT_GO_VERSION = "1.22.6"
@@ -63,48 +66,50 @@ LANGUAGES = dict(zip(
     "Chinese English Japanese Korean German French Russian Portuguese Spanish Italian".split(),
 ))
 
-# Diverse voice timbres across age, gender, pitch, resonance and register so
-# synthetic takes do not collapse onto a handful of speaker archetypes.
+# Diverse OmniVoice Voice Design attribute tuples (gender, age, pitch) matching
+# k2-fsa/OmniVoice's official voice-design schema across 12 female + 12 male
+# speaker profiles so synthetic takes cover broad vocal acoustics.
 VOICES = (
-    "young adult woman, bright clear alto",
-    "middle-aged man, low resonant baritone",
-    "older woman, soft slightly breathy voice",
-    "young adult man, light clear tenor",
-    "middle-aged woman, low and warm voice",
-    "older man, gentle slightly rough voice",
-    "adult woman, clear higher register",
-    "adult man, medium pitch and warm tone",
-    "teenage girl, energetic light soprano",
-    "teenage boy, slightly husky youthful voice",
-    "adult woman, calm crisp news-anchor voice",
-    "adult man, deep gravelly bass voice",
-    "young woman, quiet soft-spoken voice",
-    "young man, brisk clear baritone",
-    "middle-aged woman, brisk confident mezzo-soprano",
-    "middle-aged man, relaxed nasal tenor",
-    "older woman, firm clear contralto",
-    "older man, warm storyteller baritone",
-    "adult woman, warm slightly husky voice",
-    "adult man, bright crisp high tenor",
-    "young woman, lively resonant voice",
-    "young man, calm deep baritone",
-    "middle-aged woman, soft soothing voice",
-    "adult man, firm assertive baritone",
+    "female, young adult, very high pitch",
+    "male, middle-aged, low pitch",
+    "female, elderly, moderate pitch",
+    "male, young adult, moderate pitch",
+    "female, middle-aged, low pitch",
+    "male, elderly, low pitch",
+    "female, young adult, high pitch",
+    "male, young adult, high pitch",
+    "female, teenager, high pitch",
+    "male, teenager, moderate pitch",
+    "female, middle-aged, moderate pitch",
+    "male, middle-aged, very low pitch",
+    "female, young adult, moderate pitch",
+    "male, young adult, low pitch",
+    "female, middle-aged, high pitch",
+    "male, middle-aged, moderate pitch",
+    "female, elderly, low pitch",
+    "male, elderly, moderate pitch",
+    "female, teenager, moderate pitch",
+    "male, teenager, high pitch",
+    "female, middle-aged, very low pitch",
+    "male, middle-aged, high pitch",
+    "female, young adult, low pitch",
+    "male, young adult, very low pitch",
 )
 
-STYLES = (
-    "Speak naturally at a conversational pace.",
-    "Speak softly but articulate every syllable.",
-    "Say it briskly as if getting someone's attention.",
-    "Use a measured pace and relaxed conversational delivery.",
-    "Call it out clearly as if speaking across a room.",
-    "Speak quietly and gently, slightly breathy.",
-    "Say it casually with neutral everyday intonation.",
-    "Speak clearly and slightly faster than usual.",
+# Official OmniVoice English accent modifiers (only applied for language == "en").
+EN_ACCENTS = (
+    "american accent",
+    "british accent",
+    "australian accent",
+    "canadian accent",
+    "indian accent",
 )
 
-# Avoid "!" punctuation: Qwen3-TTS interprets exclamation marks as dramatic
-# yells that frequently append detached trailing exhales or second bursts.
+# Speaking-rate variations passed to OmniVoice.generate(speed=...).
+VOICE_SPEEDS = (0.90, 0.96, 1.0, 1.05, 1.12)
+
+# Avoid "!" punctuation: exclamation marks tend to produce shouted takes with
+# detached trailing exhales or second bursts.
 PUNCTUATION_VARIANTS = ("{word}", "{word}.")
 
 COMMON_CONFUSABLE_POOL: dict[str, tuple[str, ...]] = {
@@ -576,7 +581,7 @@ class _TerminalStatusBar:
             self.set_progress(0.09, "Uploading Capsulad wakeword sources…")
             return
         if "bootstrapping Go, ffmpeg" in s:
-            self.set_progress(0.11, "Bootstrapping worker (ffmpeg, Go, Qwen3-TTS, Whisper, CUDA)…")
+            self.set_progress(0.11, "Bootstrapping worker (ffmpeg, Go, OmniVoice, Parakeet, CUDA)…")
             return
         if "bootstrap: installing apt" in s:
             self.set_progress(0.12, "Bootstrapping worker (installing ffmpeg/sox, Go, Python deps)…")
@@ -588,7 +593,7 @@ class _TerminalStatusBar:
             self.set_progress(0.14, "Worker Go toolchain ready; finishing Python deps…")
             return
         if "bootstrap: installing Python packages" in s:
-            self.set_progress(0.15, "Installing Qwen3-TTS & Whisper packages on worker…")
+            self.set_progress(0.15, "Installing OmniVoice & Parakeet ASR packages on worker…")
             return
         if "bootstrap: Python packages ready" in s:
             self.set_progress(0.16, "Worker Python packages ready; running CUDA preflight…")
@@ -625,11 +630,11 @@ class _TerminalStatusBar:
         if "wakeword-negatives: wrote " in s:
             self.set_progress(0.35, "Negative corpus built; preparing TTS & ASR models…")
             return
-        if "loading Whisper ASR verifier" in s:
-            self.set_progress(0.36, "Loading Whisper ASR verifier on GPU…")
+        if "loading ASR verifier" in s:
+            self.set_progress(0.36, "Loading Parakeet ASR verifier on GPU…")
             return
         if re.search(r"loading .+ on (cuda|cpu)$", s):
-            self.set_progress(0.38, "Loading Qwen3-TTS model on GPU…")
+            self.set_progress(0.38, "Loading OmniVoice TTS model on GPU…")
             return
         m = re.search(r"generated (\d+)/(\d+) verified positive takes", s)
         if m:
@@ -927,7 +932,7 @@ def _canonical_latin_phrase(norm_text: str) -> list[str] | None:
 
 
 def asr_matches_word(transcript: str, word: str) -> bool:
-    """Return True if Whisper's transcript is ONLY the spoken wakeword.
+    """Return True if the ASR transcript is ONLY the spoken wakeword.
 
     Enforces exact normalized token count so extra connected words or repeats
     (e.g. 'Маруся да', 'Маруся ну', 'Маруся я', 'Маруся Маруся') are rejected.
@@ -1420,15 +1425,28 @@ def prepare_negatives(
 # --- Synthesis, room-floor padding, and ASR verification --------------------
 
 
+def _format_voice_prompt(voice: str, lang_code: str, variant_idx: int) -> str:
+    """Format an OmniVoice Voice Design instruct string from attribute tuples."""
+    if lang_code == "en":
+        return f"{voice}, {EN_ACCENTS[variant_idx % len(EN_ACCENTS)]}"
+    return voice
+
+
 def voice_plan(takes: int, seed: int, language: str) -> list[str]:
+    lang_code = language.lower() if language.lower() in LANGUAGES else next(
+        (code for code, name in LANGUAGES.items() if name.lower() == language.lower()),
+        language.lower(),
+    )
     rng = random.Random(seed)
     prompts = []
+    variant_idx = 0
     # Round-robin timbres instead of spending a small run on one voice family.
     while len(prompts) < takes:
         voices = list(VOICES)
         rng.shuffle(voices)
         for voice in voices[:takes - len(prompts)]:
-            prompts.append(f"Native {language} speaker: {voice}. {rng.choice(STYLES)}")
+            prompts.append(_format_voice_prompt(voice, lang_code, variant_idx))
+            variant_idx += 1
     return prompts
 
 
@@ -1627,31 +1645,140 @@ def _mix_room_floor_wav(
     }
 
 
+def _resolve_asr_model(args: argparse.Namespace) -> str:
+    """Pick the onnx-asr model for args.language, falling back for CJK languages."""
+    if args.asr_model == DEFAULT_ASR_MODEL and args.language not in PARAKEET_V3_LANGUAGES:
+        note(
+            f"{DEFAULT_ASR_MODEL} covers European languages only; "
+            f"using {CJK_FALLBACK_ASR_MODEL} for language={args.language}"
+        )
+        return CJK_FALLBACK_ASR_MODEL
+    return args.asr_model
+
+
+def _extract_asr_text(result: object) -> str:
+    if result is None:
+        return ""
+    if isinstance(result, str):
+        return result.strip()
+    if hasattr(result, "text"):
+        return str(getattr(result, "text") or "").strip()
+    if isinstance(result, (list, tuple)):
+        return " ".join(_extract_asr_text(item) for item in result).strip()
+    return str(result).strip()
+
+
 def _load_asr_verifier(args: argparse.Namespace):
     if args.no_asr_verify:
         note("ASR verification disabled (--no-asr-verify)")
         return None
     try:
-        from faster_whisper import WhisperModel
+        import onnx_asr
     except ImportError as exc:
         raise ImportError(
-            "faster-whisper is required for ASR verification; install it or pass --no-asr-verify explicitly"
+            "onnx-asr is required for Parakeet ASR verification; install 'onnx-asr[gpu,hub]' "
+            "or pass --no-asr-verify explicitly"
         ) from exc
+
+    asr_model = _resolve_asr_model(args)
     device = "cuda" if args.device == "cuda" else "cpu"
-    compute_type = "float16" if device == "cuda" else "int8"
-    note(f"loading Whisper ASR verifier ({args.asr_model} on {device})")
-    model = WhisperModel(args.asr_model, device=device, compute_type=compute_type)
+    providers: list[str] = ["CPUExecutionProvider"]
+    if device == "cuda":
+        try:
+            import torch  # noqa: F401
+        except ImportError:
+            pass
+        try:
+            import onnxruntime as ort
+            if hasattr(ort, "preload_dlls"):
+                ort.preload_dlls()
+            avail = set(ort.get_available_providers())
+            if "CUDAExecutionProvider" in avail:
+                providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+        except Exception:
+            providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+
+    quant_pref = "fp16" if device == "cuda" else "int8"
+    note(f"loading ASR verifier ({asr_model} via onnx-asr on {device}, providers={providers[0]})")
+    load_kw: dict[str, object] = {}
+    if _accepts_kwarg(onnx_asr.load_model, "providers"):
+        load_kw["providers"] = providers
+    if _accepts_kwarg(onnx_asr.load_model, "quantization"):
+        try:
+            model = onnx_asr.load_model(asr_model, quantization=quant_pref, **load_kw)
+        except Exception as exc:
+            note(f"ASR quantization={quant_pref!r} unavailable for {asr_model} ({exc}); falling back to default precision")
+            model = onnx_asr.load_model(asr_model, **load_kw)
+    else:
+        model = onnx_asr.load_model(asr_model, **load_kw)
+
+    pass_language = any(tag in asr_model.lower() for tag in ("whisper", "canary"))
 
     def transcribe(wav_path: Path) -> str:
-        segments, _ = model.transcribe(
-            str(wav_path),
-            language=args.language,
-            beam_size=1,
-            vad_filter=False,
-        )
-        return " ".join(seg.text.strip() for seg in segments).strip()
+        if pass_language:
+            try:
+                return _extract_asr_text(model.recognize(str(wav_path), language=args.language))
+            except TypeError:
+                pass
+        return _extract_asr_text(model.recognize(str(wav_path)))
 
+    transcribe.model_name = asr_model  # type: ignore[attr-defined]
     return transcribe
+
+
+def _to_mono_f32_pcm(waveform: object):
+    """Normalize an OmniVoice output waveform (Tensor or ndarray, 1-D or 2-D) to mono float32 ndarray."""
+    import numpy as np
+
+    if hasattr(waveform, "detach"):
+        arr = waveform.detach().cpu().float().numpy()
+    else:
+        arr = np.asarray(waveform, dtype=np.float32)
+    if arr.ndim == 2:
+        arr = arr.mean(axis=0) if arr.shape[0] <= arr.shape[1] else arr.mean(axis=1)
+    return np.ascontiguousarray(arr.reshape(-1), dtype=np.float32)
+
+
+def _synthesize_omnivoice_batch(
+    tts: object,
+    *,
+    texts: list[str],
+    prompts: list[str],
+    lang_code: str,
+    speed: float,
+    num_step: int,
+    default_rate: int,
+) -> tuple[list, int]:
+    """Run one batched OmniVoice Voice Design generation call and return (mono_f32_pcms, rate)."""
+    gen_fn = getattr(tts, "generate")
+    kw: dict[str, object] = {
+        "text": texts,
+        "instruct": prompts,
+    }
+    if _accepts_kwarg(gen_fn, "language"):
+        kw["language"] = [lang_code] * len(texts)
+    elif _accepts_kwarg(gen_fn, "lang"):
+        kw["lang"] = [lang_code] * len(texts)
+    if _accepts_kwarg(gen_fn, "speed"):
+        kw["speed"] = float(speed)
+    if _accepts_kwarg(gen_fn, "num_step"):
+        kw["num_step"] = int(num_step)
+    out = gen_fn(**kw)
+    rate = default_rate
+    if isinstance(out, tuple) and len(out) == 2 and isinstance(out[1], (int, float)):
+        raw_audio, rate = out[0], int(out[1])
+    else:
+        raw_audio = out
+    if not isinstance(raw_audio, (list, tuple)):
+        raw_audio = [raw_audio]
+    return [_to_mono_f32_pcm(w) for w in raw_audio], rate
+
+
+def _pkg_version(name: str) -> str | None:
+    try:
+        return importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        return None
 
 
 def _inspect_word_native(waketrain_bin: Path, wav_path: Path) -> dict[str, object]:
@@ -1683,7 +1810,7 @@ def generate(args: argparse.Namespace, work: Path, waketrain_bin: Path | None = 
         except ImportError:
             pass
     from huggingface_hub import snapshot_download
-    from qwen_tts import Qwen3TTSModel
+    from omnivoice import OmniVoice
 
     if args.device == "cuda" and not torch.cuda.is_available():
         raise ValueError("CUDA is unavailable; use a CUDA-enabled Vast image or --device cpu")
@@ -1700,6 +1827,8 @@ def generate(args: argparse.Namespace, work: Path, waketrain_bin: Path | None = 
         identity = {"hugging_face_commit": snapshot.name}
 
     lang = LANGUAGES[args.language]
+    lang_code = args.language
+    tts_steps = int(getattr(args, "tts_steps", DEFAULT_TTS_STEPS))
     rng = random.Random(args.seed)
     # Use strictly disjoint synthesis-only room clips (never work/noise which
     # belongs to waketrain's -ambient train/tune/test splits).
@@ -1712,14 +1841,18 @@ def generate(args: argparse.Namespace, work: Path, waketrain_bin: Path | None = 
         note("using synthetic pink-noise room floor (no spare noise clips beyond -ambient/CNEG)")
 
     asr_transcribe = _load_asr_verifier(args)
+    resolved_asr_model = getattr(asr_transcribe, "model_name", None) if asr_transcribe is not None else None
     torch.manual_seed(args.seed)
     note(f"loading {args.tts_model} on {args.device}")
-    tts = Qwen3TTSModel.from_pretrained(
-        str(snapshot),
-        device_map="cuda:0" if args.device == "cuda" else "cpu",
-        dtype=torch.float16 if args.device == "cuda" else torch.float32,
-        attn_implementation="sdpa",
-    )
+    load_kw: dict[str, object] = {
+        "device_map": "cuda:0" if args.device == "cuda" else "cpu",
+        "dtype": torch.float16 if args.device == "cuda" else torch.float32,
+    }
+    # Disable OmniVoice's internal Whisper ASR (we verify clips with Parakeet via onnx-asr).
+    if _accepts_kwarg(OmniVoice.from_pretrained, "load_asr"):
+        load_kw["load_asr"] = False
+    tts = OmniVoice.from_pretrained(str(snapshot), **load_kw)
+    default_rate = int(getattr(tts, "sampling_rate", 24000))
 
     samples = work / "words"
     samples.mkdir(exist_ok=True)
@@ -1738,7 +1871,7 @@ def generate(args: argparse.Namespace, work: Path, waketrain_bin: Path | None = 
     #    outlier rejections are replaced cleanly and --takes is honored strictly).
     multi_word = len(args.word.split()) >= 2
     max_attempts = max(args.takes + 24, math.ceil(args.takes * (3.2 if asr_transcribe else 1.8)))
-    pos_prompts = voice_plan(max_attempts, args.seed, lang)
+    pos_prompts = voice_plan(max_attempts, args.seed, lang_code)
     pos_receipts = []
     asr_checked = 0
     asr_rejected = 0
@@ -1748,6 +1881,7 @@ def generate(args: argparse.Namespace, work: Path, waketrain_bin: Path | None = 
     dur_bounds: tuple[int, int] | None = None
     asr_rejected_samples: list[str] = []
     attempt_idx = 0
+    batch_idx = 0
     next_pos_id = 0
 
     while len(pos_receipts) < args.takes and attempt_idx < len(pos_prompts):
@@ -1758,10 +1892,18 @@ def generate(args: argparse.Namespace, work: Path, waketrain_bin: Path | None = 
             PUNCTUATION_VARIANTS[(attempt_idx + k) % len(PUNCTUATION_VARIANTS)].format(word=args.word)
             for k in range(len(batch_prompts))
         ]
+        batch_speed = VOICE_SPEEDS[batch_idx % len(VOICE_SPEEDS)]
         attempt_idx += len(batch_prompts)
+        batch_idx += 1
 
-        audio, rate = tts.generate_voice_design(
-            text=batch_texts, language=lang, instruct=batch_prompts, max_new_tokens=48
+        audio, rate = _synthesize_omnivoice_batch(
+            tts,
+            texts=batch_texts,
+            prompts=batch_prompts,
+            lang_code=lang_code,
+            speed=batch_speed,
+            num_step=tts_steps,
+            default_rate=default_rate,
         )
         for pcm, prompt, spoken_text in zip(audio, batch_prompts, batch_texts, strict=True):
             if len(pos_receipts) >= args.takes:
@@ -1874,7 +2016,6 @@ def generate(args: argparse.Namespace, work: Path, waketrain_bin: Path | None = 
             dest_dir: Path,
             prefix: str,
             seed_offset: int,
-            max_tokens: int,
             *,
             lead_samples: int = 2560,   # 160 ms (warmNegative adds 2.3 s preroll)
             tail_samples: int = 16000,  # 1.0 s postroll so +240..+400 ms windows are always evaluated
@@ -1906,9 +2047,9 @@ def generate(args: argparse.Namespace, work: Path, waketrain_bin: Path | None = 
                 scheduled_total += want
                 for _ in range(want):
                     v_idx = order.pop(0) if order else group_rng.randrange(len(VOICES))
-                    st_idx = phrase_style_cursor[phrase] % len(STYLES)
+                    st_idx = phrase_style_cursor[phrase]
                     phrase_style_cursor[phrase] += 1
-                    prompt = f"Native {lang} speaker: {VOICES[v_idx]}. {STYLES[st_idx]}"
+                    prompt = _format_voice_prompt(VOICES[v_idx], lang_code, st_idx)
                     pending.append((phrase, v_idx, prompt))
 
             group_rng.shuffle(pending)
@@ -1917,6 +2058,7 @@ def generate(args: argparse.Namespace, work: Path, waketrain_bin: Path | None = 
             replenish_queue: list[tuple[str, int, str]] = []
             receipts_out = []
             attempts = 0
+            neg_batch_idx = 0
 
             def enqueue_replacement(phrase: str) -> None:
                 nonlocal replenish_used
@@ -1927,9 +2069,9 @@ def generate(args: argparse.Namespace, work: Path, waketrain_bin: Path | None = 
                     return
                 replenish_used += 1
                 v_idx = pool.pop(0)
-                st_idx = phrase_style_cursor[phrase] % len(STYLES)
+                st_idx = phrase_style_cursor[phrase]
                 phrase_style_cursor[phrase] += 1
-                prompt = f"Native {lang} speaker: {VOICES[v_idx]}. {STYLES[st_idx]}"
+                prompt = _format_voice_prompt(VOICES[v_idx], lang_code, st_idx)
                 replenish_queue.append((phrase, v_idx, prompt))
 
             while pending and len(receipts_out) < scheduled_total:
@@ -1937,9 +2079,17 @@ def generate(args: argparse.Namespace, work: Path, waketrain_bin: Path | None = 
                 pending = pending[args.batch_size :]
                 b_texts = [t for t, _, _ in batch]
                 b_prompts = [p for _, _, p in batch]
+                b_speed = VOICE_SPEEDS[neg_batch_idx % len(VOICE_SPEEDS)]
                 attempts += len(batch)
-                audio, rate = tts.generate_voice_design(
-                    text=b_texts, language=lang, instruct=b_prompts, max_new_tokens=max_tokens
+                neg_batch_idx += 1
+                audio, rate = _synthesize_omnivoice_batch(
+                    tts,
+                    texts=b_texts,
+                    prompts=b_prompts,
+                    lang_code=lang_code,
+                    speed=b_speed,
+                    num_step=tts_steps,
+                    default_rate=default_rate,
                 )
                 for pcm, (text, v_idx, prompt) in zip(audio, batch, strict=True):
                     if len(receipts_out) >= scheduled_total:
@@ -2009,13 +2159,13 @@ def generate(args: argparse.Namespace, work: Path, waketrain_bin: Path | None = 
             f"({len(confusable_phrases)} unique phrases x {voices_per_conf} distinct voices)"
         )
         synth_false_receipts = synth_negative_group(
-            confusable_phrases, voices_per_conf, neg_conf_count, false_dir, "conf", 101, 64,
+            confusable_phrases, voices_per_conf, neg_conf_count, false_dir, "conf", 101,
             require_all_phrases=True,
         )
         note(f"synthesizing {neg_cmd_count} same-voice everyday commands/phrases")
         cmd_repeats = max(1, math.ceil(neg_cmd_count / max(1, len(command_phrases))))
         synth_speech_receipts = synth_negative_group(
-            command_phrases, cmd_repeats, neg_cmd_count, speech_dir, "cmd", 202, 160,
+            command_phrases, cmd_repeats, neg_cmd_count, speech_dir, "cmd", 202,
             lead_samples=4000, tail_samples=16000,
         )
         note(
@@ -2028,11 +2178,13 @@ def generate(args: argparse.Namespace, work: Path, waketrain_bin: Path | None = 
         **identity,
         "device": args.device,
         "language": lang,
-        "qwen_tts_version": importlib.metadata.version("qwen-tts"),
+        "omnivoice_version": _pkg_version("omnivoice"),
+        "onnx_asr_version": None if args.no_asr_verify else _pkg_version("onnx-asr"),
         "torch_version": torch.__version__,
+        "tts_steps": tts_steps,
         "batch_size": args.batch_size,
         "asr_mode": "disabled" if args.no_asr_verify else "enabled",
-        "asr_model": None if args.no_asr_verify else args.asr_model,
+        "asr_model": resolved_asr_model,
         "asr_checked": asr_checked,
         "asr_accepted": len(pos_receipts) if asr_transcribe is not None else 0,
         "asr_unverified": 0 if asr_transcribe is not None else len(pos_receipts),
@@ -3141,13 +3293,25 @@ install_go() {{
 }}
 
 install_py() {{
-  local venv=/workspace/.venv-waketrain-v1
+  local venv=/workspace/.venv-waketrain-v2
   if [ ! -x "$venv/bin/python" ]; then
     python3 -m venv --system-site-packages "$venv" </dev/null
   fi
-  if ! "$venv/bin/python" -c "import qwen_tts, soundfile, faster_whisper" >/dev/null 2>&1 </dev/null; then
-    echo "bootstrap: installing Python packages (qwen-tts, soundfile, faster-whisper)"
-    "$venv/bin/python" -m pip install --timeout 30 --prefer-binary --no-cache-dir -q 'qwen-tts==0.1.1' 'soundfile>=0.12.1,<1' 'faster-whisper>=1.1.0,<2' </dev/null
+  if ! "$venv/bin/python" -c "import omnivoice, soundfile, onnx_asr" >/dev/null 2>&1 </dev/null; then
+    echo "bootstrap: installing Python packages (omnivoice, soundfile, onnx-asr[gpu,hub])"
+    local constraints
+    constraints="$(mktemp /tmp/capsulad-pip-constraints-XXXXXX.txt)"
+    "$venv/bin/python" -c "import importlib.metadata as m; print('torch==' + m.version('torch'))" > "$constraints" </dev/null || true
+    if ! "$venv/bin/python" -c "import torchaudio" >/dev/null 2>&1 </dev/null; then
+      local torch_base
+      torch_base="$("$venv/bin/python" -c "import importlib.metadata as m; print(m.version('torch').split('+')[0])" </dev/null)"
+      "$venv/bin/python" -m pip install --timeout 60 --prefer-binary --no-cache-dir -q -c "$constraints" \
+        "torchaudio==${{torch_base}}" --extra-index-url https://download.pytorch.org/whl/cu124 </dev/null
+    fi
+    "$venv/bin/python" -c "import importlib.metadata as m; print('torchaudio==' + m.version('torchaudio'))" >> "$constraints" </dev/null || true
+    "$venv/bin/python" -m pip install --timeout 60 --prefer-binary --no-cache-dir -q -c "$constraints" \
+      'omnivoice' 'soundfile>=0.12.1,<1' 'onnx-asr[gpu,hub]' </dev/null
+    rm -f "$constraints"
   fi
   # Optional Rust accelerator for fast multi-connection Hugging Face model downloads.
   "$venv/bin/python" -m pip install --timeout 20 --prefer-binary --no-cache-dir -q 'hf-transfer>=0.1.8,<1' >/dev/null 2>&1 </dev/null || true
@@ -3176,9 +3340,9 @@ else
 fi
 
 cd {shlex.quote(remote_src)}
-VENV=/workspace/.venv-waketrain-v1
+VENV=/workspace/.venv-waketrain-v2
 echo "bootstrap: running CUDA preflight"
-"$VENV/bin/python" -u -c "import torch, soundfile, qwen_tts, faster_whisper; assert torch.cuda.is_available(), 'CUDA unavailable on worker'; x = torch.ones((16, 16), device='cuda', dtype=torch.float16); assert float((x @ x).sum().item()) == 4096.0, 'CUDA kernel preflight failed'; torch.cuda.synchronize(); print('preflight OK:', torch.cuda.get_device_name(0), flush=True)" </dev/null
+"$VENV/bin/python" -u -c "import torch, soundfile, omnivoice, onnx_asr, onnxruntime as ort; (ort.preload_dlls() if hasattr(ort, 'preload_dlls') else None); assert torch.cuda.is_available(), 'CUDA unavailable on worker'; x = torch.ones((16, 16), device='cuda', dtype=torch.float16); assert float((x @ x).sum().item()) == 4096.0, 'CUDA kernel preflight failed'; torch.cuda.synchronize(); print('preflight OK:', torch.cuda.get_device_name(0), '(ort=' + ','.join(ort.get_available_providers()) + ')', flush=True)" </dev/null
 """
 
 
@@ -3191,7 +3355,7 @@ def _build_remote_worker_command(
 ) -> str:
     go_cache = f"/workspace/.tools/go{DEFAULT_GO_VERSION}"
     cmd = [
-        "/workspace/.venv-waketrain-v1/bin/python",
+        "/workspace/.venv-waketrain-v2/bin/python",
         "-u",
         "tools/train_synthetic_wakeword.py",
         "--local",
@@ -3201,10 +3365,11 @@ def _build_remote_worker_command(
         "--output", remote_result,
         "--dataset-cache", "/workspace/capsulad-datasets",
         "--tts-model", args.tts_model,
+        "--tts-steps", str(getattr(args, "tts_steps", DEFAULT_TTS_STEPS)),
         "--device", args.device,
         "--takes", str(args.takes),
         "--batch-size", str(args.batch_size),
-        "--confusable-voices", str(getattr(args, "confusable_voices", 3)),
+        "--confusable-voices", str(getattr(args, "confusable_voices", 4)),
         "--seed", str(args.seed),
         "--candidate-seeds", str(args.candidate_seeds),
         "--asr-model", args.asr_model,
@@ -3721,7 +3886,7 @@ def run_on_vast(args: argparse.Namespace) -> None:
                     job_deadline=job_deadline,
                 )
 
-            note("bootstrapping Go, ffmpeg, Qwen3-TTS, Whisper and CUDA preflight on worker")
+            note("bootstrapping Go, ffmpeg, OmniVoice, Parakeet ASR and CUDA preflight on worker")
             boot_script = _remote_bootstrap_script(remote_src).encode("utf-8")
             try:
                 if _STATUS_BAR.active:
@@ -4093,22 +4258,23 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--negatives", type=Path, help="optional local dataset manifest JSON (only with --local; auto-downloaded if omitted)")
     parser.add_argument("--dataset-cache", type=Path, help="cache directory for auto-downloaded datasets (only with --local)")
     parser.add_argument("--confusables", action="append", default=[], help="comma-separated confusable words/phrases or @file path")
-    parser.add_argument("--tts-model", default=DEFAULT_MODEL, help="Qwen3-TTS VoiceDesign Hub ID or local snapshot")
+    parser.add_argument("--tts-model", default=DEFAULT_MODEL, help="OmniVoice Hub ID or local snapshot (default: k2-fsa/OmniVoice)")
     parser.add_argument("--tts-revision", help="optional Hugging Face commit, branch or tag")
+    parser.add_argument("--tts-steps", type=int, default=DEFAULT_TTS_STEPS, help=f"OmniVoice diffusion steps (default: {DEFAULT_TTS_STEPS})")
     parser.add_argument("--device", default="cuda", choices=("cuda", "cpu"), help="synthesis device; fitting always uses CPU")
     parser.add_argument("--takes", type=int, default=96, help="number of verified positive utterances (default: 96)")
     parser.add_argument("--batch-size", type=int, default=6, help="TTS utterances per GPU batch (default: 6)")
     parser.add_argument("--confusable-voices", type=int, default=4, help="distinct TTS voices per confusable phrase (default: 4)")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--candidate-seeds", type=int, default=5, help="candidate seeds evaluated on tune before final test (default: 5)")
-    parser.add_argument("--asr-model", default=DEFAULT_ASR_MODEL, help="faster-whisper model for clip verification (default: small)")
-    parser.add_argument("--no-asr-verify", action="store_true", help="skip Whisper ASR verification of synthesized clips")
+    parser.add_argument("--asr-model", default=DEFAULT_ASR_MODEL, help=f"onnx-asr model for clip verification (default: {DEFAULT_ASR_MODEL}; falls back to {CJK_FALLBACK_ASR_MODEL} for zh/ja/ko)")
+    parser.add_argument("--no-asr-verify", action="store_true", help="skip ASR verification of synthesized clips")
     parser.add_argument("--no-synthetic-negatives", action="store_true", help="skip same-voice synthetic hard negatives and commands")
 
     vast_group = parser.add_argument_group("Vast.ai options (used when --local is not set)")
     vast_group.add_argument("--vast-api-key-file", type=Path, help="file containing Vast.ai API key (otherwise VAST_API_KEY, ~/.config/vastai/vast_api_key, or prompt)")
     vast_group.add_argument("--max-price", type=float, default=0.80, help="maximum GPU hourly price in USD (default: 0.80)")
-    vast_group.add_argument("--min-vram-gb", type=float, default=20.0, help="minimum GPU VRAM in GB (default: 20)")
+    vast_group.add_argument("--min-vram-gb", type=float, default=12.0, help="minimum GPU VRAM in GB (default: 12)")
     vast_group.add_argument("--disk-gb", type=int, default=40, help="instance disk size in GB (default: 40)")
     vast_group.add_argument("--max-runtime-minutes", type=float, default=90.0, help="hard deadline for Vast.ai job in minutes (default: 90)")
     vast_group.add_argument("--gpu", help="optional exact Vast.ai GPU name filter, e.g. RTX_4090")
@@ -4138,6 +4304,8 @@ def main(argv: list[str] | None = None) -> int:
         args.output = Path("wakeword-results") / f"{args.model_id}-{stamp}"
     if not 6 <= args.takes <= 1024 or not 1 <= args.batch_size <= 16 or not 0 <= args.seed < 2**64:
         parser.error("require 6–1024 takes, batch size 1–16 and an unsigned 64-bit seed")
+    if not 8 <= args.tts_steps <= 64:
+        parser.error("--tts-steps must be between 8 and 64")
     if not 1 <= args.confusable_voices <= 8:
         parser.error("--confusable-voices must be between 1 and 8")
     if not 1 <= args.candidate_seeds <= 10:

@@ -62,6 +62,54 @@ class SyntheticWakewordTest(unittest.TestCase):
         cjk_id = job.derive_model_id("你好")
         self.assertRegex(cjk_id, r"^word\.[a-f0-9]{10}$")
 
+        # OmniVoice voice design profiles & Parakeet ASR routing.
+        self.assertEqual(job.DEFAULT_MODEL, "k2-fsa/OmniVoice")
+        self.assertEqual(job.DEFAULT_ASR_MODEL, "nemo-parakeet-tdt-0.6b-v3")
+        self.assertEqual(len(set(job.VOICES)), len(job.VOICES))
+        ru_plan = job.voice_plan(len(job.VOICES), seed=1, language="ru")
+        self.assertEqual(len(set(ru_plan)), len(job.VOICES))
+        self.assertTrue(all("accent" not in p for p in ru_plan))
+        en_plan = job.voice_plan(5, seed=1, language="en")
+        self.assertTrue(all("accent" in p for p in en_plan))
+
+        self.assertEqual(
+            job._resolve_asr_model(argparse.Namespace(asr_model=job.DEFAULT_ASR_MODEL, language="ru")),
+            "nemo-parakeet-tdt-0.6b-v3",
+        )
+        self.assertEqual(
+            job._resolve_asr_model(argparse.Namespace(asr_model=job.DEFAULT_ASR_MODEL, language="ja")),
+            job.CJK_FALLBACK_ASR_MODEL,
+        )
+        self.assertEqual(
+            job._resolve_asr_model(argparse.Namespace(asr_model="custom-asr", language="ja")),
+            "custom-asr",
+        )
+        self.assertEqual(job._extract_asr_text("  Крыса  "), "Крыса")
+        self.assertEqual(job._extract_asr_text(argparse.Namespace(text="Маруся")), "Маруся")
+
+        boot = job._remote_bootstrap_script("/workspace/src")
+        self.assertIn("omnivoice", boot)
+        self.assertIn("onnx-asr[gpu,hub]", boot)
+        self.assertIn(".venv-waketrain-v2", boot)
+        self.assertNotIn("qwen-tts", boot)
+        self.assertNotIn("faster-whisper", boot)
+
+        remote_cmd = job._build_remote_worker_command(
+            argparse.Namespace(
+                word="Крыса", model_id="word.krysa", language="ru",
+                tts_model=job.DEFAULT_MODEL, tts_revision=None, tts_steps=24,
+                device="cuda", takes=96, batch_size=6, confusable_voices=4,
+                seed=1, candidate_seeds=5, asr_model=job.DEFAULT_ASR_MODEL,
+                no_asr_verify=False, no_synthetic_negatives=False,
+            ),
+            remote_src="/workspace/src",
+            remote_result="/workspace/res",
+        )
+        self.assertIn("/workspace/.venv-waketrain-v2/bin/python", remote_cmd)
+        self.assertIn("--tts-model k2-fsa/OmniVoice", remote_cmd)
+        self.assertIn("--tts-steps 24", remote_cmd)
+        self.assertIn("--asr-model nemo-parakeet-tdt-0.6b-v3", remote_cmd)
+
     def test_confusables_and_asr_matching(self):
         confs = job.generate_confusables("Командир", "ru", ["командировка", "Командир"])
         norm_confs = {job.normalize_transcript(c) for c in confs}
