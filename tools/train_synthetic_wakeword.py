@@ -2839,21 +2839,19 @@ def train(args: argparse.Namespace) -> None:
         work = Path(temp)
         result = work / "result"
         result.mkdir()
-        note("building native Capsulad tools, downloading GGUF models and preparing negative datasets in parallel")
+        note("building native Capsulad tools")
         command = ["go", "build", "-trimpath"]
         if sys.platform == "darwin":
             command.extend(("-ldflags", "-linkmode=external"))
+        run([*command, "-o", f"{work}/", "./cmd/wakeword-negatives", "./cmd/waketrain", "./cmd/wakeprobe"])
+        note("downloading GGUF models and preparing negative datasets in parallel")
         model_cache = (
             getattr(args, "model_cache", None)
             or (Path(args.dataset_cache).expanduser().resolve().parent / "capsulad-models" if getattr(args, "dataset_cache", None) else work / "model-cache")
         )
         model_cache = Path(model_cache).expanduser().resolve()
         asr_spec = None if args.no_asr_verify else _resolve_asr_model(args)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-            build_fut = pool.submit(
-                run,
-                [*command, "-o", f"{work}/", "./cmd/wakeword-negatives", "./cmd/waketrain", "./cmd/wakeprobe"],
-            )
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
             tts_fut = pool.submit(
                 _resolve_gguf_model,
                 args.tts_model,
@@ -2873,7 +2871,6 @@ def train(args: argparse.Namespace) -> None:
                 else None
             )
             manifest = resolve_negatives_manifest(args, work)
-            build_fut.result()
             tts_resolved = tts_fut.result()
             asr_resolved = (*asr_fut.result(), asr_spec) if asr_fut is not None and asr_spec is not None else None
         negatives, reserved = prepare_negatives(args, manifest, work, result, work / "wakeword-negatives")

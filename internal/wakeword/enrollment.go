@@ -1008,7 +1008,7 @@ func maxAuxPeak2(sigs []evalSignal) float64 {
 
 // addAuxTakeFailures attaches up to 10 failing CNEG stream IDs and consecutive
 // peak scores to a TrainingFailure so auxiliary gate refusals are actionable.
-func addAuxTakeFailures(failure *TrainingFailure, partition string, threshold float64, evals []evalSignal, streams []NegativeStream) {
+func addAuxTakeFailures(failure *TrainingFailure, partition string, threshold float64, evals []evalSignal, streams []*NegativeStream) {
 	const maxReported = 10
 	reported := 0
 	for i, ev := range evals {
@@ -1017,7 +1017,7 @@ func addAuxTakeFailures(failure *TrainingFailure, partition string, threshold fl
 		}
 		id := fmt.Sprintf("stream-%d", i+1)
 		kind := ""
-		if i < len(streams) {
+		if i < len(streams) && streams[i] != nil {
 			if streams[i].ID != "" {
 				id = streams[i].ID
 			}
