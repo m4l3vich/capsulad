@@ -550,7 +550,7 @@ In default (Vast.ai) mode the script:
    padded with a disjoint room noise floor (never reusing held-out `-ambient` files or digital zeros),
    validated through native `waketrain -inspect-word` (`ProcessCaptureS16` + `trimWord`), and
    verified with Parakeet TDT v3 ASR via `audiocpp_server` (skip explicitly with `--no-asr-verify`).
-5. Builds the warm `CNEG0002` corpus, runs multi-seed native `waketrain` (`--candidate-seeds 5`,
+5. Builds the warm `CNEG0002` corpus, runs multi-seed native `waketrain` (`--candidate-seeds 8`,
    selecting the best seed on `tune` + `auxiliary_tune` before evaluating `final_test` once),
    verifies the artifact with `wakeprobe`, downloads and validates `<model-id>.json`,
    `training-receipt.json` and `negatives.provenance.json.gz` atomically into `--output`, and

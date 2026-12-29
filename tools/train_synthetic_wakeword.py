@@ -4972,7 +4972,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--batch-size", type=int, default=6, help="progress reporting cadence in clips (default: 6)")
     parser.add_argument("--confusable-voices", type=int, default=4, help="distinct TTS voices per confusable phrase (default: 4)")
     parser.add_argument("--seed", type=int, default=1)
-    parser.add_argument("--candidate-seeds", type=int, default=5, help="candidate seeds evaluated on tune before final test (default: 5)")
+    parser.add_argument("--candidate-seeds", type=int, default=8, help="candidate seeds evaluated on tune before final test (default: 8)")
     parser.add_argument("--asr-model", default=DEFAULT_ASR_MODEL, help=f"audio.cpp ASR GGUF path, URL, or <repo>:<file> (default: {DEFAULT_ASR_MODEL}; falls back to {CJK_FALLBACK_ASR_MODEL} for zh/ja/ko)")
     parser.add_argument("--asr-family", help="optional audio.cpp ASR family override (default: inferred from --asr-model, e.g. parakeet_tdt)")
     parser.add_argument("--no-asr-verify", action="store_true", help="skip ASR verification of synthesized clips")
@@ -5015,8 +5015,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--tts-steps must be between 8 and 64")
     if not 1 <= args.confusable_voices <= 8:
         parser.error("--confusable-voices must be between 1 and 8")
-    if not 1 <= args.candidate_seeds <= 10:
-        parser.error("--candidate-seeds must be between 1 and 10")
+    if not 1 <= args.candidate_seeds <= 16:
+        parser.error("--candidate-seeds must be between 1 and 16")
     if (
         not math.isfinite(args.max_price)
         or not math.isfinite(args.min_vram_gb)

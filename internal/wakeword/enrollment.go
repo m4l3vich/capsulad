@@ -602,6 +602,7 @@ func Train(ctx context.Context, en Enrollment, opts TrainOptions) (*Classifier, 
 		tuneErr   error
 		tuneWords []evalSignal
 		tuneNegs  []evalSignal
+		tuneAux   []evalSignal
 		auxTune   gateMetrics
 		fatalErr  error
 	}
@@ -706,9 +707,14 @@ func Train(ctx context.Context, en Enrollment, opts TrainOptions) (*Classifier, 
 					tuneErr:   tuneErr,
 					tuneWords: tuneWordEvals,
 					tuneNegs:  tuneNegEvals,
+					tuneAux:   tuneAuxEvals,
 				}
 				if tuneErr == nil {
 					cand.auxTune = measurePolicy(nil, tuneAuxEvals, tuning.threshold)
+					if len(tuneAuxEvals) > 0 {
+						cand.tuning.auxMargin = probToLogit(tuning.threshold) - probToLogit(maxAuxPeak2(tuneAuxEvals))
+						cand.tuning.hasAuxMargin = true
+					}
 				}
 				results[c] = cand
 				progress("calibrate", float64(calibrateDone.Add(1))/float64(candidates))
@@ -758,7 +764,12 @@ func Train(ctx context.Context, en Enrollment, opts TrainOptions) (*Classifier, 
 			chosen.auxTune.FalseActivations, chosen.tuning.threshold))
 		failed.split(metricsToSplit(SplitTune, chosen.tuning.chosen))
 		failed.split(metricsToSplit(SplitAuxTune, chosen.auxTune))
-		return nil, failed.err()
+		err := failed.err()
+		var failure *TrainingFailure
+		if errors.As(err, &failure) {
+			addAuxTakeFailures(failure, "aux_tune", chosen.tuning.threshold, chosen.tuneAux, neg.StreamsForSplit("tune"))
+		}
+		return nil, err
 	}
 	clf := chosen.clf
 	fitLosses := chosen.losses
@@ -792,6 +803,7 @@ func Train(ctx context.Context, en Enrollment, opts TrainOptions) (*Classifier, 
 			addGateTakeFailures(failure, CauseFinalGateFailed, threshold,
 				testWordEvals, wordSplit.Test, testNegEvals, roomSplit.Test, speechSplit.Test, falseSplit.Test,
 				"the final test did not detect this recording at the installed threshold", "this recording false-fired on the final test")
+			addAuxTakeFailures(failure, "aux_final_test", threshold, testAuxEvals, neg.StreamsForSplit("test"))
 		}
 		return nil, err
 	}
@@ -982,6 +994,50 @@ func peakConsecutiveScore(scores []float64) float64 {
 		}
 	}
 	return best
+}
+
+func maxAuxPeak2(sigs []evalSignal) float64 {
+	best := 0.0
+	for _, sig := range sigs {
+		if p := peakConsecutiveScore(sig.scores); p > best {
+			best = p
+		}
+	}
+	return best
+}
+
+// addAuxTakeFailures attaches up to 10 failing CNEG stream IDs and consecutive
+// peak scores to a TrainingFailure so auxiliary gate refusals are actionable.
+func addAuxTakeFailures(failure *TrainingFailure, partition string, threshold float64, evals []evalSignal, streams []NegativeStream) {
+	const maxReported = 10
+	reported := 0
+	for i, ev := range evals {
+		if evaluatePolicy(ev, threshold).falseActivations == 0 {
+			continue
+		}
+		id := fmt.Sprintf("stream-%d", i+1)
+		kind := ""
+		if i < len(streams) {
+			if streams[i].ID != "" {
+				id = streams[i].ID
+			}
+			kind = streams[i].Kind
+		}
+		label := id
+		if kind != "" {
+			label = fmt.Sprintf("%s [%s]", id, kind)
+		}
+		failure.Takes = append(failure.Takes, FailingTake{
+			Partition: partition,
+			Index:     i + 1,
+			Cause:     CauseAuxiliaryGateFailed,
+			Detail:    fmt.Sprintf("CNEG stream %s false-fired (peak2=%.3f)", label, peakConsecutiveScore(ev.scores)),
+		})
+		reported++
+		if reported >= maxReported {
+			break
+		}
+	}
 }
 
 func (o TrainOptions) withDefaults() TrainOptions {
@@ -1597,22 +1653,36 @@ func finalGateError(test, auxTune, auxTest gateMetrics, threshold float64) error
 type calibration struct {
 	threshold     float64
 	feasibleWidth float64
+	auxMargin     float64 // logit(threshold) - logit(max aux_tune consecutive-pair score)
+	hasAuxMargin  bool
 	chosen        gateMetrics
 	best          gateMetrics
 	bestAt        float64
 }
 
+func (c calibration) effectiveMargin() float64 {
+	if c.hasAuxMargin && c.auxMargin < c.feasibleWidth {
+		return c.auxMargin
+	}
+	return c.feasibleWidth
+}
+
 // betterTuneCandidate ranks passing tune-split candidates strictly on
 // tune-stage metrics (never touching final_test): fewer auxiliary CNEG tune
 // false activations first (so a seed passing the aux-tune veto beats one that
-// would be vetoed), then higher local tune recall, then wider feasible
-// threshold interval (stronger margin), then higher threshold.
+// would be vetoed), then higher local tune recall, then wider bottleneck
+// logit margin across both local tune and CNEG aux_tune, then wider local
+// feasible interval, then higher threshold.
 func betterTuneCandidate(a calibration, auxA gateMetrics, b calibration, auxB gateMetrics) bool {
 	if auxA.FalseActivations != auxB.FalseActivations {
 		return auxA.FalseActivations < auxB.FalseActivations
 	}
 	if a.chosen.Detected != b.chosen.Detected {
 		return a.chosen.Detected > b.chosen.Detected
+	}
+	effA, effB := a.effectiveMargin(), b.effectiveMargin()
+	if math.Abs(effA-effB) > 1e-9 {
+		return effA > effB
 	}
 	if math.Abs(a.feasibleWidth-b.feasibleWidth) > 1e-9 {
 		return a.feasibleWidth > b.feasibleWidth

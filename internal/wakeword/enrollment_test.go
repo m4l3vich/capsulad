@@ -293,6 +293,11 @@ func TestCalibrateThreshold(t *testing.T) {
 	if !betterTuneCandidate(d, cleanAux, c, cleanAux) || betterTuneCandidate(c, cleanAux, d, cleanAux) {
 		t.Fatal("higher threshold did not break margin tie")
 	}
+	narrowAux := calibration{chosen: gateMetrics{WordRecordings: 4, Detected: 4}, feasibleWidth: 2.0, auxMargin: 0.05, hasAuxMargin: true, threshold: 0.87}
+	wideAux := calibration{chosen: gateMetrics{WordRecordings: 4, Detected: 4}, feasibleWidth: 1.5, auxMargin: 1.8, hasAuxMargin: true, threshold: 0.86}
+	if !betterTuneCandidate(wideAux, cleanAux, narrowAux, cleanAux) || betterTuneCandidate(narrowAux, cleanAux, wideAux, cleanAux) {
+		t.Fatal("wider bottleneck aux_tune margin did not beat razor-thin aux_tune margin")
+	}
 
 	loud := evalSignal{scores: []float64{0.9, 0.9, 0.9, 0.9}, wordStart: -1}
 	weak := evalSignal{
