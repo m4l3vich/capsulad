@@ -665,18 +665,23 @@ func accumulateGradientWithSmooth(m *Classifier, ex TrainingExample, weight, smo
 			}
 		}
 	}
-	// Back through the flattening into each projected time step.
+	// Back through the flattening into each projected time step using contiguous
+	// row-major reads of W2, skipping dead hidden units once per unit.
+	clear(s.dProj[:])
+	for j := range HiddenWidth {
+		dh := s.dHidden[j]
+		if dh == 0 {
+			continue
+		}
+		row := m.W2[j*projectionInputs : (j+1)*projectionInputs]
+		for k := range projectionInputs {
+			s.dProj[k] += float64(row[k]) * dh
+		}
+	}
 	for k := range projectionInputs {
-		var dp float64
-		for j := range HiddenWidth {
-			if s.dHidden[j] != 0 {
-				dp += float64(m.W2[j*projectionInputs+k]) * s.dHidden[j]
-			}
-		}
 		if s.proj[k] <= 0 {
-			dp = 0
+			s.dProj[k] = 0
 		}
-		s.dProj[k] = dp
 	}
 	for t := range ContextFrames {
 		base := t * EmbeddingDim
@@ -793,11 +798,11 @@ func checkFitRegularization(opts FitOptions) error {
 }
 
 // augmentEmbeddingWindow applies per-example embedding-space regularization
-// (channel scaling, Gaussian jitter, and occasional single-frame time masking)
-// into dst so training allocates nothing per example.
+// (channel scaling, zero-mean variance-matched jitter, and occasional
+// single-frame time masking) into dst so training allocates nothing per example.
 func augmentEmbeddingWindow(src, dst []float32, scales *[EmbeddingDim]float64, rng *rand.Rand, opts FitOptions) []float32 {
 	jitter := opts.ChannelScaleJitter
-	noise := opts.FeatureNoise
+	noiseScale := opts.FeatureNoise * math.Sqrt(3)
 	if jitter > 0 {
 		for i := range EmbeddingDim {
 			scales[i] = 1 + (rng.Float64()*2-1)*jitter
@@ -818,8 +823,8 @@ func augmentEmbeddingWindow(src, dst []float32, scales *[EmbeddingDim]float64, r
 			if jitter > 0 {
 				v *= scales[i]
 			}
-			if noise > 0 {
-				v += rng.NormFloat64() * noise
+			if noiseScale > 0 {
+				v += (rng.Float64()*2 - 1) * noiseScale
 			}
 			dst[base+i] = float32(v)
 		}

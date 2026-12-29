@@ -78,7 +78,7 @@ const (
 	minHardNegativesPerEpoch   = 1000
 
 	maxLocalNegativeRepeat = 1024
-	embedWorkerCap         = 4
+	embedWorkerCap         = 8
 
 	// Activation policy the daemon runs: 80 ms embeddings, two consecutive
 	// windows above threshold, then a 2.9 s cooldown.
@@ -595,97 +595,149 @@ func Train(ctx context.Context, en Enrollment, opts TrainOptions) (*Classifier, 
 	hardPerEpoch := max(len(positives), minHardNegativesPerEpoch)
 
 	type seedCandidate struct {
-		seed         uint64
-		clf          *Classifier
-		losses       []float64
-		tuning       calibration
-		tuneErr      error
-		tuneWords    []evalSignal
-		tuneNegs     []evalSignal
-		auxTune      gateMetrics
+		seed      uint64
+		clf       *Classifier
+		losses    []float64
+		tuning    calibration
+		tuneErr   error
+		tuneWords []evalSignal
+		tuneNegs  []evalSignal
+		auxTune   gateMetrics
+		fatalErr  error
 	}
+	results := make([]seedCandidate, candidates)
+	seedCtx, cancelSeeds := context.WithCancel(ctx)
+	defer cancelSeeds()
+	seedWorkers := min(candidates, max(1, runtime.GOMAXPROCS(0)))
+	var trainEpochsDone atomic.Int64
+	var calibrateDone atomic.Int64
+	var calibrateStarted atomic.Bool
+	totalTrainEpochs := float64(candidates * trainingEpochs)
+
+	seedJobs := make(chan int, candidates)
+	for c := range candidates {
+		seedJobs <- c
+	}
+	close(seedJobs)
+
+	var seedWG sync.WaitGroup
+	for range seedWorkers {
+		seedWG.Add(1)
+		go func() {
+			defer seedWG.Done()
+			for c := range seedJobs {
+				if seedCtx.Err() != nil {
+					return
+				}
+				candSeed := opts.Seed + uint64(c)
+				candClf := NewClassifier(opts.ID, opts.Display, opts.Language, candSeed)
+				candLosses := make([]float64, 0, trainingEpochs)
+				fitErr := FitClassifier(seedCtx, candClf, positives, negatives, FitOptions{
+					Seed:                    candSeed,
+					Epochs:                  trainingEpochs,
+					BatchSize:               trainingBatchSize,
+					LearningRate:            trainingLearningRate,
+					RandomNegativesPerEpoch: randomPerEpoch,
+					HardNegativesPerEpoch:   hardPerEpoch,
+					NegativePool:            poolShape,
+					PositiveWeight:          trainingPositiveWeight,
+					WeightDecay:             trainingWeightDecay,
+					LabelSmoothing:          trainingLabelSmoothing,
+					CosineDecay:             true,
+					GradClip:                trainingGradClip,
+					EMADecay:                trainingEMADecay,
+					FeatureNoise:            trainingFeatureNoise,
+					ChannelScaleJitter:      trainingChannelJitter,
+					TimeMaskProb:            trainingTimeMaskProb,
+					HardBatchFrac:           trainingHardBatchFrac,
+					HardBatchBoost:          trainingHardBatchBoost,
+					Progress: func(_ int, loss float64) {
+						if math.IsNaN(loss) || math.IsInf(loss, 0) {
+							loss = -1
+						}
+						candLosses = append(candLosses, loss)
+						progress("train", float64(trainEpochsDone.Add(1))/totalTrainEpochs)
+					},
+				})
+				if fitErr != nil {
+					if ctx.Err() != nil {
+						results[c].fatalErr = fitErr
+					} else if seedCtx.Err() == nil {
+						results[c].fatalErr = &TrainingFailure{Causes: []FailureCause{CauseFitFailed},
+							Detail: fmt.Sprintf("fitting the classifier failed: %v", fitErr)}
+					}
+					cancelSeeds()
+					return
+				}
+
+				// Evaluate candidate on tune split only; final_test stays untouched.
+				if calibrateStarted.CompareAndSwap(false, true) {
+					progress("calibrate", 0)
+				}
+				tuneWordEvals, err := evalFromEmbedded(seedCtx, candClf, embedded[tuneWordStart:tuneWordStart+tuneWordCount], false)
+				if err != nil {
+					if ctx.Err() != nil || seedCtx.Err() == nil {
+						results[c].fatalErr = heldoutWordFailure(err, embedded[tuneWordStart:tuneWordStart+tuneWordCount], wordSplit.Tune)
+					}
+					cancelSeeds()
+					return
+				}
+				tuneNegEvals, tuneAuxEvals, err := evalNegativeSignals(seedCtx, candClf, neg, "tune", embedded[tuneNegStart:tuneNegStart+tuneNegCount])
+				if err != nil {
+					if ctx.Err() != nil || seedCtx.Err() == nil {
+						results[c].fatalErr = evalFailure(err)
+					}
+					cancelSeeds()
+					return
+				}
+				if countScoreWindows(tuneNegEvals) == 0 {
+					results[c].fatalErr = failureWithTakes(CauseInsufficientHeldout,
+						fmt.Sprintf("held-out tune room/speech takes are too short for a %d-embedding window; record longer independent takes", ContextFrames),
+						shortNegativeTakes(embedded[tuneNegStart:tuneNegStart+tuneNegCount], roomSplit.Tune, speechSplit.Tune, falseSplit.Tune))
+					cancelSeeds()
+					return
+				}
+				tuning, tuneErr := calibrateThreshold(tuneWordEvals, tuneNegEvals)
+				cand := seedCandidate{
+					seed:      candSeed,
+					clf:       candClf,
+					losses:    candLosses,
+					tuning:    tuning,
+					tuneErr:   tuneErr,
+					tuneWords: tuneWordEvals,
+					tuneNegs:  tuneNegEvals,
+				}
+				if tuneErr == nil {
+					cand.auxTune = measurePolicy(nil, tuneAuxEvals, tuning.threshold)
+				}
+				results[c] = cand
+				progress("calibrate", float64(calibrateDone.Add(1))/float64(candidates))
+			}
+		}()
+	}
+	seedWG.Wait()
+
 	var chosen *seedCandidate
 	var firstTuneFailure *seedCandidate
 	for c := range candidates {
-		candSeed := opts.Seed + uint64(c)
-		candClf := NewClassifier(opts.ID, opts.Display, opts.Language, candSeed)
-		candLosses := make([]float64, 0, trainingEpochs)
-		candIndex := c
-		fitErr := FitClassifier(ctx, candClf, positives, negatives, FitOptions{
-			Seed:                    candSeed,
-			Epochs:                  trainingEpochs,
-			BatchSize:               trainingBatchSize,
-			LearningRate:            trainingLearningRate,
-			RandomNegativesPerEpoch: randomPerEpoch,
-			HardNegativesPerEpoch:   hardPerEpoch,
-			NegativePool:            poolShape,
-			PositiveWeight:          trainingPositiveWeight,
-			WeightDecay:             trainingWeightDecay,
-			LabelSmoothing:          trainingLabelSmoothing,
-			CosineDecay:             true,
-			GradClip:                trainingGradClip,
-			EMADecay:                trainingEMADecay,
-			FeatureNoise:            trainingFeatureNoise,
-			ChannelScaleJitter:      trainingChannelJitter,
-			TimeMaskProb:            trainingTimeMaskProb,
-			HardBatchFrac:           trainingHardBatchFrac,
-			HardBatchBoost:          trainingHardBatchBoost,
-			Progress: func(epoch int, loss float64) {
-				if math.IsNaN(loss) || math.IsInf(loss, 0) {
-					loss = -1
-				}
-				progressMu.Lock()
-				candLosses = append(candLosses, loss)
-				progressMu.Unlock()
-				progress("train", (float64(candIndex)+float64(epoch)/float64(trainingEpochs))/float64(candidates))
-			},
-		})
-		if fitErr != nil {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return nil, fitErr
-			}
-			return nil, &TrainingFailure{Causes: []FailureCause{CauseFitFailed},
-				Detail: fmt.Sprintf("fitting the classifier failed: %v", fitErr)}
+		if results[c].fatalErr != nil {
+			return nil, results[c].fatalErr
 		}
-
-		// Evaluate candidate on tune split only; final_test stays untouched.
-		if c == 0 {
-			progress("calibrate", 0)
-		}
-		tuneWordEvals, err := evalFromEmbedded(ctx, candClf, embedded[tuneWordStart:tuneWordStart+tuneWordCount], false)
-		if err != nil {
-			return nil, heldoutWordFailure(err, embedded[tuneWordStart:tuneWordStart+tuneWordCount], wordSplit.Tune)
-		}
-		tuneNegEvals, tuneAuxEvals, err := evalNegativeSignals(ctx, candClf, neg, "tune", embedded[tuneNegStart:tuneNegStart+tuneNegCount])
-		if err != nil {
-			return nil, evalFailure(err)
-		}
-		if countScoreWindows(tuneNegEvals) == 0 {
-			return nil, failureWithTakes(CauseInsufficientHeldout,
-				fmt.Sprintf("held-out tune room/speech takes are too short for a %d-embedding window; record longer independent takes", ContextFrames),
-				shortNegativeTakes(embedded[tuneNegStart:tuneNegStart+tuneNegCount], roomSplit.Tune, speechSplit.Tune, falseSplit.Tune))
-		}
-		tuning, tuneErr := calibrateThreshold(tuneWordEvals, tuneNegEvals)
-		cand := &seedCandidate{
-			seed:      candSeed,
-			clf:       candClf,
-			losses:    candLosses,
-			tuning:    tuning,
-			tuneErr:   tuneErr,
-			tuneWords: tuneWordEvals,
-			tuneNegs:  tuneNegEvals,
-		}
-		if tuneErr != nil {
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("wakeword training cancelled: %w", err)
+	}
+	for c := range candidates {
+		cand := &results[c]
+		if cand.tuneErr != nil {
 			if firstTuneFailure == nil || betterGateFailure(cand.tuning.best, firstTuneFailure.tuning.best) {
 				firstTuneFailure = cand
 			}
 		} else {
-			cand.auxTune = measurePolicy(nil, tuneAuxEvals, tuning.threshold)
 			if chosen == nil || betterTuneCandidate(cand.tuning, cand.auxTune, chosen.tuning, chosen.auxTune) {
 				chosen = cand
 			}
 		}
-		progress("calibrate", float64(c+1)/float64(candidates))
 	}
 	if chosen == nil {
 		var failure *TrainingFailure

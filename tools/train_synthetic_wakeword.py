@@ -2956,14 +2956,14 @@ def run_on_vast(args: argparse.Namespace) -> None:
     created_by_us = instance_id is None
     rented_dph = 0.0
     start_time = time.monotonic()
-    max_runtime_s = max(300.0, float(getattr(args, "max_runtime_minutes", 60.0)) * 60.0)
+    max_runtime_s = max(300.0, float(getattr(args, "max_runtime_minutes", 90.0)) * 60.0)
     job_deadline = start_time + max_runtime_s
 
     def remaining_s(cap: float) -> float:
         rem = job_deadline - time.monotonic()
         if rem <= 5.0:
             raise VastError(
-                f"exceeded --max-runtime-minutes ({getattr(args, 'max_runtime_minutes', 60)})"
+                f"exceeded --max-runtime-minutes ({getattr(args, 'max_runtime_minutes', 90)})"
             )
         return min(cap, rem)
 
@@ -3419,7 +3419,7 @@ def main(argv: list[str] | None = None) -> int:
     vast_group.add_argument("--max-price", type=float, default=0.80, help="maximum GPU hourly price in USD (default: 0.80)")
     vast_group.add_argument("--min-vram-gb", type=float, default=20.0, help="minimum GPU VRAM in GB (default: 20)")
     vast_group.add_argument("--disk-gb", type=int, default=40, help="instance disk size in GB (default: 40)")
-    vast_group.add_argument("--max-runtime-minutes", type=float, default=60.0, help="hard deadline for Vast.ai job in minutes (default: 60)")
+    vast_group.add_argument("--max-runtime-minutes", type=float, default=90.0, help="hard deadline for Vast.ai job in minutes (default: 90)")
     vast_group.add_argument("--gpu", help="optional exact Vast.ai GPU name filter, e.g. RTX_4090")
     vast_group.add_argument("--vast-image", default=DEFAULT_VAST_IMAGE, help=f"Docker image on Vast.ai (default: {DEFAULT_VAST_IMAGE})")
     vast_group.add_argument("--instance-id", type=int, help="reuse an existing running Vast.ai instance ID (never auto-destroyed)")
