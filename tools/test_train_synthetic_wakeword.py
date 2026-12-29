@@ -466,6 +466,15 @@ class SyntheticWakewordTest(unittest.TestCase):
             with self.assertRaisesRegex(job.corpus.CorpusError, "duplicates decoded PCM"):
                 job.corpus.build_resolved_manifest(dup_manifest, sources, streams, root / "dedup-work", "ffmpeg", True)
 
+            # Fast header-based probe_duration must read WAV and FLAC headers without spawning ffprobe.
+            self.assertAlmostEqual(fetcher.probe_duration(train_wav, "/nonexistent/ffprobe"), 2.0, places=3)
+            flac_path = root / "sample.flac"
+            # Minimal valid 42-byte FLAC STREAMINFO header: 16000 Hz, 1 ch, 16-bit, 40000 samples (2.5 s).
+            packed_sr_ns = (16000 << 44) | (0 << 41) | (15 << 36) | 40000
+            streaminfo = b"\x00" * 10 + struct.pack(">Q", packed_sr_ns) + b"\x00" * 16
+            flac_path.write_bytes(b"fLaC" + bytes([0x80, 0x00, 0x00, 34]) + streaminfo)
+            self.assertAlmostEqual(fetcher.probe_duration(flac_path, "/nonexistent/ffprobe"), 2.5, places=3)
+
     def test_parallel_download_many_runs_concurrently(self):
         in_flight = 0
         max_in_flight = 0
@@ -474,12 +483,15 @@ class SyntheticWakewordTest(unittest.TestCase):
 
         delete_attempts = {"996": 0, "997": 0, "998": 0, "999": 0}
 
+        ranged_payload = bytes((i * 31) & 0xFF for i in range(65536))
+        range_requests = 0
+
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, format, *args):
                 return
 
             def do_GET(self):
-                nonlocal in_flight, max_in_flight
+                nonlocal in_flight, max_in_flight, range_requests
                 with lock:
                     in_flight += 1
                     max_in_flight = max(max_in_flight, in_flight)
@@ -489,6 +501,37 @@ class SyntheticWakewordTest(unittest.TestCase):
                         self.send_header("Content-Length", "100")
                         self.end_headers()
                         self.wfile.write(b"short")
+                        return
+                    if self.path == "/slow":
+                        self.send_response(200)
+                        self.send_header("Content-Length", "4096")
+                        self.end_headers()
+                        for _ in range(32):
+                            try:
+                                self.wfile.write(b"x" * 128)
+                                self.wfile.flush()
+                            except OSError:
+                                return
+                            time.sleep(0.03)
+                        return
+                    if self.path == "/ranged":
+                        rng_hdr = self.headers.get("Range")
+                        if rng_hdr and rng_hdr.startswith("bytes="):
+                            with lock:
+                                range_requests += 1
+                            lo_s, hi_s = rng_hdr[6:].split("-", 1)
+                            lo, hi = int(lo_s), int(hi_s)
+                            part = ranged_payload[lo : hi + 1]
+                            self.send_response(206)
+                            self.send_header("Content-Range", f"bytes {lo}-{hi}/{len(ranged_payload)}")
+                            self.send_header("Content-Length", str(len(part)))
+                            self.end_headers()
+                            self.wfile.write(part)
+                            return
+                        self.send_response(200)
+                        self.send_header("Content-Length", str(len(ranged_payload)))
+                        self.end_headers()
+                        self.wfile.write(ranged_payload)
                         return
                     if self.path.startswith("/barrier/"):
                         barrier.wait()
@@ -517,6 +560,39 @@ class SyntheticWakewordTest(unittest.TestCase):
                 with self.assertRaises(IOError):
                     fetcher.download(f"{base}/truncated", trunc_dest, force=True, retries=1)
                 self.assertFalse(trunc_dest.exists())
+
+                # Multi-connection ranged download must reassemble bytes identically.
+                orig_min = fetcher.RANGED_DOWNLOAD_MIN_BYTES
+                fetcher.RANGED_DOWNLOAD_MIN_BYTES = 1024
+                try:
+                    ranged_dest = root / "ranged.bin"
+                    fetcher.download(f"{base}/ranged", ranged_dest, force=True, connections=4)
+                    self.assertEqual(ranged_dest.read_bytes(), ranged_payload)
+                    self.assertGreaterEqual(range_requests, 5)  # 1 probe + 4 ranges
+
+                    # Slow primary mirror must abort quickly and fail over to the fast mirror.
+                    mirror_dest = root / "mirror.bin"
+                    fetcher.download_with_mirrors(
+                        [f"{base}/slow", f"{base}/ranged"],
+                        mirror_dest,
+                        force=True,
+                        connections=4,
+                        min_speed_bps=256 * 1024,
+                        min_speed_grace_s=0.10,
+                    )
+                    self.assertEqual(mirror_dest.read_bytes(), ranged_payload)
+                finally:
+                    fetcher.RANGED_DOWNLOAD_MIN_BYTES = orig_min
+
+                # Generated remote bootstrap script must be valid bash syntax.
+                if shutil.which("bash"):
+                    chk = subprocess.run(
+                        ["bash", "-n"],
+                        input=job._remote_bootstrap_script("/workspace/runs/test/src"),
+                        text=True,
+                        capture_output=True,
+                    )
+                    self.assertEqual(chk.returncode, 0, chk.stderr)
         finally:
             server.shutdown()
             server.server_close()

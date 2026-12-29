@@ -16,6 +16,7 @@ Use ``--local`` to execute the training worker directly on the current machine.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import getpass
 import gzip
 import hashlib
@@ -1120,6 +1121,12 @@ def generate(args: argparse.Namespace, work: Path, waketrain_bin: Path | None = 
     import numpy as np
     import soundfile as sf
     import torch
+    if "HF_HUB_ENABLE_HF_TRANSFER" not in os.environ:
+        try:
+            import hf_transfer  # noqa: F401
+            os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+        except ImportError:
+            pass
     from huggingface_hub import snapshot_download
     from qwen_tts import Qwen3TTSModel
 
@@ -1538,12 +1545,17 @@ def train(args: argparse.Namespace) -> None:
         work = Path(temp)
         result = work / "result"
         result.mkdir()
-        note("building native Capsulad tools")
+        note("building native Capsulad tools and preparing negative datasets in parallel")
         command = ["go", "build", "-trimpath"]
         if sys.platform == "darwin":
             command.extend(("-ldflags", "-linkmode=external"))
-        run([*command, "-o", f"{work}/", "./cmd/wakeword-negatives", "./cmd/waketrain", "./cmd/wakeprobe"])
-        manifest = resolve_negatives_manifest(args, work)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            build_fut = pool.submit(
+                run,
+                [*command, "-o", f"{work}/", "./cmd/wakeword-negatives", "./cmd/waketrain", "./cmd/wakeprobe"],
+            )
+            manifest = resolve_negatives_manifest(args, work)
+            build_fut.result()
         negatives, reserved = prepare_negatives(args, manifest, work, result, work / "wakeword-negatives")
         synthesis = generate(args, work, waketrain_bin=work / "waketrain")
         note("training and evaluating the Capsulad classifier")
@@ -2492,38 +2504,78 @@ if [ "${{avail_kb:-0}}" -lt 10485760 ]; then
   exit 1
 fi
 
-if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1 || ! command -v sox >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1 || ! python3 -m venv --help >/dev/null 2>&1; then
-  apt-get -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 update -qq
-  apt-get -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 install -y -qq --no-install-recommends ffmpeg sox curl ca-certificates python3-venv
-fi
+install_apt() {{
+  local pkgs=()
+  command -v ffmpeg >/dev/null 2>&1 || pkgs+=(ffmpeg)
+  command -v ffprobe >/dev/null 2>&1 || pkgs+=(ffmpeg)
+  command -v sox >/dev/null 2>&1 || pkgs+=(sox)
+  command -v curl >/dev/null 2>&1 || pkgs+=(curl ca-certificates)
+  python3 -m venv --help >/dev/null 2>&1 || pkgs+=(python3-venv)
+  if [ "${{#pkgs[@]}}" -gt 0 ]; then
+    apt-get -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 update -qq
+    apt-get -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 install -y -qq --no-install-recommends "${{pkgs[@]}}"
+  fi
+}}
 
-if ! command -v go >/dev/null 2>&1 || ! go version | grep -qE 'go1\\.(2[2-9]|[3-9][0-9])'; then
+install_go() {{
+  if command -v go >/dev/null 2>&1 && go version | grep -qE 'go1\\.(2[2-9]|[3-9][0-9])'; then
+    return 0
+  fi
+  local arch goarch tmp_go
   arch="$(uname -m)"
   case "$arch" in
     x86_64) goarch=amd64 ;;
     aarch64|arm64) goarch=arm64 ;;
-    *) echo "unsupported arch: $arch" >&2; exit 1 ;;
+    *) echo "unsupported arch: $arch" >&2; return 1 ;;
   esac
   mkdir -p /workspace/.tools
   tmp_go="$(mktemp -d /workspace/.tools/.go-install-XXXXXX)"
-  trap 'rm -rf "$tmp_go"' EXIT
-  curl -fsSL --connect-timeout 15 --max-time 180 "https://dl.google.com/go/go{DEFAULT_GO_VERSION}.linux-${{goarch}}.tar.gz" -o "$tmp_go/go.tar.gz"
-  tar -C "$tmp_go" -xzf "$tmp_go/go.tar.gz"
+  if ! curl -fsSL --connect-timeout 15 --max-time 180 "https://dl.google.com/go/go{DEFAULT_GO_VERSION}.linux-${{goarch}}.tar.gz" | tar -C "$tmp_go" -xzf -; then
+    rm -rf "$tmp_go"
+    return 1
+  fi
   "$tmp_go/go/bin/go" version >/dev/null
   if [ ! -x "{go_cache}/bin/go" ]; then
     mv "$tmp_go/go" "{go_cache}" || true
   fi
   rm -rf "$tmp_go"
-  trap - EXIT
+}}
+
+install_py() {{
+  local venv=/workspace/.venv-waketrain-v1
+  if [ ! -x "$venv/bin/python" ]; then
+    python3 -m venv --system-site-packages "$venv"
+  fi
+  if ! "$venv/bin/python" -c "import qwen_tts, soundfile, faster_whisper" >/dev/null 2>&1; then
+    "$venv/bin/python" -m pip install --timeout 30 --prefer-binary --no-cache-dir -q 'qwen-tts==0.1.1' 'soundfile>=0.12.1,<1' 'faster-whisper>=1.1.0,<2'
+  fi
+  # Optional Rust accelerator for fast multi-connection Hugging Face model downloads.
+  "$venv/bin/python" -m pip install --timeout 20 --prefer-binary --no-cache-dir -q 'hf-transfer>=0.1.8,<1' >/dev/null 2>&1 || true
+}}
+
+# Run independent bootstrap steps concurrently whenever curl and venv are already present.
+if command -v curl >/dev/null 2>&1 && python3 -m venv --help >/dev/null 2>&1; then
+  install_apt &
+  pid_apt=$!
+  install_go &
+  pid_go=$!
+  install_py &
+  pid_py=$!
+  wait "$pid_apt"
+  wait "$pid_go"
+  wait "$pid_py"
+else
+  install_apt
+  install_go &
+  pid_go=$!
+  install_py &
+  pid_py=$!
+  wait "$pid_go"
+  wait "$pid_py"
 fi
 
 cd {shlex.quote(remote_src)}
 VENV=/workspace/.venv-waketrain-v1
-if [ ! -x "$VENV/bin/python" ]; then
-  python3 -m venv --system-site-packages "$VENV"
-fi
-"$VENV/bin/python" -m pip install --timeout 30 -q --upgrade pip
-"$VENV/bin/python" -m pip install --timeout 30 -q 'qwen-tts==0.1.1' 'soundfile>=0.12.1,<1' 'faster-whisper>=1.1.0,<2'
 "$VENV/bin/python" -c "import torch, soundfile, qwen_tts, faster_whisper; assert torch.cuda.is_available(), 'CUDA unavailable on worker'; print('preflight OK:', torch.cuda.get_device_name(0))"
 """
 

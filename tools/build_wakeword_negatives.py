@@ -62,6 +62,7 @@ prebuilt --exporter binary).
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import gzip
 import hashlib
 import json
@@ -389,17 +390,50 @@ def build_resolved_manifest(
 ) -> tuple[dict, list[dict], list[dict]]:
     audio_dir = work / "audio"
     audio_dir.mkdir(parents=True, exist_ok=True)
-    resolved_streams: list[dict] = []
-    receipts: list[dict] = []
-    skipped: list[dict] = []
-    seen_hashes: dict[str, str] = {}
-    seen_pcm_hashes: dict[str, str] = {}
-    for index, stream in enumerate(streams):
+
+    def _prepare_stream(item: tuple[int, dict]) -> dict:
+        index, stream = item
         src: Path = stream["resolved_input"]
         source_hash = sha256_file(src)
         dst = audio_dir / f"{index:04d}-{safe_stem(stream['id'])}.wav"
         samples = convert_one(src, dst, ffmpeg, copy_only)
         frames = expected_frames(samples)
+        pcm_hash = ""
+        converted_hash = ""
+        if 0 < frames <= MAX_NEGATIVES_FRAMES:
+            pcm_hash = pcm_sha256_wav(dst)
+            converted_hash = sha256_file(dst)
+        return {
+            "index": index,
+            "stream": stream,
+            "src": src,
+            "dst": dst,
+            "source_hash": source_hash,
+            "samples": samples,
+            "frames": frames,
+            "pcm_hash": pcm_hash,
+            "converted_hash": converted_hash,
+        }
+
+    workers = max(1, min(8, os.cpu_count() or 4, len(streams)))
+    if workers == 1:
+        prepared = [_prepare_stream((i, s)) for i, s in enumerate(streams)]
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            prepared = list(pool.map(_prepare_stream, enumerate(streams)))
+
+    resolved_streams: list[dict] = []
+    receipts: list[dict] = []
+    skipped: list[dict] = []
+    seen_hashes: dict[str, str] = {}
+    seen_pcm_hashes: dict[str, str] = {}
+    for row in prepared:
+        stream = row["stream"]
+        src = row["src"]
+        dst = row["dst"]
+        source_hash = row["source_hash"]
+        samples = row["samples"]
+        frames = row["frames"]
         if frames <= 0:
             print(
                 f"build-wakeword-negatives: skipping {stream['id']!r}: "
@@ -424,7 +458,7 @@ def build_resolved_manifest(
                 f"stream {stream['id']!r}: {frames} frames exceeds limit "
                 f"{MAX_NEGATIVES_FRAMES} (64 MiB payload)"
             )
-        pcm_hash = pcm_sha256_wav(dst)
+        pcm_hash = row["pcm_hash"]
         if source_hash in seen_hashes:
             fail(
                 f"stream {stream['id']!r} duplicates audio content already used by "
@@ -456,7 +490,7 @@ def build_resolved_manifest(
                 "source_path": str(src),
                 "source_sha256": source_hash,
                 "converted_path": str(dst),
-                "converted_sha256": sha256_file(dst),
+                "converted_sha256": row["converted_hash"],
                 "pcm_sha256": pcm_hash,
                 "original_samples": samples,
                 "preroll_samples": PREROLL_SAMPLES,

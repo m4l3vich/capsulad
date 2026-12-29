@@ -52,6 +52,7 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
@@ -61,6 +62,7 @@ import time
 import unicodedata
 import urllib.parse
 import urllib.request
+import wave
 from pathlib import Path
 
 _LOG_LOCK = threading.Lock()
@@ -371,20 +373,38 @@ def load_fleurs_transcripts(tsv_path: Path | None, root: Path) -> dict[str, str]
 
 LIBRISPEECH_ARCHIVES = {
     "dev-clean": {
-        "url": "https://openslr.trmal.net/resources/12/dev-clean.tar.gz",
+        "url": "https://us.openslr.org/resources/12/dev-clean.tar.gz",
         "mirror": "https://openslr.elda.org/resources/12/dev-clean.tar.gz",
+        "mirrors": [
+            "https://us.openslr.org/resources/12/dev-clean.tar.gz",
+            "https://openslr.elda.org/resources/12/dev-clean.tar.gz",
+            "https://www.openslr.org/resources/12/dev-clean.tar.gz",
+            "https://openslr.trmal.net/resources/12/dev-clean.tar.gz",
+        ],
         "md5": "42e2234ba48799c1f50f24a7926300a1",
         "size": "337M",
     },
     "test-clean": {
-        "url": "https://openslr.trmal.net/resources/12/test-clean.tar.gz",
+        "url": "https://us.openslr.org/resources/12/test-clean.tar.gz",
         "mirror": "https://openslr.elda.org/resources/12/test-clean.tar.gz",
+        "mirrors": [
+            "https://us.openslr.org/resources/12/test-clean.tar.gz",
+            "https://openslr.elda.org/resources/12/test-clean.tar.gz",
+            "https://www.openslr.org/resources/12/test-clean.tar.gz",
+            "https://openslr.trmal.net/resources/12/test-clean.tar.gz",
+        ],
         "md5": "32fa31d27d2e1cad72775fee3f4849a9",
         "size": "346M",
     },
     "train-clean-100": {
-        "url": "https://openslr.trmal.net/resources/12/train-clean-100.tar.gz",
+        "url": "https://us.openslr.org/resources/12/train-clean-100.tar.gz",
         "mirror": "https://openslr.elda.org/resources/12/train-clean-100.tar.gz",
+        "mirrors": [
+            "https://us.openslr.org/resources/12/train-clean-100.tar.gz",
+            "https://openslr.elda.org/resources/12/train-clean-100.tar.gz",
+            "https://www.openslr.org/resources/12/train-clean-100.tar.gz",
+            "https://openslr.trmal.net/resources/12/train-clean-100.tar.gz",
+        ],
         "md5": "2a93770f6d5c6c964bc36631d331a522",
         "size": "6.3G",
     },
@@ -471,7 +491,155 @@ def _format_size(num_bytes: float) -> str:
     return f"{int(num_bytes)} B"
 
 
-def download(url: str, dest: Path, force: bool = False, retries: int = 3) -> None:
+class SlowDownloadError(IOError):
+    """Raised when a mirror falls below the minimum throughput threshold."""
+
+
+RANGED_DOWNLOAD_MIN_BYTES = 16 << 20  # 16 MiB
+DEFAULT_MIN_MIRROR_BPS = 256 * 1024   # 256 KiB/s
+DEFAULT_MIN_MIRROR_GRACE_S = 10.0
+
+
+def _probe_range_total(url: str, *, timeout: float = 20.0) -> int | None:
+    """Return total byte length if url supports HTTP 206 byte ranges, else None."""
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Range": "bytes=0-0"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if resp.status != 206:
+                return None
+            cr = resp.headers.get("Content-Range", "")
+            match = re.match(r"bytes\s+0-0/(\d+)$", cr.strip())
+            if not match:
+                return None
+            return int(match.group(1))
+    except Exception:
+        return None
+
+
+def _download_ranged(
+    url: str,
+    dest: Path,
+    *,
+    total: int,
+    connections: int,
+    min_speed_bps: float = 0.0,
+    min_speed_grace_s: float = DEFAULT_MIN_MIRROR_GRACE_S,
+) -> None:
+    """Download url into dest using parallel HTTP byte-range connections."""
+    n_parts = max(2, min(int(connections), 8))
+    part_size = (total + n_parts - 1) // n_parts
+    ranges = [
+        (i * part_size, min(total - 1, (i + 1) * part_size - 1))
+        for i in range(n_parts)
+        if i * part_size < total
+    ]
+    fd, tmp_name = tempfile.mkstemp(prefix=dest.name + ".", suffix=".part", dir=str(dest.parent))
+    try:
+        os.ftruncate(fd, total)
+        started = time.monotonic()
+        state_lock = threading.Lock()
+        received = 0
+        last_report = started
+        abort = threading.Event()
+        first_err: list[Exception] = []
+
+        def fetch_part(lo: int, hi: int) -> None:
+            nonlocal received, last_report
+            want = hi - lo + 1
+            pos = lo
+            got = 0
+            req = urllib.request.Request(
+                url, headers={"User-Agent": USER_AGENT, "Range": f"bytes={lo}-{hi}"}
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=60) as resp:
+                    if resp.status != 206:
+                        raise IOError(f"{url}: expected HTTP 206 for range {lo}-{hi}, got {resp.status}")
+                    while not abort.is_set():
+                        chunk = resp.read(1 << 17)
+                        if not chunk:
+                            break
+                        if got + len(chunk) > want:
+                            chunk = chunk[: want - got]
+                        os.pwrite(fd, chunk, pos)
+                        pos += len(chunk)
+                        got += len(chunk)
+                        with state_lock:
+                            received += len(chunk)
+                            now = time.monotonic()
+                            elapsed = max(0.001, now - started)
+                            speed = received / elapsed
+                            if now - last_report >= 2.0:
+                                pct = min(100.0, received * 100.0 / total)
+                                _log(
+                                    f"fetch-wakeword-corpus: {dest.name}: "
+                                    f"{_format_size(received)}/{_format_size(total)} "
+                                    f"({pct:.0f}%, {_format_size(speed)}/s)"
+                                )
+                                last_report = now
+                            if (
+                                min_speed_bps > 0
+                                and elapsed >= min_speed_grace_s
+                                and speed < min_speed_bps
+                            ):
+                                if not first_err:
+                                    first_err.append(
+                                        SlowDownloadError(
+                                            f"{dest.name} too slow ({_format_size(speed)}/s < {_format_size(min_speed_bps)}/s)"
+                                        )
+                                    )
+                                abort.set()
+                                return
+                        if got >= want:
+                            break
+                if not abort.is_set() and got != want:
+                    raise IOError(f"truncated range {lo}-{hi} for {dest.name}: got {got} of {want} bytes")
+            except Exception as exc:
+                with state_lock:
+                    if not first_err:
+                        first_err.append(exc)
+                abort.set()
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(ranges)) as pool:
+            futs = [pool.submit(fetch_part, lo, hi) for lo, hi in ranges]
+            for fut in futs:
+                fut.result()
+        if first_err:
+            raise first_err[0]
+        if received != total:
+            raise IOError(f"truncated ranged download for {dest.name}: got {received} of {total} bytes")
+        os.fsync(fd)
+        os.close(fd)
+        fd = -1
+        os.replace(tmp_name, dest)
+        elapsed = max(0.001, time.monotonic() - started)
+        _log(
+            f"fetch-wakeword-corpus: saved {dest.name} "
+            f"({_format_size(received)} in {elapsed:.1f}s, {_format_size(received / elapsed)}/s, {len(ranges)} streams)"
+        )
+    except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def download(
+    url: str,
+    dest: Path,
+    force: bool = False,
+    retries: int = 3,
+    *,
+    connections: int = 1,
+    min_speed_bps: float = 0.0,
+    min_speed_grace_s: float = DEFAULT_MIN_MIRROR_GRACE_S,
+) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     if dest.exists() and not force and dest.stat().st_size > 0:
         _log(f"fetch-wakeword-corpus: reuse {dest.name}")
@@ -480,6 +648,28 @@ def download(url: str, dest: Path, force: bool = False, retries: int = 3) -> Non
     for attempt in range(1, retries + 1):
         prefix = f" (retry {attempt}/{retries})" if attempt > 1 else ""
         _log(f"fetch-wakeword-corpus: GET {url}{prefix}")
+        if connections > 1:
+            ranged_total = _probe_range_total(url)
+            if ranged_total is not None and ranged_total >= RANGED_DOWNLOAD_MIN_BYTES:
+                try:
+                    _download_ranged(
+                        url,
+                        dest,
+                        total=ranged_total,
+                        connections=connections,
+                        min_speed_bps=min_speed_bps,
+                        min_speed_grace_s=min_speed_grace_s,
+                    )
+                    return
+                except SlowDownloadError:
+                    raise
+                except Exception as exc:
+                    last_exc = exc
+                    if attempt < retries:
+                        _log(f"fetch-wakeword-corpus: warning: ranged {dest.name} failed ({exc}); retrying")
+                        time.sleep(2 * attempt)
+                        continue
+                    # Fall through to single-stream download on final attempt if range failed.
         fd, tmp_name = tempfile.mkstemp(prefix=dest.name + ".", suffix=".part", dir=str(dest.parent))
         try:
             started = time.monotonic()
@@ -498,9 +688,9 @@ def download(url: str, dest: Path, force: bool = False, retries: int = 3) -> Non
                         out.write(chunk)
                         received += len(chunk)
                         now = time.monotonic()
+                        elapsed = max(0.001, now - started)
+                        speed = received / elapsed
                         if now - last_report >= 2.0:
-                            elapsed = max(0.001, now - started)
-                            speed = received / elapsed
                             if total > 0:
                                 pct = min(100.0, received * 100.0 / total)
                                 _log(
@@ -514,6 +704,14 @@ def download(url: str, dest: Path, force: bool = False, retries: int = 3) -> Non
                                     f"{_format_size(received)} ({_format_size(speed)}/s)"
                                 )
                             last_report = now
+                        if (
+                            min_speed_bps > 0
+                            and elapsed >= min_speed_grace_s
+                            and speed < min_speed_bps
+                        ):
+                            raise SlowDownloadError(
+                                f"{dest.name} too slow ({_format_size(speed)}/s < {_format_size(min_speed_bps)}/s)"
+                            )
                 out.flush()
                 os.fsync(out.fileno())
             if received == 0:
@@ -533,6 +731,12 @@ def download(url: str, dest: Path, force: bool = False, retries: int = 3) -> Non
             except OSError:
                 pass
             raise
+        except SlowDownloadError:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
         except Exception as exc:
             try:
                 os.unlink(tmp_name)
@@ -542,6 +746,38 @@ def download(url: str, dest: Path, force: bool = False, retries: int = 3) -> Non
             if attempt < retries:
                 _log(f"fetch-wakeword-corpus: warning: {dest.name} download failed ({exc}); retrying")
                 time.sleep(2 * attempt)
+    assert last_exc is not None
+    raise last_exc
+
+
+def download_with_mirrors(
+    urls: list[str],
+    dest: Path,
+    *,
+    force: bool = False,
+    connections: int = 6,
+    min_speed_bps: float = DEFAULT_MIN_MIRROR_BPS,
+    min_speed_grace_s: float = DEFAULT_MIN_MIRROR_GRACE_S,
+) -> None:
+    """Try mirror URLs in order, switching immediately if a non-final mirror errors or crawls."""
+    last_exc: Exception | None = None
+    for idx, url in enumerate(urls):
+        is_last = idx == len(urls) - 1
+        try:
+            download(
+                url,
+                dest,
+                force=force,
+                retries=2 if is_last else 1,
+                connections=connections,
+                min_speed_bps=0.0 if is_last else min_speed_bps,
+                min_speed_grace_s=min_speed_grace_s,
+            )
+            return
+        except Exception as exc:
+            last_exc = exc
+            if not is_last:
+                _log(f"fetch-wakeword-corpus: mirror {idx + 1}/{len(urls)} failed ({exc}); trying next mirror")
     assert last_exc is not None
     raise last_exc
 
@@ -577,7 +813,39 @@ def md5_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _probe_duration_fast(path: Path) -> float | None:
+    """Read WAV/FLAC duration directly from container headers without spawning ffprobe."""
+    suffix = path.suffix.lower()
+    if suffix == ".wav":
+        try:
+            with wave.open(str(path), "rb") as wav:
+                rate = wav.getframerate()
+                frames = wav.getnframes()
+                if rate > 0 and frames > 0:
+                    return frames / float(rate)
+        except (wave.Error, EOFError, OSError):
+            return None
+    elif suffix == ".flac":
+        try:
+            with path.open("rb") as fh:
+                hdr = fh.read(42)
+            if len(hdr) == 42 and hdr[:4] == b"fLaC" and (hdr[4] & 0x7F) == 0:
+                block_len = (hdr[5] << 16) | (hdr[6] << 8) | hdr[7]
+                if block_len >= 34:
+                    packed = struct.unpack(">Q", hdr[18:26])[0]
+                    sample_rate = (packed >> 44) & 0xFFFFF
+                    total_samples = packed & 0xFFFFFFFFF
+                    if sample_rate > 0 and total_samples > 0:
+                        return total_samples / float(sample_rate)
+        except OSError:
+            return None
+    return None
+
+
 def probe_duration(path: Path, ffprobe: str) -> float:
+    fast = _probe_duration_fast(path)
+    if fast is not None:
+        return fast
     cmd = [
         ffprobe,
         "-v",
@@ -1152,11 +1420,8 @@ def prepare_default_dataset(
             ls_info = LIBRISPEECH_ARCHIVES["test-clean"]
             ls_archive = cache_dir / "archives" / "librispeech-test-clean.tar.gz"
             if force or not ls_archive.exists() or md5_file(ls_archive) != ls_info["md5"]:
-                try:
-                    download(ls_info["url"], ls_archive, force=True)
-                except Exception as primary_exc:
-                    _log(f"fetch-wakeword-corpus: primary LibriSpeech failed ({primary_exc}), trying mirror")
-                    download(ls_info["mirror"], ls_archive, force=True)
+                mirrors = list(ls_info.get("mirrors") or [ls_info["url"], ls_info["mirror"]])
+                download_with_mirrors(mirrors, ls_archive, force=True, connections=6)
                 got_md5 = md5_file(ls_archive)
                 if got_md5 != ls_info["md5"]:
                     ls_archive.unlink(missing_ok=True)
@@ -1192,7 +1457,7 @@ def prepare_default_dataset(
 
             def fetch_archive() -> str:
                 if need_dl:
-                    download(spec["url"], fleurs_archive, force=True)
+                    download(spec["url"], fleurs_archive, force=True, connections=6)
                     got_sha = sha256_file(fleurs_archive)
                     if expected_sha is not None and got_sha != expected_sha:
                         fleurs_archive.unlink(missing_ok=True)
