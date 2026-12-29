@@ -347,6 +347,20 @@ func TestCalibrateThreshold(t *testing.T) {
 	if tightCal.threshold <= 0.5000001 || tightCal.threshold > 0.5000004 {
 		t.Fatalf("sub-1e-6 threshold = %v, want inside (0.5000001, 0.5000004]", tightCal.threshold)
 	}
+
+	// An asymmetric high-confidence interval like (0.52, 0.97] must place the
+	// threshold at the logit midpoint (~0.855) rather than the linear midpoint
+	// (0.745), preserving balanced margin against unseen hard negatives.
+	asymPos1 := evalSignal{scores: []float64{0.97, 0.97, 0.97}, wordStart: word.wordStart, wordEnd: word.wordEnd}
+	asymPos2 := evalSignal{scores: []float64{0.97, 0.97, 0.97}, wordStart: second.wordStart, wordEnd: second.wordEnd}
+	asymNeg := evalSignal{scores: []float64{0.52, 0.52, 0.52}, wordStart: -1}
+	asymCal, err := calibrateThreshold([]evalSignal{asymPos1, asymPos2}, []evalSignal{asymNeg})
+	if err != nil {
+		t.Fatalf("asymmetric feasible interval rejected: %v", err)
+	}
+	if asymCal.threshold < 0.82 || asymCal.threshold > 0.90 {
+		t.Fatalf("asymmetric logit-midpoint threshold = %.3f, want inside [0.82, 0.90]", asymCal.threshold)
+	}
 }
 
 func TestMeasurePolicyRequiresEightyPercent(t *testing.T) {

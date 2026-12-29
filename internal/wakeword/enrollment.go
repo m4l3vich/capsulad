@@ -47,7 +47,7 @@ const (
 	augmentPerTakeFloor     = 16
 	augmentMaxSignals       = 640
 	augmentPerTakeCap       = 96
-	augmentFalseMaxSignals  = 320
+	augmentFalseMaxSignals  = 540
 	augmentFalsePerTakeCap  = 6
 
 	trainingEpochs          = 40
@@ -1639,9 +1639,24 @@ func candidateThresholds(words, negatives []evalSignal) []float64 {
 	return out
 }
 
+func probToLogit(p float64) float64 {
+	if p < 1e-6 {
+		p = 1e-6
+	} else if p > 1-1e-6 {
+		p = 1 - 1e-6
+	}
+	return math.Log(p / (1 - p))
+}
+
+func logitToProb(z float64) float64 {
+	return 1 / (1 + math.Exp(-z))
+}
+
 // calibrateThreshold searches the tune split for a feasible operating point.
-// The feasible interval's midpoint is used so the choice keeps margin from
-// both the recall floor and false activations. The final test never takes part.
+// The feasible interval's logit-space midpoint is used so the choice keeps
+// balanced geometric margin from both false activations and the recall floor
+// (a linear probability midpoint sits much closer to negatives in logit space
+// whenever positive scores approach 1.0). The final test never takes part.
 // A refusal is a *TrainingFailure naming the tune gate and its best measured
 // candidate; calibration itself never chooses a failing threshold.
 func calibrateThreshold(words, negatives []evalSignal) (calibration, error) {
@@ -1671,7 +1686,15 @@ func calibrateThreshold(words, negatives []evalSignal) (calibration, error) {
 		failed.split(metricsToSplit(SplitTune, best))
 		return calibration{best: best, bestAt: bestAt, chosen: best}, failed.err()
 	}
-	target := (feasible[0] + feasible[len(feasible)-1]) / 2
+	lo, hi := feasible[0], feasible[len(feasible)-1]
+	// Cap the upper endpoint at 0.985 when lo < 0.985 so saturated tiny-split
+	// positive scores near 0.9999 do not pull the logit midpoint excessively high.
+	hiTarget := hi
+	if hiTarget > 0.985 && lo < 0.985 {
+		hiTarget = 0.985
+	}
+	loZ, hiZ := probToLogit(lo), probToLogit(hiTarget)
+	target := logitToProb((loZ + hiZ) / 2)
 	chosen := feasible[0]
 	for _, t := range feasible {
 		if math.Abs(t-target) < math.Abs(chosen-target) {
@@ -1680,7 +1703,7 @@ func calibrateThreshold(words, negatives []evalSignal) (calibration, error) {
 	}
 	return calibration{
 		threshold:     chosen,
-		feasibleWidth: feasible[len(feasible)-1] - feasible[0],
+		feasibleWidth: probToLogit(hi) - loZ,
 		chosen:        measurePolicy(words, negatives, chosen),
 		best:          best,
 		bestAt:        bestAt,
