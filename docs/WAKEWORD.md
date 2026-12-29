@@ -524,15 +524,17 @@ In default (Vast.ai) mode the script:
 
 1. Generates an ephemeral Ed25519 SSH keypair (with per-attempt `known_hosts`), searches verified
    on-demand Vast.ai GPU offers (default `>= 12 GB` VRAM, `>= 16 GB` RAM, `>= 4` CPU cores,
-   `CUDA >= 12.4`, `compute_cap 7.5–9.0` unless `--gpu` is set, reliability `>= 95%`, `>= 40 GB`
-   disk, `<= $0.80/hr`, image `ghcr.io/0xshug0/audio.cpp:full-cuda12`; tune with `--min-vram-gb`,
-   `--max-price`, `--gpu`, `--max-runtime-minutes`), tries the highest-compute distinct host first,
-   attaches the ephemeral key, and automatically destroys and fails over to random other strong
-   distinct hosts (up to 4 attempts) if SSH readiness, source upload, or remote bootstrap fails.
+   `CUDA >= 12.8`, `compute_cap 7.5–9.0` unless `--gpu` is set, reliability `>= 95%`, `>= 40 GB`
+   disk, `<= $0.80/hr`, pre-cached Vast.ai base image `vastai/base-image:cuda-12.8.1-auto` with SSH
+   already baked in; tune with `--min-vram-gb`, `--max-price`, `--gpu`, `--max-runtime-minutes`),
+   deprioritizes heavily throttled regions when faster hosts are available, tries the highest-compute
+   distinct host first, attaches the ephemeral key, and automatically destroys and fails over to
+   random other strong distinct hosts (up to 4 attempts) if SSH readiness, source upload, or remote
+   bootstrap fails.
 2. Uploads the minimal Capsulad Go/Python wakeword sources into an isolated per-run directory
-   (`/workspace/runs/...`), bootstraps `ffmpeg`, `python3` and Go 1.22.6 (no Python ML stack or
-   PyTorch required — TTS and ASR run natively via [0xShug0/audio.cpp](https://github.com/0xShug0/audio.cpp)),
-   and runs an `audiocpp_server` + CUDA + disk preflight check.
+   (`/workspace/runs/...`), installs missing `ffmpeg`, Go 1.22.6, and prebuilt Linux CUDA 12
+   [0xShug0/audio.cpp](https://github.com/0xShug0/audio.cpp) release binaries concurrently (no Python
+   ML stack or PyTorch required), and runs an `audiocpp_server` + CUDA + disk preflight check.
 3. Automatically downloads and caches license-clean negative datasets and GGUF models in parallel
    (reusing `/workspace/capsulad-datasets` and `/workspace/capsulad-models`): MS-SNSD Freesound
    noise (CC0), Kevin MacLeod music (CC-BY-4.0), LibriSpeech `test-clean` (CC-BY-4.0, MD5-verified),

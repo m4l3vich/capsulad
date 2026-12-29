@@ -64,7 +64,7 @@ class SyntheticWakewordTest(unittest.TestCase):
         self.assertRegex(cjk_id, r"^word\.[a-f0-9]{10}$")
 
         # audio.cpp GGUF defaults, voice design profiles, family inference, bootstrap & HTTP client.
-        self.assertEqual(job.DEFAULT_VAST_IMAGE, "ghcr.io/0xshug0/audio.cpp:full-cuda12")
+        self.assertEqual(job.DEFAULT_VAST_IMAGE, "vastai/base-image:cuda-12.8.1-auto")
         self.assertEqual(job.DEFAULT_MODEL, "audio-cpp/audio.cpp-gguf:OmniVoice-GGUF/omnivoice-f16.gguf")
         self.assertEqual(job.DEFAULT_ASR_MODEL, "audio-cpp/audio.cpp-gguf:Parakeet-TDT-0.6B-v3-GGUF/parakeet-tdt-0.6b-v3-f16.gguf")
         self.assertEqual(job._infer_audiocpp_family(job.DEFAULT_MODEL, task="tts"), "omnivoice")
@@ -94,10 +94,19 @@ class SyntheticWakewordTest(unittest.TestCase):
 
         boot = job._remote_bootstrap_script("/workspace/src")
         self.assertIn("audiocpp_server", boot)
+        self.assertIn("install_audiocpp", boot)
+        self.assertIn("0xShug0/audio.cpp/releases", boot)
         self.assertIn("nvidia-smi", boot)
         self.assertNotIn("pip install", boot)
         self.assertNotIn("qwen-tts", boot)
         self.assertNotIn("faster-whisper", boot)
+
+        # Region deprioritization keeps non-CN hosts ahead of CN even when CN has higher dlperf.
+        cn_vs_us = job._choose_offer_candidates([
+            (1, 0.45, {"id": 1, "machine_id": 10, "dlperf": 120.0, "geolocation": "China, CN"}),
+            (2, 0.50, {"id": 2, "machine_id": 20, "dlperf": 90.0, "geolocation": "California, US"}),
+        ])
+        self.assertEqual([oid for oid, _, _ in cn_vs_us], [2, 1])
 
         remote_cmd = job._build_remote_worker_command(
             argparse.Namespace(
@@ -2018,7 +2027,7 @@ class SyntheticWakewordTest(unittest.TestCase):
             try:
                 self.assertTrue(bar.active)
                 bar.observe_line("synthetic-wakeword: renting Vast.ai offer 123 (RTX_4090, $0.450/hr, 16 vCPU, US)")
-                bar.observe_line("bootstrap: Go ready")
+                bar.observe_line("bootstrap: audio.cpp ready")
                 self.assertGreaterEqual(bar._fraction, 0.16)
                 bar.observe_line("synthetic-wakeword: generated 48/96 verified positive takes (asr_rej=1, trim_rej=0)")
                 bar.observe_line("  train       50%")

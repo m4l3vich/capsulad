@@ -59,7 +59,8 @@ DEFAULT_TTS_STEPS = 32
 DEFAULT_ASR_MODEL = f"{DEFAULT_GGUF_REPO}:Parakeet-TDT-0.6B-v3-GGUF/parakeet-tdt-0.6b-v3-f16.gguf"
 CJK_FALLBACK_ASR_MODEL = f"{DEFAULT_GGUF_REPO}:Qwen3-ASR-0.6B-GGUF/qwen3-asr-0.6b-f16.gguf"
 PARAKEET_V3_LANGUAGES = frozenset({"en", "de", "fr", "ru", "pt", "es", "it"})
-DEFAULT_VAST_IMAGE = "ghcr.io/0xshug0/audio.cpp:full-cuda12"
+DEFAULT_VAST_IMAGE = "vastai/base-image:cuda-12.8.1-auto"
+DEFAULT_AUDIOCPP_RELEASES_API = "https://api.github.com/repos/0xShug0/audio.cpp/releases?per_page=10"
 DEFAULT_VAST_API_BASE = "https://console.vast.ai/api/v0"
 DEFAULT_GO_VERSION = "1.22.6"
 
@@ -589,10 +590,16 @@ class _TerminalStatusBar:
             self.set_progress(0.12, "Bootstrapping worker (installing ffmpeg, python3, Go)…")
             return
         if "bootstrap: apt packages ready" in s:
-            self.set_progress(0.14, "Worker system packages ready; finishing Go setup…")
+            self.set_progress(0.13, "Worker system packages ready; finishing Go & audio.cpp…")
             return
         if "bootstrap: Go ready" in s:
-            self.set_progress(0.16, "Worker Go toolchain ready; running audio.cpp preflight…")
+            self.set_progress(0.15, "Worker Go toolchain ready; finishing audio.cpp…")
+            return
+        if "bootstrap: installing audio.cpp" in s:
+            self.set_progress(0.14, "Downloading prebuilt audio.cpp CUDA binaries…")
+            return
+        if "bootstrap: audio.cpp ready" in s:
+            self.set_progress(0.16, "audio.cpp CUDA binaries ready; running preflight…")
             return
         if "bootstrap: running audio.cpp" in s or "bootstrap: running CUDA preflight" in s:
             self.set_progress(0.17, "Running audio.cpp & CUDA preflight check on worker GPU…")
@@ -1822,7 +1829,7 @@ def _find_audiocpp_server(explicit: Path | str | None = None) -> Path:
     for cand in candidates:
         if cand.is_file() and os.access(cand, os.X_OK):
             return cand.resolve()
-    for root in (Path("/app"), Path("/opt"), Path("/usr/local")):
+    for root in (Path("/workspace/.tools/audio.cpp"), Path("/app"), Path("/opt"), Path("/usr/local")):
         if not root.is_dir():
             continue
         try:
@@ -1833,7 +1840,7 @@ def _find_audiocpp_server(explicit: Path | str | None = None) -> Path:
             continue
     raise FileNotFoundError(
         "audiocpp_server binary not found; install 0xShug0/audio.cpp, pass --audiocpp-server PATH, "
-        "or use the default Vast.ai image (ghcr.io/0xshug0/audio.cpp:full-cuda12)"
+        "or let Vast.ai bootstrap fetch the official Linux CUDA release"
     )
 
 
@@ -2095,10 +2102,14 @@ class _AudioCppServer:
             })
             env = dict(os.environ)
             bin_dir = str(self._binary.parent)
-            lib_dir = str((self._binary.parent / ".." / "lib").resolve())
+            sub_lib_dir = str((self._binary.parent / "lib").resolve())
+            parent_lib_dir = str((self._binary.parent / ".." / "lib").resolve())
             lib_key = "DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH"
             prev_lib = env.get(lib_key, "")
-            env[lib_key] = f"{bin_dir}:{lib_dir}:{prev_lib}" if prev_lib else f"{bin_dir}:{lib_dir}"
+            lib_parts = [bin_dir, sub_lib_dir, parent_lib_dir]
+            if prev_lib:
+                lib_parts.append(prev_lib)
+            env[lib_key] = ":".join(lib_parts)
             note(
                 f"starting audio.cpp server (backend={self._backend}, tts={self._tts_family}"
                 + (f", asr={self._asr_family})" if self._asr_family else ", asr=disabled)")
@@ -3114,6 +3125,14 @@ def _offer_compute_score(offer: dict) -> tuple[float, float, float]:
     return (combined, cores, inet)
 
 
+def _offer_is_deprioritized_region(offer: dict) -> bool:
+    """Deprioritize regions behind heavy international throttling (e.g. CN for GitHub/HF/Google)."""
+    geo = str(offer.get("geolocation") or "").strip().lower()
+    if not geo:
+        return False
+    return geo in ("cn", "china") or geo.endswith(", cn") or geo.endswith(" cn") or "china" in geo
+
+
 def _choose_offer_candidates(
     valid_offers: list[tuple[int, float, dict]],
     *,
@@ -3123,9 +3142,9 @@ def _choose_offer_candidates(
     """Try the highest-compute distinct host first, then randomize fallbacks.
 
     Deduplicates offers by physical machine/host (keeping the highest-compute
-    offer per host), tries the #1 compute-ranked host first, and shuffles the
-    remaining strong distinct hosts with a fresh RNG so failover recovers
-    cleanly if the top host is bad.
+    offer per host), deprioritizes regions with throttled access to GitHub,
+    Hugging Face and Google datasets when unrestricted hosts exist, tries the
+    #1 compute-ranked host first, and shuffles remaining strong distinct hosts.
     """
     if len(valid_offers) <= 1:
         return list(valid_offers)
@@ -3133,6 +3152,7 @@ def _choose_offer_candidates(
     ranked = sorted(
         valid_offers,
         key=lambda item: (
+            1 if _offer_is_deprioritized_region(item[2]) else 0,
             -_offer_compute_score(item[2])[0],
             -_offer_compute_score(item[2])[1],
             -_offer_compute_score(item[2])[2],
@@ -3151,6 +3171,17 @@ def _choose_offer_candidates(
         else:
             seen_hosts.add(host_key)
             primary.append(item)
+    preferred = [it for it in primary if not _offer_is_deprioritized_region(it[2])]
+    deferred = [it for it in primary if _offer_is_deprioritized_region(it[2])]
+    if preferred:
+        best = preferred[:1]
+        cap = max(1, min(pool_size, len(preferred)))
+        fallback_pool = preferred[1:cap]
+        rest = preferred[cap:]
+        picker.shuffle(fallback_pool)
+        picker.shuffle(rest)
+        picker.shuffle(deferred)
+        return best + fallback_pool + rest + deferred + secondary
     best = primary[:1]
     cap = max(1, min(pool_size, len(primary)))
     fallback_pool = primary[1:cap]
@@ -3464,6 +3495,7 @@ class VastClient:
         disk_gb: int,
         max_price: float,
         gpu_name: str | None = None,
+        min_cuda: float = 12.8,
         deadline: float | None = None,
     ) -> list[dict]:
         query: dict = {
@@ -3477,7 +3509,7 @@ class VastClient:
             "cpu_cores_effective": {"gte": 4},
             "disk_space": {"gte": int(disk_gb)},
             "allocated_storage": float(disk_gb),
-            "cuda_max_good": {"gte": 12.4},
+            "cuda_max_good": {"gte": float(min_cuda)},
             "reliability2": {"gte": 0.95},
             "inet_down": {"gte": 150},
             "dph_total": {"lte": float(max_price)},
@@ -3488,8 +3520,8 @@ class VastClient:
             query["gpu_name"] = {"eq": gpu_name}
         else:
             # Target Turing through Hopper (sm_75..sm_90): excludes ancient
-            # Pascal GPUs (sm_61, e.g. Tesla P40) and Blackwell (sm_120) which
-            # are incompatible with PyTorch 2.5.1 + CUDA 12.4 wheels.
+            # Pascal GPUs (sm_61, e.g. Tesla P40) and architectures untested
+            # with prebuilt CUDA 12 binaries.
             query["compute_cap"] = {"gte": 750, "lte": 900}
         resp = (
             self._request("POST", "/bundles/", query, deadline=deadline)
@@ -3890,35 +3922,113 @@ find_audiocpp_server() {{
     return 0
   fi
   local cand
-  for cand in /app/audiocpp_server /app/bin/audiocpp_server /usr/local/bin/audiocpp_server /opt/audio.cpp/bin/audiocpp_server /workspace/.tools/audio.cpp/build/bin/audiocpp_server; do
+  for cand in /workspace/.tools/audio.cpp/audiocpp_server /workspace/.tools/audio.cpp/bin/audiocpp_server /app/audiocpp_server /app/bin/audiocpp_server /usr/local/bin/audiocpp_server /opt/audio.cpp/bin/audiocpp_server; do
     if [ -x "$cand" ]; then
       echo "$cand"
       return 0
     fi
   done
-  find /app /usr/local /opt -maxdepth 4 -name audiocpp_server -type f -executable 2>/dev/null | head -n 1 || true
+  find /workspace/.tools/audio.cpp /app /usr/local /opt -maxdepth 4 -name audiocpp_server -type f -executable 2>/dev/null | head -n 1 || true
 }}
 
-# Run apt and Go setup concurrently whenever curl is already present.
-if command -v curl >/dev/null 2>&1; then
+install_audiocpp() {{
+  local existing
+  existing="$(find_audiocpp_server)"
+  if [ -n "$existing" ] && [ -x "$existing" ]; then
+    echo "bootstrap: audio.cpp ready"
+    return 0
+  fi
+  echo "bootstrap: installing audio.cpp CUDA release binaries"
+  local arch url tmp_dir
+  arch="$(uname -m)"
+  url="$(python3 - "$arch" <<'PY'
+import json, sys, urllib.request
+
+arch = sys.argv[1]
+arch_keys = ("x64", "x86_64", "amd64") if arch == "x86_64" else ("arm64", "aarch64")
+req = urllib.request.Request(
+    "{DEFAULT_AUDIOCPP_RELEASES_API}",
+    headers={{"User-Agent": "capsulad-waketrain/1.0", "Accept": "application/vnd.github+json"}},
+)
+with urllib.request.urlopen(req, timeout=30) as resp:
+    releases = json.loads(resp.read().decode("utf-8", errors="replace"))
+
+cands = []
+for rel_idx, rel in enumerate(releases if isinstance(releases, list) else []):
+    if not isinstance(rel, dict) or rel.get("draft"):
+        continue
+    for asset in rel.get("assets") or []:
+        if not isinstance(asset, dict):
+            continue
+        name = str(asset.get("name") or "")
+        low = name.lower()
+        dl = str(asset.get("browser_download_url") or "")
+        if not dl or not low.endswith(".tar.gz"):
+            continue
+        if "bin" not in low or "cuda12" not in low:
+            continue
+        if not any(k in low for k in arch_keys):
+            continue
+        if "ubuntu" not in low and "linux" not in low:
+            continue
+        is_colab = 1 if "colab" in low else 0
+        is_128 = 0 if "cuda12.8" in low else 1
+        cands.append((rel_idx, is_colab, is_128, dl))
+if not cands:
+    sys.exit("no matching Linux CUDA 12 audio.cpp release tarball found")
+cands.sort()
+print(cands[0][3])
+PY
+)"
+  mkdir -p /workspace/.tools
+  tmp_dir="$(mktemp -d /workspace/.tools/.audiocpp-XXXXXX)"
+  if ! curl -fsSL --connect-timeout 15 --max-time 240 "$url" </dev/null | tar -C "$tmp_dir" -xzf -; then
+    rm -rf "$tmp_dir"
+    return 1
+  fi
+  local extracted_bin
+  extracted_bin="$(find "$tmp_dir" -maxdepth 4 -name audiocpp_server -type f 2>/dev/null | head -n 1 || true)"
+  if [ -z "$extracted_bin" ]; then
+    rm -rf "$tmp_dir"
+    echo "downloaded audio.cpp archive missing audiocpp_server" >&2
+    return 1
+  fi
+  chmod +x "$extracted_bin" || true
+  rm -rf /workspace/.tools/audio.cpp
+  mv "$tmp_dir" /workspace/.tools/audio.cpp
+  echo "bootstrap: audio.cpp ready"
+}}
+
+# Run apt, Go, and audio.cpp binary setup concurrently whenever curl and python3 are already present.
+if command -v curl >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
   install_apt &
   pid_apt=$!
   install_go &
   pid_go=$!
+  install_audiocpp &
+  pid_acpp=$!
   wait "$pid_apt"
   wait "$pid_go"
+  wait "$pid_acpp"
 else
   install_apt
-  install_go
+  install_go &
+  pid_go=$!
+  install_audiocpp &
+  pid_acpp=$!
+  wait "$pid_go"
+  wait "$pid_acpp"
 fi
 
 cd {shlex.quote(remote_src)}
 echo "bootstrap: running audio.cpp & CUDA preflight"
 AUDIOCPP_BIN="$(find_audiocpp_server)"
 if [ -z "$AUDIOCPP_BIN" ] || [ ! -x "$AUDIOCPP_BIN" ]; then
-  echo "audiocpp_server not found in container image; use ghcr.io/0xshug0/audio.cpp:full-cuda12" >&2
+  echo "audiocpp_server not found after bootstrap" >&2
   exit 1
 fi
+AUDIOCPP_DIR="$(dirname "$AUDIOCPP_BIN")"
+LD_LIBRARY_PATH="$AUDIOCPP_DIR:$AUDIOCPP_DIR/lib:$AUDIOCPP_DIR/../lib:${{LD_LIBRARY_PATH:-}}" "$AUDIOCPP_BIN" --help >/dev/null
 GPU_NAME="$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -n 1 | xargs || true)"
 if [ -z "$GPU_NAME" ]; then
   echo "CUDA GPU unavailable on worker (nvidia-smi returned no GPU)" >&2
@@ -4552,12 +4662,16 @@ def run_on_vast(args: argparse.Namespace) -> None:
                     f">= {args.disk_gb} GB disk, <= ${args.max_price:.2f}/hr)"
                 )
                 remaining_s(30)
+                img_low = str(args.vast_image).lower()
+                min_cuda = 12.8 if "12.8" in img_low else (12.6 if "12.6" in img_low else 12.4)
                 search_kw: dict = {
                     "min_vram_gb": args.min_vram_gb,
                     "disk_gb": args.disk_gb,
                     "max_price": args.max_price,
                     "gpu_name": args.gpu,
                 }
+                if _accepts_kwarg(client.search_offers, "min_cuda"):
+                    search_kw["min_cuda"] = min_cuda
                 if _accepts_kwarg(client.search_offers, "deadline"):
                     search_kw["deadline"] = job_deadline
                 offers = client.search_offers(**search_kw)
