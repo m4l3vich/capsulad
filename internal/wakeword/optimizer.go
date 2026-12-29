@@ -99,7 +99,7 @@ const (
 	// views, so the extra memory is one score per candidate plus one bit per
 	// canonical window when the sample is capped.
 	miningInterval  = 5
-	miningPoolCap   = 65536
+	miningPoolCap   = 131072
 	miningWorkerCap = 4
 
 	// miningSeedSalt derives the per-round sampling stream from the training

@@ -538,8 +538,9 @@ In default (Vast.ai) mode the script:
 3. Automatically downloads and caches license-clean negative datasets and GGUF models in parallel
    (reusing `/workspace/capsulad-datasets` and `/workspace/capsulad-models`): MS-SNSD Freesound
    noise (CC0), Kevin MacLeod music (CC-BY-4.0), LibriSpeech `test-clean` (CC-BY-4.0, MD5-verified),
-   Google FLEURS `dev` for the target language (CC-BY-4.0, excluding any utterance whose transcript
-   contains the target wake word via `--exclude-text`), and native GGUFs from
+   Google FLEURS `dev` for the target language (plus FLEURS `test` as additional train-only speech
+   for non-English targets, CC-BY-4.0, excluding any utterance whose transcript contains the target
+   wake word via `--exclude-text`), and native GGUFs from
    `audio-cpp/audio.cpp-gguf` (`omnivoice-f16.gguf` and `parakeet-tdt-0.6b-v3-f16.gguf`, or
    `qwen3-asr-0.6b-f16.gguf` for `zh`/`ja`/`ko`).
 4. Launches a local `audiocpp_server` holding both GGUF models warm on GPU (`--device cuda|metal|vulkan|cpu`),

@@ -650,6 +650,37 @@ class SyntheticWakewordTest(unittest.TestCase):
             # Different utterance IDs sharing identical normalized text must share one group.
             self.assertEqual(groups["clip2.wav"], groups["clip3.wav"])
 
+            # Extra FLEURS test split routed strictly into train must exclude dev sentences and wakeword hits.
+            fleurs_dir = root / "fleurs_test"
+            fleurs_dir.mkdir()
+            for fname, seed in (("t1.wav", 11), ("t2.wav", 12), ("t3.wav", 13)):
+                write_clip(fleurs_dir / fname, seed=seed, frames=32000)
+            test_tsv = fleurs_dir / "test.tsv"
+            test_tsv.write_text(
+                "10\tt1.wav\tПросто фраза\tпросто фраза\n"
+                "11\tt2.wav\tПривет командир\tпривет командир\n"
+                "12\tt3.wav\tСегодня хорошая погода\tсегодня хорошая погода\n",
+                encoding="utf-8",
+            )
+            fleurs_out = root / "fleurs-test-train.json"
+            fdoc = fetcher.fleurs_manifest(argparse.Namespace(
+                root=str(fleurs_dir),
+                out=str(fleurs_out),
+                language="ru",
+                fleurs_split="test",
+                split_override="train",
+                exclude_sentences={fetcher._normalize_text("Просто фраза")},
+                tsv=str(test_tsv),
+                ffprobe="ffprobe",
+                max_seconds_per_split=600.0,
+                max_streams=10,
+                min_duration=0.8,
+                exclude_text=["Командир"],
+            ))
+            self.assertEqual(len(fdoc["streams"]), 1)
+            self.assertEqual(fdoc["streams"][0]["id"], "fleurs-ru-test-t3")
+            self.assertEqual(fdoc["streams"][0]["split"], "train")
+
             # Canonical PCM deduplication must catch identical audio with trailing zero bytes.
             train_wav = root / "train_dup.wav"
             test_wav = root / "test_dup.wav"

@@ -165,16 +165,20 @@ def fleurs_source(language: str) -> dict:
 
 
 def fleurs_dev_spec(language: str) -> dict:
-    if language == "ru":
+    return fleurs_split_spec(language, "dev")
+
+
+def fleurs_split_spec(language: str, split_name: str = "dev") -> dict:
+    if language == "ru" and split_name == "dev":
         return FLEURS_RU_DEV
     if language not in FLEURS_LANGUAGES:
         fail(f"unsupported FLEURS language {language!r}")
     code, _ = FLEURS_LANGUAGES[language]
     return {
         "primary": "https://huggingface.co/datasets/google/fleurs",
-        "url": f"https://huggingface.co/datasets/google/fleurs/resolve/main/data/{code}/audio/dev.tar.gz",
-        "tsv_url": f"https://huggingface.co/datasets/google/fleurs/resolve/main/data/{code}/dev.tsv",
-        "metadata": f"data/{code}/dev.tsv",
+        "url": f"https://huggingface.co/datasets/google/fleurs/resolve/main/data/{code}/audio/{split_name}.tar.gz",
+        "tsv_url": f"https://huggingface.co/datasets/google/fleurs/resolve/main/data/{code}/{split_name}.tsv",
+        "metadata": f"data/{code}/{split_name}.tsv",
         "license": "CC-BY-4.0",
         "language": language,
     }
@@ -304,14 +308,17 @@ def load_librispeech_transcripts(roots: list[Path]) -> dict[str, str]:
     return transcripts
 
 
-def load_fleurs_metadata(tsv_path: Path | None, root: Path) -> tuple[dict[str, str], dict[str, str]]:
-    """Return (filename -> transcript, filename -> connected_group_id) from FLEURS dev.tsv.
+def load_fleurs_metadata(
+    tsv_path: Path | None, root: Path, split_name: str = "dev"
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Return (filename -> transcript, filename -> connected_group_id) from a FLEURS TSV.
 
     Records sharing EITHER the same utterance ID OR the same normalized
     transcript text are merged into one connected group via union-find so
     repeated prompts never cross train/tune/test splits.
     """
-    candidates = [tsv_path] if tsv_path is not None else [root / "dev.tsv", root.parent / "dev.tsv"]
+    tsv_name = f"{split_name}.tsv"
+    candidates = [tsv_path] if tsv_path is not None else [root / tsv_name, root.parent / tsv_name]
     transcripts: dict[str, str] = {}
     raw_rows: list[tuple[str, str, str]] = []
     for path in candidates:
@@ -367,9 +374,31 @@ def load_fleurs_metadata(tsv_path: Path | None, root: Path) -> tuple[dict[str, s
     return transcripts, groups
 
 
-def load_fleurs_transcripts(tsv_path: Path | None, root: Path) -> dict[str, str]:
-    transcripts, _ = load_fleurs_metadata(tsv_path, root)
+def load_fleurs_transcripts(tsv_path: Path | None, root: Path, split_name: str = "dev") -> dict[str, str]:
+    transcripts, _ = load_fleurs_metadata(tsv_path, root, split_name=split_name)
     return transcripts
+
+
+def load_fleurs_sentences(tsv_path: Path | None, root: Path, split_name: str = "dev") -> dict[str, str]:
+    """Return filename -> canonical normalized sentence text from a FLEURS TSV."""
+    tsv_name = f"{split_name}.tsv"
+    candidates = [tsv_path] if tsv_path is not None else [root / tsv_name, root.parent / tsv_name]
+    sentences: dict[str, str] = {}
+    for path in candidates:
+        if path is None or not path.is_file():
+            continue
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            cols = line.split("\t")
+            if len(cols) >= 3:
+                filename = Path(cols[1].strip()).name
+                raw_text = cols[2].strip()
+                norm_text = cols[3].strip() if len(cols) >= 4 else ""
+                norm_key = _normalize_text(norm_text or raw_text)
+                if norm_key:
+                    sentences[filename] = norm_key
+        if sentences:
+            break
+    return sentences
 
 LIBRISPEECH_ARCHIVES = {
     "dev-clean": {
@@ -1194,30 +1223,40 @@ def fleurs_manifest(args: argparse.Namespace) -> dict:
     if not wavs:
         fail(f"no .wav files under {root}")
     language = getattr(args, "language", "ru") or "ru"
+    split_name = getattr(args, "fleurs_split", "dev") or "dev"
+    split_override = getattr(args, "split_override", None)
+    exclude_sentences = {
+        _normalize_text(s)
+        for s in (getattr(args, "exclude_sentences", None) or ())
+        if _normalize_text(s)
+    }
     source = fleurs_source(language)
-    spec = fleurs_dev_spec(language)
+    spec = fleurs_split_spec(language, split_name)
     excluded_terms = list(getattr(args, "exclude_text", None) or [])
     tsv_arg = getattr(args, "tsv", None)
-    transcripts, utt_groups = load_fleurs_metadata(
-        Path(tsv_arg).expanduser().resolve() if tsv_arg else None, root
-    )
+    tsv_resolved = Path(tsv_arg).expanduser().resolve() if tsv_arg else None
+    transcripts, utt_groups = load_fleurs_metadata(tsv_resolved, root, split_name=split_name)
+    sentences = load_fleurs_sentences(tsv_resolved, root, split_name=split_name) if exclude_sentences else {}
     if excluded_terms and not transcripts:
-        fail(f"wakeword exclusion requested for FLEURS {language}, but no dev.tsv transcripts were available")
+        fail(f"wakeword exclusion requested for FLEURS {language} ({split_name}), but no {split_name}.tsv transcripts were available")
+    if exclude_sentences and not sentences:
+        fail(f"sentence deduplication requested for FLEURS {language} ({split_name}), but no {split_name}.tsv transcripts were available")
     excluded_count = 0
     unresolved_count = 0
     mapped_count = 0
     max_streams = int(getattr(args, "max_streams", 0) or 0)
-    splits = ["train", "tune", "test"]
+    splits = [split_override] if split_override else ["train", "tune", "test"]
     totals = {split: 0.0 for split in splits}
     group_split: dict[str, str] = {}
     streams = []
     skipped = 0
+    id_prefix = f"fleurs-{language}-" if split_name == "dev" else f"fleurs-{language}-{split_name}-"
     for index, path in enumerate(wavs):
         if max_streams > 0 and len(streams) >= max_streams:
             skipped += 1
             continue
+        text = transcripts.get(path.name)
         if excluded_terms:
-            text = transcripts.get(path.name)
             if not text or not _normalize_text(text):
                 unresolved_count += 1
                 skipped += 1
@@ -1225,6 +1264,11 @@ def fleurs_manifest(args: argparse.Namespace) -> dict:
             mapped_count += 1
             if _text_matches_excluded(text, excluded_terms):
                 excluded_count += 1
+                continue
+        if exclude_sentences:
+            sent_key = sentences.get(path.name)
+            if not sent_key or sent_key in exclude_sentences:
+                skipped += 1
                 continue
         duration = probe_duration(path, args.ffprobe)
         if duration < args.min_duration:
@@ -1234,7 +1278,10 @@ def fleurs_manifest(args: argparse.Namespace) -> dict:
         # split so repeated prompts cannot cross train/tune/test boundaries.
         grp = utt_groups.get(path.name, path.stem)
         chosen = None
-        if grp in group_split:
+        if split_override:
+            if args.max_seconds_per_split <= 0 or totals[split_override] + duration <= args.max_seconds_per_split:
+                chosen = split_override
+        elif grp in group_split:
             cand = group_split[grp]
             if args.max_seconds_per_split <= 0 or totals[cand] + duration <= args.max_seconds_per_split:
                 chosen = cand
@@ -1253,7 +1300,7 @@ def fleurs_manifest(args: argparse.Namespace) -> dict:
         totals[chosen] += duration
         streams.append(
             {
-                "id": f"fleurs-{language}-" + path.stem,
+                "id": id_prefix + path.stem,
                 "source_id": source["id"],
                 "path": str(path),
                 "url": spec["url"],
@@ -1261,7 +1308,7 @@ def fleurs_manifest(args: argparse.Namespace) -> dict:
                 "kind": "speech",
                 "split": chosen,
                 "language": language,
-                "group": f"fleurs:{language}:{grp}",
+                "group": f"fleurs:{language}:{split_name}:{grp}",
             }
         )
     if not streams:
@@ -1432,27 +1479,27 @@ def prepare_default_dataset(
             if not ls_root.is_dir():
                 ls_root = ls_extract
             ls_manifest = run_manifests_dir / "manifest-librispeech.json"
+            # For non-English wakewords, trim LibriSpeech slightly so target-language
+            # FLEURS real-human speech gets the majority of the 32 MiB CNEG budget.
+            ls_sec_per_spk = 90.0 if language == "en" else 40.0
             speech_manifest(argparse.Namespace(
                 root=[str(ls_root)],
                 out=str(ls_manifest),
                 ffprobe=ffprobe,
-                seconds_per_speaker=90.0,
+                seconds_per_speaker=ls_sec_per_spk,
                 min_duration=0.8,
                 exclude_text=excluded,
             ))
             return ls_manifest
 
-        def prepare_fleurs() -> Path | None:
-            # 3. Google FLEURS target-language dev audio + transcripts (CC-BY-4.0)
-            if language not in FLEURS_LANGUAGES:
-                return None
-            spec = fleurs_dev_spec(language)
-            fleurs_archive = cache_dir / "archives" / f"fleurs-{language}-dev.tar.gz"
+        def _fetch_fleurs_split(split_name: str) -> tuple[Path, Path | None]:
+            spec = fleurs_split_spec(language, split_name)
+            fleurs_archive = cache_dir / "archives" / f"fleurs-{language}-{split_name}.tar.gz"
             expected_sha = spec.get("sha256")
             need_dl = force or not fleurs_archive.exists() or (
                 expected_sha is not None and sha256_file(fleurs_archive) != expected_sha
             )
-            tsv_path: Path | None = cache_dir / "archives" / f"fleurs-{language}-dev.tsv"
+            tsv_path: Path | None = cache_dir / "archives" / f"fleurs-{language}-{split_name}.tsv"
             need_tsv = force or not tsv_path.exists()
 
             def fetch_archive() -> str:
@@ -1461,7 +1508,7 @@ def prepare_default_dataset(
                     got_sha = sha256_file(fleurs_archive)
                     if expected_sha is not None and got_sha != expected_sha:
                         fleurs_archive.unlink(missing_ok=True)
-                        fail(f"FLEURS {language} SHA256 mismatch: got {got_sha}, want {expected_sha}")
+                        fail(f"FLEURS {language} {split_name} SHA256 mismatch: got {got_sha}, want {expected_sha}")
                     return got_sha
                 return expected_sha or sha256_file(fleurs_archive)
 
@@ -1474,8 +1521,8 @@ def prepare_default_dataset(
                     return tsv_path
                 except Exception as exc:
                     if excluded:
-                        fail(f"could not fetch FLEURS {language} dev.tsv required for wakeword exclusion: {exc}")
-                    _log(f"fetch-wakeword-corpus: warning: could not fetch FLEURS {language} dev.tsv ({exc})")
+                        fail(f"could not fetch FLEURS {language} {split_name}.tsv required for wakeword exclusion: {exc}")
+                    _log(f"fetch-wakeword-corpus: warning: could not fetch FLEURS {language} {split_name}.tsv ({exc})")
                     return None
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as subpool:
@@ -1484,23 +1531,74 @@ def prepare_default_dataset(
                 archive_sha = fut_archive.result()
                 tsv_path = fut_tsv.result()
 
-            fleurs_dir = cache_dir / f"fleurs-{language}-{archive_sha[:12]}"
+            fleurs_dir = cache_dir / f"fleurs-{language}-{split_name}-{archive_sha[:12]}"
             safe_extract_tar_content_addressed(fleurs_archive, fleurs_dir, archive_sha, ".extracted")
-            fleurs_manifest_path = run_manifests_dir / f"manifest-fleurs-{language}.json"
-            # Cap FLEURS at 360 streams / 1200s per split so merged CNEG0002 stays
-            # comfortably inside the 32 MiB logical container bound for every language.
+            return fleurs_dir, tsv_path
+
+        def prepare_fleurs() -> list[Path]:
+            # 3. Google FLEURS target-language dev (train/tune/test) + test (extra
+            #    train-only real human speech for non-English targets so CNEG train
+            #    has broad target-language speaker coverage without touching held-out
+            #    tune/test splits).
+            if language not in FLEURS_LANGUAGES:
+                return []
+            want_extra_train = language != "en"
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as subpool:
+                fut_dev = subpool.submit(_fetch_fleurs_split, "dev")
+                fut_extra = subpool.submit(_fetch_fleurs_split, "test") if want_extra_train else None
+                dev_dir, dev_tsv = fut_dev.result()
+                extra_pair: tuple[Path, Path | None] | None = None
+                if fut_extra is not None:
+                    try:
+                        extra_pair = fut_extra.result()
+                    except Exception as exc:
+                        _log(f"fetch-wakeword-corpus: warning: skipping extra FLEURS {language} test->train speech ({exc})")
+
+            out_paths: list[Path] = []
+            dev_manifest_path = run_manifests_dir / f"manifest-fleurs-{language}-dev.json"
             fleurs_manifest(argparse.Namespace(
-                root=str(fleurs_dir),
-                out=str(fleurs_manifest_path),
+                root=str(dev_dir),
+                out=str(dev_manifest_path),
                 language=language,
-                tsv=str(tsv_path) if tsv_path and tsv_path.is_file() else None,
+                fleurs_split="dev",
+                tsv=str(dev_tsv) if dev_tsv and dev_tsv.is_file() else None,
                 ffprobe=ffprobe,
                 max_seconds_per_split=1200.0,
                 max_streams=360,
                 min_duration=0.8,
                 exclude_text=excluded,
             ))
-            return fleurs_manifest_path
+            out_paths.append(dev_manifest_path)
+
+            if extra_pair is not None:
+                extra_dir, extra_tsv = extra_pair
+                dev_sentences = set(
+                    load_fleurs_sentences(
+                        dev_tsv if dev_tsv and dev_tsv.is_file() else None,
+                        dev_dir,
+                        split_name="dev",
+                    ).values()
+                )
+                extra_manifest_path = run_manifests_dir / f"manifest-fleurs-{language}-test-train.json"
+                # Add up to 320 streams / 2400 s (~40 min) strictly to train, keeping
+                # dev's held-out tune/test splits completely disjoint and staying
+                # safely below the 32 MiB CNEG0002 bound.
+                fleurs_manifest(argparse.Namespace(
+                    root=str(extra_dir),
+                    out=str(extra_manifest_path),
+                    language=language,
+                    fleurs_split="test",
+                    split_override="train",
+                    exclude_sentences=dev_sentences,
+                    tsv=str(extra_tsv) if extra_tsv and extra_tsv.is_file() else None,
+                    ffprobe=ffprobe,
+                    max_seconds_per_split=2400.0,
+                    max_streams=320,
+                    min_duration=0.8,
+                    exclude_text=excluded,
+                ))
+                out_paths.append(extra_manifest_path)
+            return out_paths
 
         # Fetch and prepare the independent upstream hosts concurrently while
         # preserving deterministic manifest merge order.
@@ -1509,9 +1607,7 @@ def prepare_default_dataset(
             fut_ls = pool.submit(prepare_librispeech)
             fut_fleurs = pool.submit(prepare_fleurs)
             manifests = [fut_media.result(), fut_ls.result()]
-            fleurs_m = fut_fleurs.result()
-            if fleurs_m is not None:
-                manifests.append(fleurs_m)
+            manifests.extend(fut_fleurs.result())
 
         merge_manifests(manifests, out_manifest)
     return out_manifest
