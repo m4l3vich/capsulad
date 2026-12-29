@@ -2149,9 +2149,10 @@ class VastClient:
         if gpu_name:
             query["gpu_name"] = {"eq": gpu_name}
         else:
-            # Exclude Pascal and older GPUs (e.g. Tesla P40, compute_cap 610)
-            # that lack FP16 Tensor Cores and struggle with CUDA 12.4 / PyTorch 2.5.
-            query["compute_cap"] = {"gte": 750}
+            # Target Turing through Hopper (sm_75..sm_90): excludes ancient
+            # Pascal GPUs (sm_61, e.g. Tesla P40) and Blackwell (sm_120) which
+            # are incompatible with PyTorch 2.5.1 + CUDA 12.4 wheels.
+            query["compute_cap"] = {"gte": 750, "lte": 900}
         resp = (
             self._request("POST", "/bundles/", query, deadline=deadline)
             if deadline is not None and _accepts_kwarg(self._request, "deadline")
@@ -2576,7 +2577,7 @@ fi
 
 cd {shlex.quote(remote_src)}
 VENV=/workspace/.venv-waketrain-v1
-"$VENV/bin/python" -c "import torch, soundfile, qwen_tts, faster_whisper; assert torch.cuda.is_available(), 'CUDA unavailable on worker'; print('preflight OK:', torch.cuda.get_device_name(0))"
+"$VENV/bin/python" -c "import torch, soundfile, qwen_tts, faster_whisper; assert torch.cuda.is_available(), 'CUDA unavailable on worker'; x = torch.ones((16, 16), device='cuda', dtype=torch.float16); assert float((x @ x).sum().item()) == 4096.0, 'CUDA kernel preflight failed'; torch.cuda.synchronize(); print('preflight OK:', torch.cuda.get_device_name(0))"
 """
 
 

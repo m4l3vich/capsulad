@@ -524,7 +524,7 @@ In default (Vast.ai) mode the script:
 
 1. Generates an ephemeral Ed25519 SSH keypair (with per-attempt `known_hosts`), searches verified
    on-demand Vast.ai GPU offers (default `>= 20 GB` VRAM, `>= 16 GB` RAM, `>= 4` CPU cores,
-   `CUDA >= 12.4`, `compute_cap >= 7.5` unless `--gpu` is set, reliability `>= 95%`, `>= 40 GB`
+   `CUDA >= 12.4`, `compute_cap 7.5–9.0` unless `--gpu` is set, reliability `>= 95%`, `>= 40 GB`
    disk, `<= $0.80/hr`; tune with `--min-vram-gb`, `--max-price`, `--gpu`, `--max-runtime-minutes`),
    picks randomly from the cheapest pool of distinct hosts, attaches the ephemeral key, and
    automatically destroys and fails over to another distinct host (up to 4 attempts) if SSH

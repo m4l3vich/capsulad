@@ -684,7 +684,7 @@ class SyntheticWakewordTest(unittest.TestCase):
             offers = client.search_offers(min_vram_gb=20, disk_gb=40, max_price=0.8)
             self.assertEqual(len(offers), 1)
             self.assertEqual(calls[0][3].get("allocated_storage"), 40.0)
-            self.assertEqual(calls[0][3].get("compute_cap"), {"gte": 750})
+            self.assertEqual(calls[0][3].get("compute_cap"), {"gte": 750, "lte": 900})
             self.assertEqual(calls[0][3].get("reliability2"), {"gte": 0.95})
             inst_id = client.create_instance(101, image="pytorch/pytorch:latest", disk_gb=40, label="test")
             self.assertEqual(inst_id, 555)
