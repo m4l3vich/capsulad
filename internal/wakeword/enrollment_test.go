@@ -354,8 +354,8 @@ func TestCalibrateThreshold(t *testing.T) {
 	}
 
 	// An asymmetric high-confidence interval like (0.52, 0.97] must place the
-	// threshold at the logit midpoint (~0.855) rather than the linear midpoint
-	// (0.745), preserving balanced margin against unseen hard negatives.
+	// threshold in logit space (~0.875) rather than the linear midpoint
+	// (0.745), preserving margin against unseen hard negatives.
 	asymPos1 := evalSignal{scores: []float64{0.97, 0.97, 0.97}, wordStart: word.wordStart, wordEnd: word.wordEnd}
 	asymPos2 := evalSignal{scores: []float64{0.97, 0.97, 0.97}, wordStart: second.wordStart, wordEnd: second.wordEnd}
 	asymNeg := evalSignal{scores: []float64{0.52, 0.52, 0.52}, wordStart: -1}
@@ -365,6 +365,17 @@ func TestCalibrateThreshold(t *testing.T) {
 	}
 	if asymCal.threshold < 0.82 || asymCal.threshold > 0.90 {
 		t.Fatalf("asymmetric logit-midpoint threshold = %.3f, want inside [0.82, 0.90]", asymCal.threshold)
+	}
+
+	// Strong negative suppression on tune (lo << 0.5) must not drag the
+	// threshold down below 0.82 when positives are confident (hi = 0.97).
+	quietNeg := evalSignal{scores: []float64{0.10, 0.10, 0.10}, wordStart: -1}
+	quietCal, err := calibrateThreshold([]evalSignal{asymPos1, asymPos2}, []evalSignal{quietNeg})
+	if err != nil {
+		t.Fatalf("quiet-negative feasible interval rejected: %v", err)
+	}
+	if quietCal.threshold < 0.84 || quietCal.threshold > 0.90 {
+		t.Fatalf("quiet-negative threshold = %.3f, want inside [0.84, 0.90]", quietCal.threshold)
 	}
 }
 

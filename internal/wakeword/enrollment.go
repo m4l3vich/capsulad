@@ -1809,14 +1809,24 @@ func calibrateThreshold(words, negatives []evalSignal) (calibration, error) {
 		return calibration{best: best, bestAt: bestAt, chosen: best}, failed.err()
 	}
 	lo, hi := feasible[0], feasible[len(feasible)-1]
-	// Cap the upper endpoint at 0.985 when lo < 0.985 so saturated tiny-split
-	// positive scores near 0.9999 do not pull the logit midpoint excessively high.
-	hiTarget := hi
-	if hiTarget > 0.985 && lo < 0.985 {
+	// Clamp both endpoints before interpolating in logit space:
+	// - cap hiTarget at 0.985 so saturated positive scores near 0.9999 do not
+	//   pull the threshold excessively high;
+	// - floor loTarget at 0.50 (logit 0) so strong negative suppression on tune
+	//   (lo << 0.5) does not drag the operating threshold down into the unseen
+	//   false-activation tail.
+	// Tilt mildly (55/45 in logit space) toward hiTarget because the gate
+	// requires strict zero false activations across hundreds of held-out streams
+	// while permitting 80% recall.
+	loTarget, hiTarget := lo, hi
+	if hiTarget > 0.985 && loTarget < 0.985 {
 		hiTarget = 0.985
 	}
-	loZ, hiZ := probToLogit(lo), probToLogit(hiTarget)
-	target := logitToProb((loZ + hiZ) / 2)
+	if loTarget < 0.50 && hiTarget > 0.50 {
+		loTarget = 0.50
+	}
+	loZ, hiZ := probToLogit(loTarget), probToLogit(hiTarget)
+	target := logitToProb(0.45*loZ + 0.55*hiZ)
 	chosen := feasible[0]
 	for _, t := range feasible {
 		if math.Abs(t-target) < math.Abs(chosen-target) {
@@ -1825,7 +1835,7 @@ func calibrateThreshold(words, negatives []evalSignal) (calibration, error) {
 	}
 	return calibration{
 		threshold:     chosen,
-		feasibleWidth: probToLogit(hi) - loZ,
+		feasibleWidth: probToLogit(hi) - probToLogit(lo),
 		chosen:        measurePolicy(words, negatives, chosen),
 		best:          best,
 		bestAt:        bestAt,
