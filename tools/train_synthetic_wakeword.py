@@ -309,11 +309,435 @@ WORKER_UPLOAD_PATHS = (
 )
 
 
+class _TerminalStatusBar:
+    """Pinned 2-line light-blue status & progress bar at the bottom of a TTY.
+
+    Uses ANSI scroll regions (DECSTBM) so normal log lines scroll cleanly above
+    the bottom two rows. Automatically stays a no-op when stderr is not a TTY
+    (pipes, CI, remote SSH workers, unit tests) and restores the full scroll
+    region cleanly on exit or interrupt.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._active = False
+        self._depth = 0
+        self._stream: object | None = None
+        self._started = 0.0
+        self._fraction = 0.0
+        self._description = "Starting…"
+        self._rows = 24
+        self._cols = 80
+        self._color = "\033[96m"
+        self._color_bold = "\033[1;96m"
+        self._stop_event = threading.Event()
+        self._ticker: threading.Thread | None = None
+        self._prev_winch: object = None
+        self._size_fn = shutil.get_terminal_size
+        self._neg_converted = 0
+
+    @property
+    def active(self) -> bool:
+        return self._active
+
+    def _detect_colors(self) -> tuple[str, str]:
+        term = os.environ.get("TERM", "")
+        colorterm = os.environ.get("COLORTERM", "")
+        if "256color" in term or colorterm in ("truecolor", "24bit"):
+            return ("\033[38;5;117m", "\033[1;38;5;117m")
+        return ("\033[96m", "\033[1;96m")
+
+    def _can_enable(self, stream: object) -> bool:
+        if os.environ.get("NO_COLOR"):
+            return False
+        term = os.environ.get("TERM", "")
+        if term in ("", "dumb"):
+            return False
+        isatty = getattr(stream, "isatty", None)
+        if not callable(isatty):
+            return False
+        try:
+            if not isatty():
+                return False
+        except (OSError, ValueError):
+            return False
+        size = self._size_fn(fallback=(80, 24))
+        return size.lines >= 6 and size.columns >= 20
+
+    def _apply_scroll_region_locked(self) -> None:
+        size = self._size_fn(fallback=(80, 24))
+        self._cols = max(20, size.columns)
+        self._rows = max(6, size.lines)
+        if self._stream is None:
+            return
+        try:
+            self._stream.write(f"\033[1;{self._rows - 2}r\033[{self._rows - 2};1H")
+            self._stream.flush()
+        except (OSError, ValueError):
+            pass
+
+    def _render_locked(self) -> None:
+        if not self._active or self._stream is None:
+            return
+        size = self._size_fn(fallback=(self._cols, self._rows))
+        cols = max(20, size.columns)
+        rows = size.lines
+        if rows < 6:
+            return
+        if rows != self._rows or cols != self._cols:
+            self._cols, self._rows = cols, rows
+            try:
+                self._stream.write(f"\033[1;{rows - 2}r")
+            except (OSError, ValueError):
+                return
+        max_w = max(1, cols - 1)
+        desc_raw = f"▶ {self._description}"
+        if len(desc_raw) > max_w:
+            desc = desc_raw[: max(1, max_w - 1)] + "…"
+        else:
+            desc = desc_raw
+        frac = max(0.0, min(1.0, self._fraction))
+        pct = int(round(frac * 100))
+        elapsed = int(max(0.0, time.monotonic() - self._started))
+        suffix = f" {pct:3d}%  ({elapsed // 60:02d}:{elapsed % 60:02d})"
+        bar_w = max(10, min(48, max_w - len(suffix) - 2))
+        filled = int(round(bar_w * frac))
+        bar = "█" * filled + "░" * (bar_w - filled)
+        bar_line = f"[{bar}]{suffix}"[:max_w]
+        frame = (
+            f"\0337"
+            f"\033[{rows - 1};1H{self._color_bold}{desc}\033[K\033[0m"
+            f"\033[{rows};1H{self._color}{bar_line}\033[K\033[0m"
+            f"\0338"
+        )
+        try:
+            self._stream.write(frame)
+            self._stream.flush()
+        except (OSError, ValueError):
+            pass
+
+    def start(self, stream: object | None = None, *, description: str = "Starting…") -> None:
+        with self._lock:
+            self._depth += 1
+            if self._depth > 1:
+                return
+            target = sys.stderr if stream is None else stream
+            if not self._can_enable(target):
+                return
+            self._stream = target
+            self._color, self._color_bold = self._detect_colors()
+            self._started = time.monotonic()
+            self._fraction = 0.0
+            self._description = description
+            self._neg_converted = 0
+            self._stop_event.clear()
+            size = self._size_fn(fallback=(80, 24))
+            self._cols = max(20, size.columns)
+            self._rows = max(6, size.lines)
+            try:
+                # Reserve two blank lines before locking the scroll region so
+                # existing output above the bar is not overwritten.
+                target.write(f"\n\n\033[1;{self._rows - 2}r\033[{self._rows - 2};1H")
+                target.flush()
+            except (OSError, ValueError):
+                self._stream = None
+                return
+            self._active = True
+            self._render_locked()
+            if hasattr(signal, "SIGWINCH"):
+                try:
+                    self._prev_winch = signal.getsignal(signal.SIGWINCH)
+
+                    def _on_winch(_signum: int, _frame: object) -> None:
+                        with self._lock:
+                            if self._active:
+                                self._apply_scroll_region_locked()
+                                self._render_locked()
+
+                    signal.signal(signal.SIGWINCH, _on_winch)
+                except ValueError:
+                    self._prev_winch = None
+
+            def _tick() -> None:
+                while not self._stop_event.wait(1.0):
+                    with self._lock:
+                        if not self._active:
+                            return
+                        self._render_locked()
+
+            self._ticker = threading.Thread(target=_tick, daemon=True)
+            self._ticker.start()
+
+    def stop(self) -> None:
+        ticker: threading.Thread | None = None
+        prev_winch: object = None
+        with self._lock:
+            if self._depth <= 0:
+                return
+            self._depth -= 1
+            if self._depth > 0:
+                return
+            was_active = self._active
+            self._active = False
+            self._stop_event.set()
+            ticker = self._ticker
+            self._ticker = None
+            prev_winch = self._prev_winch
+            self._prev_winch = None
+            stream = self._stream
+            self._stream = None
+            rows = self._rows
+            if was_active and stream is not None:
+                try:
+                    stream.write(
+                        f"\033[{rows - 1};1H\033[2K"
+                        f"\033[{rows};1H\033[2K"
+                        f"\033[r\033[{max(1, rows - 1)};1H\033[0m"
+                    )
+                    stream.flush()
+                except (OSError, ValueError):
+                    pass
+        if ticker is not None:
+            ticker.join(timeout=0.5)
+        if prev_winch is not None and hasattr(signal, "SIGWINCH"):
+            try:
+                signal.signal(signal.SIGWINCH, prev_winch)
+            except ValueError:
+                pass
+
+    def __enter__(self) -> "_TerminalStatusBar":
+        self.start()
+        return self
+
+    def __exit__(self, _exc_type: object, _exc: object, _tb: object) -> bool:
+        self.stop()
+        return False
+
+    def set_progress(self, fraction: float, description: str, *, allow_reset: bool = False) -> None:
+        with self._lock:
+            clamped = max(0.0, min(1.0, float(fraction)))
+            if allow_reset or clamped >= self._fraction:
+                self._fraction = clamped
+            if description:
+                self._description = description
+            if self._active:
+                self._render_locked()
+
+    def write_line(self, text: str) -> None:
+        out = text if text.endswith("\n") else text + "\n"
+        with self._lock:
+            if not self._active or self._stream is None:
+                try:
+                    sys.stderr.write(out)
+                    sys.stderr.flush()
+                except (OSError, ValueError):
+                    pass
+                return
+            try:
+                self._stream.write(out)
+                self._stream.flush()
+            except (OSError, ValueError):
+                pass
+            self._render_locked()
+
+    def observe_line(self, line: str) -> None:
+        """Update progress bar fraction & description from local or remote log output."""
+        s = line.strip()
+        if not s:
+            return
+        if "searching Vast.ai GPU offers" in s:
+            self.set_progress(0.02, "Searching Vast.ai GPU offers…")
+            return
+        m = re.search(r"renting Vast\.ai offer \d+ \(([^)]+)\)", s)
+        if m:
+            self.set_progress(0.04, f"Renting Vast.ai worker ({m.group(1)})…")
+            return
+        if "switching to another host" in s:
+            self.set_progress(0.04, "Host failed bootstrap; switching to another Vast.ai host…", allow_reset=True)
+            return
+        m = re.search(r"Vast\.ai instance (\d+) status:\s*(\S+)", s)
+        if m:
+            self.set_progress(0.06, f"Waiting for Vast.ai instance {m.group(1)} ({m.group(2)})…")
+            return
+        if "SSH connected to " in s:
+            self.set_progress(0.08, "SSH connected; uploading wakeword sources…")
+            return
+        if "uploading Capsulad wakeword sources" in s:
+            self.set_progress(0.09, "Uploading Capsulad wakeword sources…")
+            return
+        if "bootstrapping Go, ffmpeg" in s:
+            self.set_progress(0.11, "Bootstrapping worker (ffmpeg, Go, Qwen3-TTS, Whisper, CUDA)…")
+            return
+        m = re.search(r"preflight OK:\s*(.+)$", s)
+        if m:
+            self.set_progress(0.18, f"Worker GPU ready ({m.group(1).strip()}); starting job…")
+            return
+        if "building native Capsulad tools" in s:
+            self.set_progress(0.19, "Building native Go tools & fetching negative datasets…")
+            return
+        m = re.search(r"fetch-wakeword-corpus:\s+(\S+):\s+.+\((\d+)%,\s*([^)]+)\)", s)
+        if m:
+            pct = int(m.group(2))
+            self.set_progress(
+                0.19 + 0.09 * (pct / 100.0),
+                f"Downloading {m.group(1)} ({pct}%, {m.group(3)})…",
+            )
+            return
+        if "reserving independent negative takes" in s:
+            self.set_progress(0.28, "Building warm CNEG0002 negative corpus…")
+            return
+        if "build-wakeword-negatives: converted " in s:
+            self._neg_converted += 1
+            frac = 0.29 + 0.06 * min(1.0, self._neg_converted / 760.0)
+            self.set_progress(frac, f"Converting negative corpus audio ({self._neg_converted} clips)…")
+            return
+        if "loading Whisper ASR verifier" in s:
+            self.set_progress(0.36, "Loading Whisper ASR verifier on GPU…")
+            return
+        if re.search(r"loading .+ on (cuda|cpu)$", s):
+            self.set_progress(0.38, "Loading Qwen3-TTS model on GPU…")
+            return
+        m = re.search(r"generated (\d+)/(\d+) verified positive takes", s)
+        if m:
+            done, total = int(m.group(1)), max(1, int(m.group(2)))
+            self.set_progress(0.40 + 0.12 * (done / total), f"Synthesizing & verifying positive takes ({done}/{total})…")
+            return
+        m = re.search(r"synthesizing (\d+) same-voice confusable", s)
+        if m:
+            self.set_progress(0.52, f"Synthesizing {m.group(1)} confusable hard negatives…")
+            return
+        m = re.search(r"synthesized (\d+)/(\d+) conf negatives", s)
+        if m:
+            done, total = int(m.group(1)), max(1, int(m.group(2)))
+            self.set_progress(0.52 + 0.14 * (done / total), f"Synthesizing confusable hard negatives ({done}/{total})…")
+            return
+        m = re.search(r"synthesized (\d+)/(\d+) cmd negatives", s)
+        if m:
+            done, total = int(m.group(1)), max(1, int(m.group(2)))
+            self.set_progress(0.66 + 0.06 * (done / total), f"Synthesizing everyday commands ({done}/{total})…")
+            return
+        if "training and evaluating the Capsulad classifier" in s:
+            self.set_progress(0.72, "Starting native waketrain classifier…")
+            return
+        m = re.match(r"^(validate|prepare|augment|embed|negatives|train|calibrate|finaltest)\s+(\d+)%$", s)
+        if m:
+            stage, pct = m.group(1), int(m.group(2))
+            stage_map = {
+                "validate": (0.72, 0.73, "Validating enrollment takes"),
+                "prepare": (0.73, 0.74, "Preparing train/tune/test splits"),
+                "augment": (0.74, 0.75, "Augmenting training takes"),
+                "embed": (0.75, 0.81, "Extracting openWakeWord embeddings"),
+                "negatives": (0.81, 0.82, "Assembling negative training pool"),
+                "train": (0.82, 0.93, "Training candidate wakeword classifiers"),
+                "calibrate": (0.93, 0.95, "Calibrating detection threshold on tune split"),
+                "finaltest": (0.95, 0.96, "Evaluating held-out final test"),
+            }
+            lo, hi, label = stage_map[stage]
+            self.set_progress(lo + (hi - lo) * (pct / 100.0), f"{label} ({pct}%)…")
+            return
+        if "downloading trained artifact" in s:
+            self.set_progress(0.97, "Downloading & validating trained wakeword model…")
+            return
+        if "destroying Vast.ai instance" in s:
+            self.set_progress(0.99, "Destroying Vast.ai instance…")
+            return
+        if "ready: " in s:
+            self.set_progress(1.0, "Done! Wakeword model ready")
+
+
+_STATUS_BAR = _TerminalStatusBar()
+
+
 def note(message: str) -> None:
-    try:
-        print(f"synthetic-wakeword: {message}", file=sys.stderr, flush=True)
-    except (OSError, ValueError):
-        pass
+    line = f"synthetic-wakeword: {message}"
+    _STATUS_BAR.observe_line(line)
+    _STATUS_BAR.write_line(line)
+
+
+def _run_streaming_to_bar(
+    command: list[str | Path],
+    *,
+    cwd: Path = ROOT,
+    env: dict[str, str] | None = None,
+    timeout: float | None = None,
+    input_bytes: bytes | None = None,
+) -> int:
+    """Run a subprocess while streaming output through _STATUS_BAR with process-group timeout."""
+    stdin_mode = subprocess.PIPE if input_bytes is not None else subprocess.DEVNULL
+    with subprocess.Popen(
+        [str(c) for c in command],
+        cwd=cwd,
+        env=env,
+        stdin=stdin_mode,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    ) as proc:
+        timed_out = threading.Event()
+        timer: threading.Timer | None = None
+        if timeout is not None:
+            def _kill_timeout() -> None:
+                timed_out.set()
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+
+            timer = threading.Timer(max(0.01, float(timeout)), _kill_timeout)
+            timer.daemon = True
+            timer.start()
+        try:
+            if input_bytes is not None and proc.stdin is not None:
+                def _feed_stdin() -> None:
+                    try:
+                        assert proc.stdin is not None
+                        proc.stdin.write(input_bytes)
+                        proc.stdin.flush()
+                    except OSError:
+                        pass
+                    finally:
+                        try:
+                            if proc.stdin is not None:
+                                proc.stdin.close()
+                        except OSError:
+                            pass
+
+                threading.Thread(target=_feed_stdin, daemon=True).start()
+            assert proc.stdout is not None
+            buf = bytearray()
+            while True:
+                chunk = proc.stdout.read1(4096) if hasattr(proc.stdout, "read1") else proc.stdout.read(4096)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                while True:
+                    nl = buf.find(b"\n")
+                    if nl < 0:
+                        break
+                    raw_line = bytes(buf[:nl])
+                    del buf[: nl + 1]
+                    text = raw_line.decode("utf-8", errors="replace").split("\r")[-1]
+                    _STATUS_BAR.observe_line(text)
+                    _STATUS_BAR.write_line(text)
+            if buf:
+                text = bytes(buf).decode("utf-8", errors="replace").split("\r")[-1]
+                if text:
+                    _STATUS_BAR.observe_line(text)
+                    _STATUS_BAR.write_line(text)
+            status = proc.wait()
+        except BaseException:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            proc.wait()
+            raise
+        finally:
+            if timer is not None:
+                timer.cancel()
+        if timed_out.is_set():
+            raise subprocess.TimeoutExpired(command, timeout or 0.0)
+        return status
 
 
 def run(
@@ -323,6 +747,11 @@ def run(
     env: dict[str, str] | None = None,
     timeout: float | None = None,
 ) -> None:
+    if _STATUS_BAR.active:
+        status = _run_streaming_to_bar(command, cwd=cwd, env=env, timeout=timeout)
+        if status:
+            raise subprocess.CalledProcessError(status, command)
+        return
     # Subprocesses must not outlive a cancelled or timed-out job.
     with subprocess.Popen(
         [str(c) for c in command], cwd=cwd, env=env, stdin=subprocess.DEVNULL, start_new_session=True
@@ -1607,7 +2036,7 @@ def train(args: argparse.Namespace) -> None:
     if output.exists() or output.is_symlink():
         raise ValueError(f"output already exists: {output}; choose a new run directory")
     output.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".wakeword-", dir=output.parent) as temp:
+    with _STATUS_BAR, tempfile.TemporaryDirectory(prefix=".wakeword-", dir=output.parent) as temp:
         work = Path(temp)
         result = work / "result"
         result.mkdir()
@@ -1657,8 +2086,8 @@ def train(args: argparse.Namespace) -> None:
             try:
                 assert proc.stdout is not None
                 for line in proc.stdout:
-                    sys.stderr.write(line)
-                    sys.stderr.flush()
+                    _STATUS_BAR.observe_line(line)
+                    _STATUS_BAR.write_line(line)
                     log_lines.append(line)
                 status = proc.wait()
             except KeyboardInterrupt:
@@ -3117,7 +3546,7 @@ def run_on_vast(args: argparse.Namespace) -> None:
     remote_conf = f"{remote_run_dir}/confusables.txt"
     instance_label = f"capsulad-ww-{args.model_id}-{run_id}"
 
-    with tempfile.TemporaryDirectory(prefix="capsulad-vast-") as tmp:
+    with _STATUS_BAR, tempfile.TemporaryDirectory(prefix="capsulad-vast-") as tmp:
         tmp_dir = Path(tmp)
         key_path = tmp_dir / "id_ed25519"
         run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key_path], timeout=30)
@@ -3190,17 +3619,26 @@ def run_on_vast(args: argparse.Namespace) -> None:
                 )
 
             note("bootstrapping Go, ffmpeg, Qwen3-TTS, Whisper and CUDA preflight on worker")
+            boot_script = _remote_bootstrap_script(remote_src).encode("utf-8")
             try:
-                boot = subprocess.run(
-                    [*cmd, "bash -s"],
-                    input=_remote_bootstrap_script(remote_src).encode("utf-8"),
-                    timeout=remaining_s(600),
-                    check=False,
-                )
+                if _STATUS_BAR.active:
+                    boot_rc = _run_streaming_to_bar(
+                        [*cmd, "bash -s"],
+                        timeout=remaining_s(600),
+                        input_bytes=boot_script,
+                    )
+                else:
+                    boot = subprocess.run(
+                        [*cmd, "bash -s"],
+                        input=boot_script,
+                        timeout=remaining_s(600),
+                        check=False,
+                    )
+                    boot_rc = boot.returncode
             except subprocess.TimeoutExpired as exc:
                 raise VastError("remote worker bootstrap timed out") from exc
-            if boot.returncode != 0:
-                raise VastError(f"remote worker bootstrap failed (exit {boot.returncode})")
+            if boot_rc != 0:
+                raise VastError(f"remote worker bootstrap failed (exit {boot_rc})")
             return cmd
 
         def _destroy_before_failover(failed_id: int, failed_label: str) -> None:

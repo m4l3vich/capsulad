@@ -1817,6 +1817,52 @@ class SyntheticWakewordTest(unittest.TestCase):
             with self.assertRaisesRegex(job.corpus.CorpusError, "at least two noise files in test"):
                 job.reserve_enrollment([s for s in streams if s["kind"] != "noise" or s["split"] != "test"], opts.seed)
 
+    def test_terminal_status_bar_scroll_region_and_progress(self):
+        class FakeTTY(io.StringIO):
+            def isatty(self) -> bool:
+                return True
+
+        orig_term = os.environ.get("TERM")
+        orig_nocolor = os.environ.get("NO_COLOR")
+        os.environ["TERM"] = "xterm-256color"
+        os.environ.pop("NO_COLOR", None)
+        try:
+            # Non-TTY stream must stay inactive.
+            bar_nontty = job._TerminalStatusBar()
+            bar_nontty.start(io.StringIO())
+            self.assertFalse(bar_nontty.active)
+            bar_nontty.stop()
+
+            # TTY stream sets scroll region 1..22, draws light-blue rows 23 & 24, tracks progress, and restores \033[r.
+            tty = FakeTTY()
+            bar = job._TerminalStatusBar()
+            bar._size_fn = lambda fallback=(80, 24): os.terminal_size((80, 24))
+            bar.start(tty)
+            try:
+                self.assertTrue(bar.active)
+                bar.observe_line("synthetic-wakeword: renting Vast.ai offer 123 (RTX_4090, $0.450/hr, 16 vCPU, US)")
+                bar.observe_line("synthetic-wakeword: generated 48/96 verified positive takes (asr_rej=1, trim_rej=0)")
+                bar.observe_line("  train       50%")
+                bar.write_line("plain log line")
+                self.assertGreater(bar._fraction, 0.80)
+                self.assertIn("Training candidate wakeword classifiers (50%)", bar._description)
+            finally:
+                bar.stop()
+            self.assertFalse(bar.active)
+            rendered = tty.getvalue()
+            self.assertIn("\033[1;22r", rendered)          # scroll region reserves bottom 2 lines
+            self.assertIn("\033[23;1H\033[1;38;5;117m", rendered)  # light-blue description on line rows-1
+            self.assertIn("\033[24;1H\033[38;5;117m[", rendered)   # light-blue progress bar on line rows
+            self.assertIn("plain log line\n", rendered)
+            self.assertIn("\033[r", rendered)             # scroll region restored cleanly on stop
+        finally:
+            if orig_term is None:
+                os.environ.pop("TERM", None)
+            else:
+                os.environ["TERM"] = orig_term
+            if orig_nocolor is not None:
+                os.environ["NO_COLOR"] = orig_nocolor
+
 
 if __name__ == "__main__":
     unittest.main()
