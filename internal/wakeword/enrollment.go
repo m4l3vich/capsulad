@@ -45,17 +45,17 @@ const (
 	// gently for larger offline/synthetic enrollments.
 	augmentTarget           = 320
 	augmentPerTakeFloor     = 16
-	augmentMaxSignals       = 640
+	augmentMaxSignals       = 768
 	augmentPerTakeCap       = 96
-	augmentFalseMaxSignals  = 540
+	augmentFalseMaxSignals  = 800
 	augmentFalsePerTakeCap  = 6
 
-	trainingEpochs          = 40
+	trainingEpochs          = 50
 	trainingBatchSize       = 64
 	trainingLearningRate    = 0.001
-	trainingPositiveWeight  = 1.25
+	trainingPositiveWeight  = 1.75
 	trainingNegativesPerPos = 6
-	trainingWeightDecay     = 1e-3
+	trainingWeightDecay     = 3e-4
 	trainingLabelSmoothing  = 0.03
 	trainingGradClip        = 2.0
 	trainingEMADecay        = 0.99

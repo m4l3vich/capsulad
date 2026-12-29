@@ -3457,7 +3457,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--tts-model", default=DEFAULT_MODEL, help="Qwen3-TTS VoiceDesign Hub ID or local snapshot")
     parser.add_argument("--tts-revision", help="optional Hugging Face commit, branch or tag")
     parser.add_argument("--device", default="cuda", choices=("cuda", "cpu"), help="synthesis device; fitting always uses CPU")
-    parser.add_argument("--takes", type=int, default=64, help="number of verified positive utterances (default: 64)")
+    parser.add_argument("--takes", type=int, default=96, help="number of verified positive utterances (default: 96)")
     parser.add_argument("--batch-size", type=int, default=6, help="TTS utterances per GPU batch (default: 6)")
     parser.add_argument("--confusable-voices", type=int, default=3, help="distinct TTS voices per confusable phrase (default: 3)")
     parser.add_argument("--seed", type=int, default=1)
