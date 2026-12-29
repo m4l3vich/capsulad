@@ -206,9 +206,9 @@ class SyntheticWakewordTest(unittest.TestCase):
             # and allow moderate inter-word pauses when multi_word=True.
             clean_word = [0.01] * 10 + [0.8] * 25 + [0.15] * 4 + [0.9] * 25 + [0.01] * 10
             self.assertEqual(job._find_positive_active_span(clean_word, multi_word=False), (10, 63))
-            # Soft 15% onset consonant is kept, while a 100 ms quiet 15% trailing breath tail is trimmed.
-            breath_tail = [0.01] * 10 + [0.15] * 3 + [0.9] * 35 + [0.15] * 10 + [0.01] * 10
-            self.assertEqual(job._find_positive_active_span(breath_tail, multi_word=False), (10, 47))
+            # Soft 15% onset consonant and unstressed 15% final vowel must both be preserved.
+            unstressed_tail = [0.01] * 10 + [0.15] * 3 + [0.9] * 35 + [0.15] * 6 + [0.01] * 10
+            self.assertEqual(job._find_positive_active_span(unstressed_tail, multi_word=False), (10, 53))
             detached_exhale = (
                 [0.01] * 10 + [0.9] * 45 + [0.05] * 7 + [0.14] * 4 + [0.05] * 6 + [0.5] * 20 + [0.01] * 10
             )

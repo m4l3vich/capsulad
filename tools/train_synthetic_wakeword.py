@@ -912,10 +912,8 @@ def _find_positive_active_span(rms: list[float], *, multi_word: bool = False) ->
         for j in range(len(core) - 1):
             if core[j + 1] - core[j] > max_core_gap:
                 return None
-        # Keep the 12% onset so soft initial consonants are preserved, but end at
-        # the 20% core boundary so quiet trailing breath/exhale tails do not push
-        # trimWord's wordEnd past the spoken vowel and trigger premature-fire errors.
-        return active[0], core[-1]
+    # Keep the 12% active boundary on both ends so quiet unstressed final vowels
+    # (e.g. final "-а" in "Крыса") are never chopped off.
     return active[0], active[-1]
 
 
@@ -956,9 +954,10 @@ def _trim_positive_tts_pcm(pcm, rate: int, *, multi_word: bool = False):
     if span is None:
         return None
     first_frame, last_frame = span
-    margin = int(0.03 * rate)  # keep 30 ms natural onset/decay
-    lo = max(0, first_frame * hop - margin)
-    hi = min(pcm.size, last_frame * hop + frame + margin)
+    lead_margin = int(0.03 * rate)  # keep 30 ms natural onset
+    tail_margin = int(0.01 * rate)  # tight 10 ms tail so breath does not stretch wordEnd
+    lo = max(0, first_frame * hop - lead_margin)
+    hi = min(pcm.size, last_frame * hop + frame + tail_margin)
     dur = (hi - lo) / rate
     if not 0.18 <= dur <= 1.35:
         return None
