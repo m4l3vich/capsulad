@@ -135,6 +135,24 @@ class SyntheticWakewordTest(unittest.TestCase):
         )
         self.assertFalse(job.asr_contains_exact_word("командировка завтра", "Командир"))
 
+        # Negative ASR collision check must catch TTS clips garbled into wakeword near-homophones
+        # while keeping faithful pronunciations of legitimate confusables.
+        self.assertTrue(job.asr_negative_collides_with_word("Крися.", "Крыса", "риса"))
+        self.assertTrue(job.asr_negative_collides_with_word("Крисо!", "Крыса", "к рису"))
+        self.assertTrue(job.asr_negative_collides_with_word("Крису.", "Крыса", "к рису"))
+        self.assertTrue(job.asr_negative_collides_with_word("Крысь.", "Крыса", "грызть"))
+        self.assertTrue(job.asr_negative_collides_with_word("Ох, Криса...", "Крыса", "как риса"))
+        self.assertFalse(job.asr_negative_collides_with_word("Кресло.", "Крыса", "кресло"))
+        self.assertFalse(job.asr_negative_collides_with_word("На крыше лежит снег.", "Крыса", "На крыше лежит снег"))
+        self.assertFalse(job.asr_negative_collides_with_word("Риса!", "Крыса", "риса"))
+
+        # Short 5-letter words with a user confusable list must not inject unpronounceable 3-letter fragments.
+        krysa_confs = {job.normalize_transcript(c) for c in job.generate_confusables("Крыса", "ru", ["кресло", "риса"])}
+        self.assertNotIn("кры", krysa_confs)
+        self.assertNotIn("ыса", krysa_confs)
+        self.assertNotIn("тныса", krysa_confs)
+        self.assertIn("кресло", krysa_confs)
+
         # Short unsegmented CJK and agglutinative Hangul wakewords must be excluded everywhere.
         zh_phrases = job.everyday_negatives("音乐", "zh")
         self.assertFalse(any("音乐" in p for p in zh_phrases))

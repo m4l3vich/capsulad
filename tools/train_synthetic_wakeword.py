@@ -458,6 +458,50 @@ def asr_contains_exact_word(transcript: str, word: str) -> bool:
     return fetcher.text_contains_phrase(transcript, word, allow_compound_substring=False)
 
 
+def _phonetic_skeleton(text: str) -> str:
+    """Collapse unstressed Russian/Latin vowel reductions into a phonetic skeleton."""
+    s = transliterate_word(normalize_transcript(text).replace(" ", ""))
+    s = s.replace("ya", "a").replace("yu", "u").replace("yo", "o").replace("ye", "e")
+    s = re.sub(r"[ao]", "a", s)
+    s = re.sub(r"[eiy]", "i", s)
+    return re.sub(r"[^a-z0-9]", "", s)
+
+
+def asr_negative_collides_with_word(transcript: str, word: str, intended_text: str = "") -> bool:
+    """Return True if a negative clip's ASR transcript spoke the wakeword or a garbled near-homophone.
+
+    Catches both exact wakeword mentions and cases where TTS mispronounced a
+    confusable into a wakeword near-homophone (e.g. 'риса' -> 'Крися.',
+    'к рису' -> 'Крисо!'/'Крису.', 'грызть' -> 'Крысь.' for 'Крыса'), while
+    preserving faithful pronunciations of legitimate confusables like 'кресло'.
+    """
+    if asr_contains_exact_word(transcript, word) or asr_matches_word(transcript, word):
+        return True
+    norm_t = normalize_transcript(transcript)
+    norm_w = normalize_transcript(word)
+    if not norm_t or not norm_w:
+        return False
+    sk_w = _phonetic_skeleton(norm_w)
+    if not sk_w or len(sk_w) < 4:
+        return False
+    intended_tokens = {
+        _phonetic_skeleton(tok)
+        for tok in normalize_transcript(intended_text).split()
+        if tok
+    }
+    candidates = [norm_t] + (norm_t.split() if len(norm_w.split()) == 1 else [])
+    for cand in candidates:
+        sk_c = _phonetic_skeleton(cand)
+        if not sk_c:
+            continue
+        if sk_c == sk_w:
+            return True
+        if len(sk_w) >= 4 and sk_c.startswith(sk_w[:-1]) and len(sk_c) <= len(sk_w) + 1:
+            if sk_c not in intended_tokens:
+                return True
+    return False
+
+
 def _is_near_homophone(phrase: str, target: str) -> bool:
     """Return True if phrase is acoustically too close to target to be a valid negative.
 
@@ -534,36 +578,40 @@ def generate_confusables(word: str, language: str, extra: list[str] | None = Non
         more = f" (+{len(skipped_homophones) - 8} more)" if len(skipped_homophones) > 8 else ""
         note(f"skipped {len(skipped_homophones)} near-homophone confusables too close to {word!r}: {preview}{more}")
 
-    # 1. Partial truncations (<= 60% of length) teach the model not to fire on
-    #    half-spoken prefixes/suffixes without colliding with the full word.
+    # 1. Partial truncations (<= 60% of length) for 6+ letter words teach the
+    #    model not to fire on half-spoken prefixes/suffixes without feeding TTS
+    #    unpronounceable 3-letter fragments (e.g. 'Кры'/'ыса' for 5-letter 'Крыса').
     tokens = word.strip().split()
     base = tokens[-1] if tokens else word.strip()
-    if len(base) >= 5:
+    if len(base) >= 6:
         max_cut = max(3, int(len(base) * 0.60))
         for cut in sorted({3, 4, max_cut}):
             if 3 <= cut <= max_cut < len(base):
                 add(base[:cut], auto_items)
-                add(base[len(base) - cut:], auto_items)
+                suffix = base[len(base) - cut:]
+                if suffix and suffix[0].casefold() not in ("ы", "ь", "ъ"):
+                    add(suffix, auto_items)
     if len(tokens) >= 2:
         for tok in tokens:
             if len(tok) >= 3:
                 add(tok, auto_items)
 
-    # 2. Strong consonant-place swaps (never unstressed vowel swaps) on two
-    #    consonants at once so the word is clearly distinct.
-    swap_map = STRONG_CONSONANT_SWAPS_RU if language == "ru" else STRONG_CONSONANT_SWAPS_LATIN
-    lowered = base.casefold()
-    swap_positions = [i for i, ch in enumerate(lowered) if ch in swap_map]
-    if len(swap_positions) >= 2:
-        chars = list(lowered)
-        for pos in swap_positions[:2]:
-            chars[pos] = swap_map[chars[pos]]
-        add("".join(chars), auto_items)
-        if len(swap_positions) >= 3:
-            chars2 = list(lowered)
-            for pos in swap_positions[-2:]:
-                chars2[pos] = swap_map[chars2[pos]]
-            add("".join(chars2), auto_items)
+    # 2. Strong consonant-place swaps (only when no user confusable list was
+    #    supplied, avoiding invented gibberish like 'тныса' when real words exist).
+    if not user_items:
+        swap_map = STRONG_CONSONANT_SWAPS_RU if language == "ru" else STRONG_CONSONANT_SWAPS_LATIN
+        lowered = base.casefold()
+        swap_positions = [i for i, ch in enumerate(lowered) if ch in swap_map]
+        if len(swap_positions) >= 2:
+            chars = list(lowered)
+            for pos in swap_positions[:2]:
+                chars[pos] = swap_map[chars[pos]]
+            add("".join(chars), auto_items)
+            if len(swap_positions) >= 3:
+                chars2 = list(lowered)
+                for pos in swap_positions[-2:]:
+                    chars2[pos] = swap_map[chars2[pos]]
+                add("".join(chars2), auto_items)
 
     # 3. Curated real words & other assistant wakewords in the target language.
     fallback_items: list[str] = []
@@ -1339,6 +1387,7 @@ def generate(args: argparse.Namespace, work: Path, waketrain_bin: Path | None = 
             phrase_style_cursor: dict[str, int] = {}
             phrase_target: dict[str, int] = {}
             phrase_accepted: dict[str, int] = {}
+            phrase_asr_dropped: dict[str, int] = {}
             pending: list[tuple[str, int, str]] = []
             scheduled_total = 0
             for p_idx, phrase in enumerate(phrases):
@@ -1347,6 +1396,7 @@ def generate(args: argparse.Namespace, work: Path, waketrain_bin: Path | None = 
                 phrase_voice_pools[phrase] = order
                 phrase_style_cursor[phrase] = p_idx
                 phrase_accepted[phrase] = 0
+                phrase_asr_dropped[phrase] = 0
                 want = min(repeats_per_phrase, max(0, target_count - scheduled_total))
                 phrase_target[phrase] = want
                 scheduled_total += want
@@ -1400,8 +1450,9 @@ def generate(args: argparse.Namespace, work: Path, waketrain_bin: Path | None = 
                     transcript = ""
                     if asr_transcribe is not None:
                         transcript = asr_transcribe(dst)
-                        if asr_contains_exact_word(transcript, args.word) or asr_matches_word(transcript, args.word):
+                        if asr_negative_collides_with_word(transcript, args.word, text):
                             synth_neg_asr_dropped += 1
+                            phrase_asr_dropped[text] = phrase_asr_dropped.get(text, 0) + 1
                             dst.unlink(missing_ok=True)
                             enqueue_replacement(text)
                             continue
@@ -1422,13 +1473,25 @@ def generate(args: argparse.Namespace, work: Path, waketrain_bin: Path | None = 
                 note(f"synthesized {len(receipts_out)}/{scheduled_total} {prefix} negatives ({attempts} attempts)")
 
             if require_all_phrases:
-                missing = [p for p, want in phrase_target.items() if want > 0 and phrase_accepted.get(p, 0) == 0]
+                asr_skipped = [
+                    p for p, want in phrase_target.items()
+                    if want > 0 and phrase_accepted.get(p, 0) == 0 and phrase_asr_dropped.get(p, 0) > 0
+                ]
+                missing = [
+                    p for p, want in phrase_target.items()
+                    if want > 0 and phrase_accepted.get(p, 0) == 0 and phrase_asr_dropped.get(p, 0) == 0
+                ]
                 under = [
                     f"{p} ({phrase_accepted.get(p, 0)}/{want})"
                     for p, want in phrase_target.items()
-                    if want > 0 and phrase_accepted.get(p, 0) < want
+                    if want > 0 and 0 < phrase_accepted.get(p, 0) < want
                 ]
-                if missing:
+                if asr_skipped:
+                    note(
+                        f"warning: dropped {len(asr_skipped)} {prefix} phrase(s) whose TTS clips collided with "
+                        f"{args.word!r} under ASR: {', '.join(asr_skipped[:10])}"
+                    )
+                if missing or not receipts_out:
                     raise RuntimeError(
                         f"failed to synthesize any usable {prefix} negative clips for {len(missing)} phrase(s): "
                         f"{', '.join(missing[:10])}"

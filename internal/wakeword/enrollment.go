@@ -50,12 +50,12 @@ const (
 	augmentFalseMaxSignals  = 1050
 	augmentFalsePerTakeCap  = 6
 
-	trainingEpochs          = 50
+	trainingEpochs          = 40
 	trainingBatchSize       = 64
 	trainingLearningRate    = 0.001
-	trainingPositiveWeight  = 1.75
+	trainingPositiveWeight  = 1.25
 	trainingNegativesPerPos = 6
-	trainingWeightDecay     = 3e-4
+	trainingWeightDecay     = 1e-3
 	trainingLabelSmoothing  = 0.03
 	trainingGradClip        = 2.0
 	trainingEMADecay        = 0.99
