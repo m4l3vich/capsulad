@@ -365,13 +365,17 @@ class _TerminalStatusBar:
         return size.lines >= 6 and size.columns >= 20
 
     def _apply_scroll_region_locked(self) -> None:
+        old_rows = self._rows
         size = self._size_fn(fallback=(80, 24))
         self._cols = max(20, size.columns)
         self._rows = max(6, size.lines)
         if self._stream is None:
             return
         try:
-            self._stream.write(f"\033[1;{self._rows - 2}r\033[{self._rows - 2};1H")
+            clear_old = ""
+            if old_rows >= 6 and old_rows != self._rows:
+                clear_old = f"\033[{old_rows - 1};1H\033[2K\033[{old_rows};1H\033[2K"
+            self._stream.write(f"{clear_old}\033[1;{self._rows - 2}r\033[{self._rows - 2};1H")
             self._stream.flush()
         except (OSError, ValueError):
             pass
@@ -385,9 +389,13 @@ class _TerminalStatusBar:
         if rows < 6:
             return
         if rows != self._rows or cols != self._cols:
+            old_rows = self._rows
             self._cols, self._rows = cols, rows
             try:
-                self._stream.write(f"\033[1;{rows - 2}r")
+                clear_old = ""
+                if old_rows >= 6 and old_rows != rows:
+                    clear_old = f"\033[{old_rows - 1};1H\033[2K\033[{old_rows};1H\033[2K"
+                self._stream.write(f"{clear_old}\033[1;{rows - 2}r\033[{rows - 2};1H")
             except (OSError, ValueError):
                 return
         max_w = max(1, cols - 1)
@@ -534,7 +542,9 @@ class _TerminalStatusBar:
                     pass
                 return
             try:
-                self._stream.write(out)
+                # Always anchor at the last row of the scroll region before writing
+                # so logs scroll cleanly above the bottom status bar.
+                self._stream.write(f"\033[{self._rows - 2};1H\033[K{out}")
                 self._stream.flush()
             except (OSError, ValueError):
                 pass
@@ -568,9 +578,30 @@ class _TerminalStatusBar:
         if "bootstrapping Go, ffmpeg" in s:
             self.set_progress(0.11, "Bootstrapping worker (ffmpeg, Go, Qwen3-TTS, Whisper, CUDA)…")
             return
+        if "bootstrap: installing apt" in s:
+            self.set_progress(0.12, "Bootstrapping worker (installing ffmpeg/sox, Go, Python deps)…")
+            return
+        if "bootstrap: apt packages ready" in s:
+            self.set_progress(0.13, "Worker system packages ready; finishing Go/Python setup…")
+            return
+        if "bootstrap: Go ready" in s:
+            self.set_progress(0.14, "Worker Go toolchain ready; finishing Python deps…")
+            return
+        if "bootstrap: installing Python packages" in s:
+            self.set_progress(0.15, "Installing Qwen3-TTS & Whisper packages on worker…")
+            return
+        if "bootstrap: Python packages ready" in s:
+            self.set_progress(0.16, "Worker Python packages ready; running CUDA preflight…")
+            return
+        if "bootstrap: running CUDA preflight" in s:
+            self.set_progress(0.17, "Running CUDA FP16 preflight check on worker GPU…")
+            return
         m = re.search(r"preflight OK:\s*(.+)$", s)
         if m:
             self.set_progress(0.18, f"Worker GPU ready ({m.group(1).strip()}); starting job…")
+            return
+        if "running automatic dataset fetch" in s:
+            self.set_progress(0.18, "Starting automatic dataset fetch, synthesis & training…")
             return
         if "building native Capsulad tools" in s:
             self.set_progress(0.19, "Building native Go tools & fetching negative datasets…")
@@ -590,6 +621,9 @@ class _TerminalStatusBar:
             self._neg_converted += 1
             frac = 0.29 + 0.06 * min(1.0, self._neg_converted / 760.0)
             self.set_progress(frac, f"Converting negative corpus audio ({self._neg_converted} clips)…")
+            return
+        if "wakeword-negatives: wrote " in s:
+            self.set_progress(0.35, "Negative corpus built; preparing TTS & ASR models…")
             return
         if "loading Whisper ASR verifier" in s:
             self.set_progress(0.36, "Loading Whisper ASR verifier on GPU…")
@@ -654,6 +688,28 @@ def note(message: str) -> None:
     _STATUS_BAR.write_line(line)
 
 
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[PX^_][^\x1b]*\x1b\\|[@-Z\\-_78c])"
+)
+
+
+def _sanitize_stream_line(raw_line: bytes) -> str | None:
+    """Decode a subprocess output line, preserving CRLF text and stripping terminal control codes."""
+    if not raw_line:
+        return ""
+    decoded = raw_line.decode("utf-8", errors="replace")
+    cleaned = _ANSI_ESCAPE_RE.sub("", decoded)
+    had_control = ("\r" in cleaned) or (cleaned != decoded)
+    if "\r" in cleaned:
+        parts = [p for p in cleaned.split("\r") if p]
+        text = parts[-1] if parts else ""
+    else:
+        text = cleaned
+    if not text and had_control:
+        return None
+    return text
+
+
 def _run_streaming_to_bar(
     command: list[str | Path],
     *,
@@ -675,6 +731,7 @@ def _run_streaming_to_bar(
     ) as proc:
         timed_out = threading.Event()
         timer: threading.Timer | None = None
+        stdin_thread: threading.Thread | None = None
         if timeout is not None:
             def _kill_timeout() -> None:
                 timed_out.set()
@@ -702,7 +759,8 @@ def _run_streaming_to_bar(
                         except OSError:
                             pass
 
-                threading.Thread(target=_feed_stdin, daemon=True).start()
+                stdin_thread = threading.Thread(target=_feed_stdin, daemon=True)
+                stdin_thread.start()
             assert proc.stdout is not None
             buf = bytearray()
             while True:
@@ -716,11 +774,26 @@ def _run_streaming_to_bar(
                         break
                     raw_line = bytes(buf[:nl])
                     del buf[: nl + 1]
-                    text = raw_line.decode("utf-8", errors="replace").split("\r")[-1]
-                    _STATUS_BAR.observe_line(text)
-                    _STATUS_BAR.write_line(text)
+                    text = _sanitize_stream_line(raw_line)
+                    if text is not None:
+                        _STATUS_BAR.observe_line(text)
+                        _STATUS_BAR.write_line(text)
+                if b"\r" in buf:
+                    last_cr = buf.rfind(b"\r")
+                    if last_cr < len(buf) - 1:
+                        prefix = bytes(buf[:last_cr])
+                        del buf[: last_cr + 1]
+                        text = _sanitize_stream_line(prefix)
+                        if text:
+                            _STATUS_BAR.observe_line(text)
+                    elif len(buf) > 8192:
+                        prefix = bytes(buf[:last_cr])
+                        del buf[:last_cr]
+                        text = _sanitize_stream_line(prefix)
+                        if text:
+                            _STATUS_BAR.observe_line(text)
             if buf:
-                text = bytes(buf).decode("utf-8", errors="replace").split("\r")[-1]
+                text = _sanitize_stream_line(bytes(buf))
                 if text:
                     _STATUS_BAR.observe_line(text)
                     _STATUS_BAR.write_line(text)
@@ -735,6 +808,8 @@ def _run_streaming_to_bar(
         finally:
             if timer is not None:
                 timer.cancel()
+            if stdin_thread is not None:
+                stdin_thread.join(timeout=1.0)
         if timed_out.is_set():
             raise subprocess.TimeoutExpired(command, timeout or 0.0)
         return status
@@ -3031,15 +3106,19 @@ install_apt() {{
   command -v curl >/dev/null 2>&1 || pkgs+=(curl ca-certificates)
   python3 -m venv --help >/dev/null 2>&1 || pkgs+=(python3-venv)
   if [ "${{#pkgs[@]}}" -gt 0 ]; then
-    apt-get -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 update -qq
-    apt-get -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 install -y -qq --no-install-recommends "${{pkgs[@]}}"
+    echo "bootstrap: installing apt packages (${{pkgs[*]}})"
+    apt-get -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 update -qq </dev/null
+    apt-get -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold install -y -qq --no-install-recommends "${{pkgs[@]}}" </dev/null
   fi
+  echo "bootstrap: apt packages ready"
 }}
 
 install_go() {{
   if command -v go >/dev/null 2>&1 && go version | grep -qE 'go1\\.(2[2-9]|[3-9][0-9])'; then
+    echo "bootstrap: Go ready"
     return 0
   fi
+  echo "bootstrap: installing Go {DEFAULT_GO_VERSION}"
   local arch goarch tmp_go
   arch="$(uname -m)"
   case "$arch" in
@@ -3049,7 +3128,7 @@ install_go() {{
   esac
   mkdir -p /workspace/.tools
   tmp_go="$(mktemp -d /workspace/.tools/.go-install-XXXXXX)"
-  if ! curl -fsSL --connect-timeout 15 --max-time 180 "https://dl.google.com/go/go{DEFAULT_GO_VERSION}.linux-${{goarch}}.tar.gz" | tar -C "$tmp_go" -xzf -; then
+  if ! curl -fsSL --connect-timeout 15 --max-time 180 "https://dl.google.com/go/go{DEFAULT_GO_VERSION}.linux-${{goarch}}.tar.gz" </dev/null | tar -C "$tmp_go" -xzf -; then
     rm -rf "$tmp_go"
     return 1
   fi
@@ -3058,18 +3137,21 @@ install_go() {{
     mv "$tmp_go/go" "{go_cache}" || true
   fi
   rm -rf "$tmp_go"
+  echo "bootstrap: Go ready"
 }}
 
 install_py() {{
   local venv=/workspace/.venv-waketrain-v1
   if [ ! -x "$venv/bin/python" ]; then
-    python3 -m venv --system-site-packages "$venv"
+    python3 -m venv --system-site-packages "$venv" </dev/null
   fi
-  if ! "$venv/bin/python" -c "import qwen_tts, soundfile, faster_whisper" >/dev/null 2>&1; then
-    "$venv/bin/python" -m pip install --timeout 30 --prefer-binary --no-cache-dir -q 'qwen-tts==0.1.1' 'soundfile>=0.12.1,<1' 'faster-whisper>=1.1.0,<2'
+  if ! "$venv/bin/python" -c "import qwen_tts, soundfile, faster_whisper" >/dev/null 2>&1 </dev/null; then
+    echo "bootstrap: installing Python packages (qwen-tts, soundfile, faster-whisper)"
+    "$venv/bin/python" -m pip install --timeout 30 --prefer-binary --no-cache-dir -q 'qwen-tts==0.1.1' 'soundfile>=0.12.1,<1' 'faster-whisper>=1.1.0,<2' </dev/null
   fi
   # Optional Rust accelerator for fast multi-connection Hugging Face model downloads.
-  "$venv/bin/python" -m pip install --timeout 20 --prefer-binary --no-cache-dir -q 'hf-transfer>=0.1.8,<1' >/dev/null 2>&1 || true
+  "$venv/bin/python" -m pip install --timeout 20 --prefer-binary --no-cache-dir -q 'hf-transfer>=0.1.8,<1' >/dev/null 2>&1 </dev/null || true
+  echo "bootstrap: Python packages ready"
 }}
 
 # Run independent bootstrap steps concurrently whenever curl and venv are already present.
@@ -3095,7 +3177,8 @@ fi
 
 cd {shlex.quote(remote_src)}
 VENV=/workspace/.venv-waketrain-v1
-"$VENV/bin/python" -c "import torch, soundfile, qwen_tts, faster_whisper; assert torch.cuda.is_available(), 'CUDA unavailable on worker'; x = torch.ones((16, 16), device='cuda', dtype=torch.float16); assert float((x @ x).sum().item()) == 4096.0, 'CUDA kernel preflight failed'; torch.cuda.synchronize(); print('preflight OK:', torch.cuda.get_device_name(0))"
+echo "bootstrap: running CUDA preflight"
+"$VENV/bin/python" -u -c "import torch, soundfile, qwen_tts, faster_whisper; assert torch.cuda.is_available(), 'CUDA unavailable on worker'; x = torch.ones((16, 16), device='cuda', dtype=torch.float16); assert float((x @ x).sum().item()) == 4096.0, 'CUDA kernel preflight failed'; torch.cuda.synchronize(); print('preflight OK:', torch.cuda.get_device_name(0), flush=True)" </dev/null
 """
 
 
@@ -3109,6 +3192,7 @@ def _build_remote_worker_command(
     go_cache = f"/workspace/.tools/go{DEFAULT_GO_VERSION}"
     cmd = [
         "/workspace/.venv-waketrain-v1/bin/python",
+        "-u",
         "tools/train_synthetic_wakeword.py",
         "--local",
         "--word", args.word,
@@ -3134,7 +3218,7 @@ def _build_remote_worker_command(
     if remote_confusables:
         cmd.extend(("--confusables", f"@{remote_confusables}"))
     return (
-        f'export PATH="{go_cache}/bin:/usr/local/go/bin:$PATH" && cd {shlex.quote(remote_src)} && '
+        f'export PYTHONUNBUFFERED=1 PATH="{go_cache}/bin:/usr/local/go/bin:$PATH" && cd {shlex.quote(remote_src)} && '
         + " ".join(shlex.quote(c) for c in cmd)
     )
 
@@ -3171,50 +3255,61 @@ def _download_remote_dir(
     dest_dir.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=".wakeword-dl-", dir=dest_dir.parent))
     archive_path = staging / ".download.tar.gz"
+    stderr_path = staging / ".download.stderr"
     try:
-        with subprocess.Popen(
-            [*ssh_cmd, f"tar -C {shlex.quote(remote_dir)} -czf - ."],
-            stdout=subprocess.PIPE,
-            stdin=subprocess.DEVNULL,
-            start_new_session=True,
-        ) as proc:
-            assert proc.stdout is not None
-            timed_out = threading.Event()
+        stderr_fh = stderr_path.open("wb") if _STATUS_BAR.active else None
+        try:
+            with subprocess.Popen(
+                [*ssh_cmd, f"tar -C {shlex.quote(remote_dir)} -czf - ."],
+                stdout=subprocess.PIPE,
+                stderr=stderr_fh,
+                stdin=subprocess.DEVNULL,
+                start_new_session=True,
+            ) as proc:
+                assert proc.stdout is not None
+                timed_out = threading.Event()
 
-            def _kill_on_timeout() -> None:
-                timed_out.set()
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except OSError:
-                    pass
+                def _kill_on_timeout() -> None:
+                    timed_out.set()
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except OSError:
+                        pass
 
-            watchdog = threading.Timer(max(0.01, float(timeout)), _kill_on_timeout)
-            watchdog.daemon = True
-            watchdog.start()
-            total = 0
-            try:
-                with archive_path.open("wb") as out:
-                    while True:
-                        chunk = proc.stdout.read(1 << 16)
-                        if not chunk:
-                            break
-                        total += len(chunk)
-                        if total > max_bytes:
-                            raise VastError(f"downloaded archive exceeded {max_bytes} byte limit")
-                        out.write(chunk)
-                status = proc.wait(timeout=5.0)
-            except BaseException:
+                watchdog = threading.Timer(max(0.01, float(timeout)), _kill_on_timeout)
+                watchdog.daemon = True
+                watchdog.start()
+                total = 0
                 try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except OSError:
-                    pass
-                proc.wait()
-                raise
-            finally:
-                watchdog.cancel()
-            if timed_out.is_set():
-                raise subprocess.TimeoutExpired(proc.args, timeout)
+                    with archive_path.open("wb") as out:
+                        while True:
+                            chunk = proc.stdout.read(1 << 16)
+                            if not chunk:
+                                break
+                            total += len(chunk)
+                            if total > max_bytes:
+                                raise VastError(f"downloaded archive exceeded {max_bytes} byte limit")
+                            out.write(chunk)
+                    status = proc.wait(timeout=5.0)
+                except BaseException:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                    proc.wait()
+                    raise
+                finally:
+                    watchdog.cancel()
+                if timed_out.is_set():
+                    raise subprocess.TimeoutExpired(proc.args, timeout)
+        finally:
+            if stderr_fh is not None:
+                stderr_fh.close()
         if status != 0:
+            if stderr_path.is_file():
+                err_txt = _sanitize_stream_line(stderr_path.read_bytes()[:4096]) or ""
+                if err_txt.strip():
+                    note(f"remote download stderr: {err_txt.strip()[:300]}")
             raise VastError(f"failed to download {remote_dir} from worker (exit {status})")
 
         extract_root = staging / "files"
@@ -3490,23 +3585,31 @@ def _upload_bytes_ssh(
         if rem <= 5.0:
             raise VastError(f"timed out before uploading {label} to Vast.ai worker")
         try:
-            res = subprocess.run(
-                [*ssh_cmd, remote_cmd],
-                input=payload,
-                timeout=min(cap_s, rem),
-                check=False,
-            )
+            if _STATUS_BAR.active:
+                rc = _run_streaming_to_bar(
+                    [*ssh_cmd, remote_cmd],
+                    timeout=min(cap_s, rem),
+                    input_bytes=payload,
+                )
+            else:
+                res = subprocess.run(
+                    [*ssh_cmd, remote_cmd],
+                    input=payload,
+                    timeout=min(cap_s, rem),
+                    check=False,
+                )
+                rc = res.returncode
         except subprocess.TimeoutExpired as exc:
             raise VastError(f"timed out while uploading {label} to Vast.ai worker") from exc
-        if res.returncode == 0:
+        if rc == 0:
             return
-        if res.returncode == 255 and attempt < retries:
+        if rc == 255 and attempt < retries:
             sleep_for = min(retry_delay_s, max(0.0, job_deadline - time.monotonic() - 5.0))
             if sleep_for > 0:
                 note(f"SSH dropped while uploading {label} (exit 255); retrying once in {sleep_for:.0f}s")
                 time.sleep(sleep_for)
                 continue
-        raise VastError(f"failed to upload {label} to Vast.ai worker (exit {res.returncode})")
+        raise VastError(f"failed to upload {label} to Vast.ai worker (exit {rc})")
 
 
 def run_on_vast(args: argparse.Namespace) -> None:
@@ -3857,6 +3960,8 @@ def run_on_vast(args: argparse.Namespace) -> None:
                         probe_diag = subprocess.run(
                             [*ssh_cmd, f"test -d {shlex.quote(remote_failed)}"],
                             stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
                             timeout=min(20.0, diag_budget / 2.0),
                             check=False,
                         )

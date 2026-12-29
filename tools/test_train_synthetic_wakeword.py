@@ -1836,16 +1836,22 @@ class SyntheticWakewordTest(unittest.TestCase):
             # TTY stream sets scroll region 1..22, draws light-blue rows 23 & 24, tracks progress, and restores \033[r.
             tty = FakeTTY()
             bar = job._TerminalStatusBar()
-            bar._size_fn = lambda fallback=(80, 24): os.terminal_size((80, 24))
+            cur_size = [os.terminal_size((80, 24))]
+            bar._size_fn = lambda fallback=(80, 24): cur_size[0]
             bar.start(tty)
             try:
                 self.assertTrue(bar.active)
                 bar.observe_line("synthetic-wakeword: renting Vast.ai offer 123 (RTX_4090, $0.450/hr, 16 vCPU, US)")
+                bar.observe_line("bootstrap: Python packages ready")
+                self.assertGreaterEqual(bar._fraction, 0.16)
                 bar.observe_line("synthetic-wakeword: generated 48/96 verified positive takes (asr_rej=1, trim_rej=0)")
                 bar.observe_line("  train       50%")
                 bar.write_line("plain log line")
                 self.assertGreater(bar._fraction, 0.80)
                 self.assertIn("Training candidate wakeword classifiers (50%)", bar._description)
+                # Terminal resize clears old bar rows and re-anchors cursor to rows-2.
+                cur_size[0] = os.terminal_size((100, 30))
+                bar.set_progress(0.85, "Resized check")
             finally:
                 bar.stop()
             self.assertFalse(bar.active)
@@ -1854,7 +1860,44 @@ class SyntheticWakewordTest(unittest.TestCase):
             self.assertIn("\033[23;1H\033[1;38;5;117m", rendered)  # light-blue description on line rows-1
             self.assertIn("\033[24;1H\033[38;5;117m[", rendered)   # light-blue progress bar on line rows
             self.assertIn("plain log line\n", rendered)
+            self.assertIn("\033[1;28r\033[28;1H", rendered)        # resize re-anchors cursor inside scroll region
             self.assertIn("\033[r", rendered)             # scroll region restored cleanly on stop
+
+            # Streaming subprocess with CRLF (\r\n), CR overwrites, and ANSI clear-screen codes must
+            # preserve real log lines, advance progress, and never pass \x1b[2J through to the TTY.
+            self.assertEqual(job._sanitize_stream_line(b"preflight OK: RTX 4090\r"), "preflight OK: RTX 4090")
+            self.assertEqual(job._sanitize_stream_line(b"step 5%\rstep 10%\r"), "step 10%")
+            self.assertIsNone(job._sanitize_stream_line(b"\x1b[2J\x1b[H"))
+            self.assertIsNone(job._sanitize_stream_line(b"\r"))
+            self.assertEqual(job._sanitize_stream_line(b""), "")
+
+            stream_tty = FakeTTY()
+            orig_bar = job._STATUS_BAR
+            stream_bar = job._TerminalStatusBar()
+            stream_bar._size_fn = lambda fallback=(80, 24): os.terminal_size((80, 24))
+            job._STATUS_BAR = stream_bar
+            try:
+                stream_bar.start(stream_tty)
+                py_emitter = (
+                    "import sys; "
+                    "sys.stdout.buffer.write("
+                    "b'\\x1b[2J\\x1b[H\\r\\n'"
+                    "b'bootstrap: apt packages ready\\r\\n'"
+                    "b'\\x1b[32mpreflight OK: NVIDIA RTX 4090\\x1b[0m\\r\\n'"
+                    "b'  train       25%\\r  train       60%\\r\\n'); "
+                    "sys.stdout.buffer.flush()"
+                )
+                rc = job._run_streaming_to_bar([sys.executable, "-c", py_emitter], timeout=10.0)
+                self.assertEqual(rc, 0)
+                self.assertGreater(stream_bar._fraction, 0.85)
+                self.assertIn("Training candidate wakeword classifiers (60%)", stream_bar._description)
+            finally:
+                stream_bar.stop()
+                job._STATUS_BAR = orig_bar
+            stream_out = stream_tty.getvalue()
+            self.assertIn("preflight OK: NVIDIA RTX 4090\n", stream_out)
+            self.assertIn("  train       60%\n", stream_out)
+            self.assertNotIn("\x1b[2J", stream_out)
         finally:
             if orig_term is None:
                 os.environ.pop("TERM", None)
