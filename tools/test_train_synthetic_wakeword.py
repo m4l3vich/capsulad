@@ -206,6 +206,9 @@ class SyntheticWakewordTest(unittest.TestCase):
             # and allow moderate inter-word pauses when multi_word=True.
             clean_word = [0.01] * 10 + [0.8] * 25 + [0.15] * 4 + [0.9] * 25 + [0.01] * 10
             self.assertEqual(job._find_positive_active_span(clean_word, multi_word=False), (10, 63))
+            # Soft 15% onset consonant is kept, while a 100 ms quiet 15% trailing breath tail is trimmed.
+            breath_tail = [0.01] * 10 + [0.15] * 3 + [0.9] * 35 + [0.15] * 10 + [0.01] * 10
+            self.assertEqual(job._find_positive_active_span(breath_tail, multi_word=False), (10, 47))
             detached_exhale = (
                 [0.01] * 10 + [0.9] * 45 + [0.05] * 7 + [0.14] * 4 + [0.05] * 6 + [0.5] * 20 + [0.01] * 10
             )
@@ -686,6 +689,7 @@ class SyntheticWakewordTest(unittest.TestCase):
             self.assertEqual(calls[0][3].get("allocated_storage"), 40.0)
             self.assertEqual(calls[0][3].get("compute_cap"), {"gte": 750, "lte": 900})
             self.assertEqual(calls[0][3].get("reliability2"), {"gte": 0.95})
+            self.assertEqual(calls[0][3].get("order"), [["dlperf", "desc"]])
             inst_id = client.create_instance(101, image="pytorch/pytorch:latest", disk_gb=40, label="test")
             self.assertEqual(inst_id, 555)
             client.attach_ssh_key(inst_id, "ssh-ed25519 AAAA test@host")
@@ -752,24 +756,29 @@ class SyntheticWakewordTest(unittest.TestCase):
             )
             self.assertEqual([(oid, dph) for oid, dph, _ in filtered], [(209, 0.40), (208, 0.75)])
 
-            # Candidate ordering must deduplicate physical hosts first and shuffle within the cheapest pool.
+            # Candidate ordering must put the highest-compute distinct host first, shuffle
+            # the remaining top fallback pool randomly, and keep duplicate physical hosts last.
             pool_raw = job._select_valid_offers(
                 [
-                    {"id": 301, "dph_total": 0.10, "machine_id": 10},
-                    {"id": 302, "dph_total": 0.11, "machine_id": 10},  # duplicate physical host
-                    {"id": 303, "dph_total": 0.12, "machine_id": 20},
-                    {"id": 304, "dph_total": 0.15, "machine_id": 30},
-                    {"id": 305, "dph_total": 0.50, "machine_id": 40},  # outside top-3 pool
+                    {"id": 301, "dph_total": 0.65, "machine_id": 10, "dlperf": 120.0, "cpu_cores_effective": 16},
+                    {"id": 302, "dph_total": 0.60, "machine_id": 10, "dlperf": 110.0, "cpu_cores_effective": 16},  # duplicate physical host
+                    {"id": 303, "dph_total": 0.45, "machine_id": 20, "dlperf": 95.0, "cpu_cores_effective": 12},
+                    {"id": 304, "dph_total": 0.40, "machine_id": 30, "dlperf": 85.0, "cpu_cores_effective": 8},
+                    {"id": 305, "dph_total": 0.35, "machine_id": 40, "dlperf": 75.0, "cpu_cores_effective": 8},
+                    {"id": 306, "dph_total": 0.25, "machine_id": 50, "dlperf": 40.0, "cpu_cores_effective": 4},  # outside top-4 pool
                 ],
                 max_price=0.80,
             )
-            chosen_a = [oid for oid, _, _ in job._choose_offer_candidates(pool_raw, pool_size=3, rng=random.Random(1))]
-            chosen_b = [oid for oid, _, _ in job._choose_offer_candidates(pool_raw, pool_size=3, rng=random.Random(9))]
-            # Top-3 distinct hosts (301, 303, 304) come before expensive host 305, and duplicate host 302 is last.
-            self.assertEqual(set(chosen_a[:3]), {301, 303, 304})
-            self.assertEqual(chosen_a[3:], [305, 302])
-            self.assertEqual(set(chosen_b[:3]), {301, 303, 304})
-            self.assertNotEqual(chosen_a[:3], chosen_b[:3])
+            chosen_a = [oid for oid, _, _ in job._choose_offer_candidates(pool_raw, pool_size=4, rng=random.Random(1))]
+            chosen_b = [oid for oid, _, _ in job._choose_offer_candidates(pool_raw, pool_size=4, rng=random.Random(4))]
+            # Best compute host (301) is ALWAYS tried first; fallback pool (303, 304, 305) is randomized;
+            # lower-compute host (306) follows; duplicate host (302) is last.
+            self.assertEqual(chosen_a[0], 301)
+            self.assertEqual(chosen_b[0], 301)
+            self.assertEqual(set(chosen_a[1:4]), {303, 304, 305})
+            self.assertEqual(chosen_a[4:], [306, 302])
+            self.assertEqual(set(chosen_b[1:4]), {303, 304, 305})
+            self.assertNotEqual(chosen_a[1:4], chosen_b[1:4])
         finally:
             server.shutdown()
             server.server_close()

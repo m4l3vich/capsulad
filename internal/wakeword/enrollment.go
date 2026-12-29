@@ -47,7 +47,7 @@ const (
 	augmentPerTakeFloor     = 16
 	augmentMaxSignals       = 768
 	augmentPerTakeCap       = 96
-	augmentFalseMaxSignals  = 800
+	augmentFalseMaxSignals  = 1050
 	augmentFalsePerTakeCap  = 6
 
 	trainingEpochs          = 50

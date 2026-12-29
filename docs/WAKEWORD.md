@@ -526,9 +526,9 @@ In default (Vast.ai) mode the script:
    on-demand Vast.ai GPU offers (default `>= 20 GB` VRAM, `>= 16 GB` RAM, `>= 4` CPU cores,
    `CUDA >= 12.4`, `compute_cap 7.5–9.0` unless `--gpu` is set, reliability `>= 95%`, `>= 40 GB`
    disk, `<= $0.80/hr`; tune with `--min-vram-gb`, `--max-price`, `--gpu`, `--max-runtime-minutes`),
-   picks randomly from the cheapest pool of distinct hosts, attaches the ephemeral key, and
-   automatically destroys and fails over to another distinct host (up to 4 attempts) if SSH
-   readiness, source upload, or remote bootstrap fails.
+   tries the highest-compute distinct host first, attaches the ephemeral key, and
+   automatically destroys and fails over to random other strong distinct hosts (up to 4 attempts)
+   if SSH readiness, source upload, or remote bootstrap fails.
 2. Uploads the minimal Capsulad Go/Python wakeword sources into an isolated per-run directory
    (`/workspace/runs/...`), bootstraps `ffmpeg`, `sox`, Go 1.22.6, `qwen-tts==0.1.1`, `soundfile`
    and `faster-whisper`, and runs a CUDA + disk preflight check.

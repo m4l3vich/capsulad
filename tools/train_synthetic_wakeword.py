@@ -912,6 +912,10 @@ def _find_positive_active_span(rms: list[float], *, multi_word: bool = False) ->
         for j in range(len(core) - 1):
             if core[j + 1] - core[j] > max_core_gap:
                 return None
+        # Keep the 12% onset so soft initial consonants are preserved, but end at
+        # the 20% core boundary so quiet trailing breath/exhale tails do not push
+        # trimWord's wordEnd past the spoken vowel and trigger premature-fire errors.
+        return active[0], core[-1]
     return active[0], active[-1]
 
 
@@ -1788,25 +1792,47 @@ def _offer_host_key(offer: dict, offer_id: int) -> str:
     return f"offer:{offer_id}"
 
 
+def _offer_compute_score(offer: dict) -> tuple[float, float, float]:
+    """Rank eligible (already <= max_price) offers by combined GPU + CPU compute."""
+    dlperf = _parse_offer_price(offer.get("dlperf")) or 0.0
+    flops = _parse_offer_price(offer.get("total_flops")) or 0.0
+    gpu_score = dlperf if dlperf > 0 else flops
+    cores = min(16.0, _parse_offer_price(offer.get("cpu_cores_effective")) or 0.0)
+    inet = min(2000.0, _parse_offer_price(offer.get("inet_down")) or 0.0)
+    combined = gpu_score * (1.0 + 0.04 * cores) if gpu_score > 0 else cores
+    return (combined, cores, inet)
+
+
 def _choose_offer_candidates(
     valid_offers: list[tuple[int, float, dict]],
     *,
     pool_size: int = VAST_OFFER_POOL_SIZE,
     rng: random.Random | None = None,
 ) -> list[tuple[int, float, dict]]:
-    """Deduplicate offers by physical host and randomize the cheapest pool.
+    """Try the highest-compute distinct host first, then randomize fallbacks.
 
-    Taking one offer per machine/host first prevents retries from landing on the
-    same broken server, and shuffling the cheapest ``pool_size`` distinct hosts
-    with a fresh RNG avoids repeatedly picking a dead #1 cheapest listing.
+    Deduplicates offers by physical machine/host (keeping the highest-compute
+    offer per host), tries the #1 compute-ranked host first, and shuffles the
+    remaining strong distinct hosts with a fresh RNG so failover recovers
+    cleanly if the top host is bad.
     """
     if len(valid_offers) <= 1:
         return list(valid_offers)
     picker = rng if rng is not None else random.SystemRandom()
+    ranked = sorted(
+        valid_offers,
+        key=lambda item: (
+            -_offer_compute_score(item[2])[0],
+            -_offer_compute_score(item[2])[1],
+            -_offer_compute_score(item[2])[2],
+            item[1],
+            item[0],
+        ),
+    )
     primary: list[tuple[int, float, dict]] = []
     secondary: list[tuple[int, float, dict]] = []
     seen_hosts: set[str] = set()
-    for item in valid_offers:
+    for item in ranked:
         offer_id, _dph, offer = item
         host_key = _offer_host_key(offer, offer_id)
         if host_key in seen_hosts:
@@ -1814,12 +1840,13 @@ def _choose_offer_candidates(
         else:
             seen_hosts.add(host_key)
             primary.append(item)
+    best = primary[:1]
     cap = max(1, min(pool_size, len(primary)))
-    top_pool = primary[:cap]
+    fallback_pool = primary[1:cap]
     rest = primary[cap:]
-    picker.shuffle(top_pool)
+    picker.shuffle(fallback_pool)
     picker.shuffle(rest)
-    return top_pool + rest + secondary
+    return best + fallback_pool + rest + secondary
 
 
 MAX_VAST_RESPONSE_BYTES = 4 * 1024 * 1024
@@ -2143,7 +2170,7 @@ class VastClient:
             "reliability2": {"gte": 0.95},
             "inet_down": {"gte": 150},
             "dph_total": {"lte": float(max_price)},
-            "order": [["dph_total", "asc"]],
+            "order": [["dlperf", "desc"]],
             "limit": 40,
         }
         if gpu_name:
@@ -3193,7 +3220,7 @@ def run_on_vast(args: argparse.Namespace) -> None:
                 if len(candidates) > 1:
                     note(
                         f"found {len(valid_offers)} matching Vast.ai offers across {distinct_hosts} host(s); "
-                        f"selecting randomly from cheapest {pool_n} host(s) with automatic failover"
+                        f"trying best compute host first with randomized failover across top {pool_n} host(s)"
                     )
                 last_rent_err: Exception | None = None
                 use_create_deadline = _accepts_kwarg(client.create_instance, "deadline")
@@ -3210,9 +3237,15 @@ def run_on_vast(args: argparse.Namespace) -> None:
                     remaining_s(30)
                     gpu = offer.get("gpu_name", "GPU")
                     loc = str(offer.get("geolocation") or "").strip()
-                    loc_part = f", {loc}" if loc else ""
+                    cores = _parse_offer_price(offer.get("cpu_cores_effective"))
+                    extras = []
+                    if cores is not None:
+                        extras.append(f"{cores:.0f} vCPU")
+                    if loc:
+                        extras.append(loc)
+                    extra_part = f", {', '.join(extras)}" if extras else ""
                     instance_label = f"capsulad-ww-{args.model_id}-{run_id}-a{cand_idx}"
-                    note(f"renting Vast.ai offer {offer_id} ({gpu}, ${dph:.3f}/hr{loc_part})")
+                    note(f"renting Vast.ai offer {offer_id} ({gpu}, ${dph:.3f}/hr{extra_part})")
                     create_attempted = True
                     create_confirmed_rejected = False
                     reconciliation_exhausted = False
@@ -3460,7 +3493,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--device", default="cuda", choices=("cuda", "cpu"), help="synthesis device; fitting always uses CPU")
     parser.add_argument("--takes", type=int, default=96, help="number of verified positive utterances (default: 96)")
     parser.add_argument("--batch-size", type=int, default=6, help="TTS utterances per GPU batch (default: 6)")
-    parser.add_argument("--confusable-voices", type=int, default=3, help="distinct TTS voices per confusable phrase (default: 3)")
+    parser.add_argument("--confusable-voices", type=int, default=4, help="distinct TTS voices per confusable phrase (default: 4)")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--candidate-seeds", type=int, default=5, help="candidate seeds evaluated on tune before final test (default: 5)")
     parser.add_argument("--asr-model", default=DEFAULT_ASR_MODEL, help="faster-whisper model for clip verification (default: small)")
