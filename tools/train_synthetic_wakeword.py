@@ -4103,16 +4103,20 @@ class _BoundedReader:
         return chunk
 
 
-def _download_remote_dir(
+class _RetryableDownloadError(VastError):
+    """Transient SSH/stream interruption during remote artifact download."""
+
+
+def _download_remote_dir_once(
     ssh_cmd: list[str],
     remote_dir: str,
     dest_dir: Path,
     *,
-    max_bytes: int = 64 << 20,
-    max_members: int = 128,
-    timeout: float = 180.0,
+    max_bytes: int,
+    max_members: int,
+    timeout: float,
 ) -> Path:
-    """Stream a remote directory tar.gz to disk with watchdog timeout and incremental validation."""
+    """Single attempt to stream and validate a remote directory tar.gz."""
     dest_dir.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=".wakeword-dl-", dir=dest_dir.parent))
     archive_path = staging / ".download.tar.gz"
@@ -4171,7 +4175,10 @@ def _download_remote_dir(
                 err_txt = _sanitize_stream_line(stderr_path.read_bytes()[:4096]) or ""
                 if err_txt.strip():
                     note(f"remote download stderr: {err_txt.strip()[:300]}")
-            raise VastError(f"failed to download {remote_dir} from worker (exit {status})")
+            msg = f"failed to download {remote_dir} from worker (exit {status})"
+            if status == 255:
+                raise _RetryableDownloadError(msg)
+            raise VastError(msg)
 
         extract_root = staging / "files"
         extract_root.mkdir()
@@ -4218,12 +4225,51 @@ def _download_remote_dir(
         except VastError:
             raise
         except (tarfile.TarError, gzip.BadGzipFile, EOFError, OSError) as exc:
-            raise VastError(f"downloaded archive is corrupt or unreadable: {exc}") from exc
+            raise _RetryableDownloadError(f"downloaded archive is corrupt or unreadable: {exc}") from exc
         archive_path.unlink(missing_ok=True)
         return extract_root
     except BaseException:
         shutil.rmtree(staging, ignore_errors=True)
         raise
+
+
+def _download_remote_dir(
+    ssh_cmd: list[str],
+    remote_dir: str,
+    dest_dir: Path,
+    *,
+    max_bytes: int = 64 << 20,
+    max_members: int = 128,
+    timeout: float = 180.0,
+    retries: int = 4,
+) -> Path:
+    """Stream a remote directory tar.gz to disk with watchdog timeout, retries on SSH drop, and validation."""
+    total_deadline = time.monotonic() + max(0.01, float(timeout))
+    attempts = max(1, int(retries))
+    last_exc: Exception | None = None
+    for attempt in range(1, attempts + 1):
+        rem = total_deadline - time.monotonic()
+        if attempt > 1 and rem <= 0.0:
+            break
+        try:
+            return _download_remote_dir_once(
+                ssh_cmd,
+                remote_dir,
+                dest_dir,
+                max_bytes=max_bytes,
+                max_members=max_members,
+                timeout=max(0.01, rem),
+            )
+        except _RetryableDownloadError as exc:
+            last_exc = exc
+            rem = total_deadline - time.monotonic()
+            if attempt >= attempts or rem <= 2.0:
+                raise
+            delay = min(3.0 * attempt, max(0.0, rem - 2.0))
+            note(f"remote download interrupted ({exc}); retrying ({attempt + 1}/{attempts}) in {delay:.0f}s")
+            time.sleep(delay)
+    assert last_exc is not None
+    raise last_exc
 
 
 def _is_valid_float32(v: object) -> bool:
@@ -4851,7 +4897,10 @@ def run_on_vast(args: argparse.Namespace) -> None:
                 raise VastError(f"remote training worker failed with exit code {exc.returncode}") from None
 
             note(f"downloading trained artifact to {output}")
-            extracted = _download_remote_dir(ssh_cmd, remote_result, output, timeout=remaining_s(180))
+            # Always grant at least 60s to download an already-finished trained
+            # artifact so a late-finishing run or transient SSH drop never discards it.
+            dl_timeout = max(60.0, min(180.0, job_deadline - time.monotonic()))
+            extracted = _download_remote_dir(ssh_cmd, remote_result, output, timeout=dl_timeout)
             staging_parent = extracted.parent
             try:
                 _validate_downloaded_artifacts(extracted, args.model_id)

@@ -618,6 +618,38 @@ class SyntheticWakewordTest(unittest.TestCase):
                 )
             self.assertEqual(list(root.glob(".wakeword-dl-*")), [])
 
+            # Transient SSH exit 255 must retry and succeed once the connection recovers.
+            good_tar_gz = root / "good.tar.gz"
+            with tarfile.open(good_tar_gz, mode="w:gz") as tf:
+                ti = tarfile.TarInfo(name="ok.txt")
+                ti.size = 5
+                tf.addfile(ti, io.BytesIO(b"hello"))
+            attempt_file = root / "dl-attempts.txt"
+            flaky_script = (
+                f"import pathlib, sys; p = pathlib.Path({str(attempt_file)!r}); "
+                "n = int(p.read_text()) + 1 if p.exists() else 1; p.write_text(str(n)); "
+                "sys.exit(255) if n == 1 else sys.stdout.buffer.write(open("
+                f"{str(good_tar_gz)!r}, 'rb').read())"
+            )
+            orig_dl_sleep = job.time.sleep
+            job.time.sleep = lambda _s: None
+            try:
+                extracted_ok = job._download_remote_dir(
+                    [sys.executable, "-c", flaky_script],
+                    "/unused",
+                    root / "dl-retry-ok",
+                    timeout=10.0,
+                    retries=3,
+                )
+                try:
+                    self.assertEqual((extracted_ok / "ok.txt").read_text(encoding="utf-8"), "hello")
+                    self.assertEqual(attempt_file.read_text(encoding="utf-8"), "2")
+                finally:
+                    shutil.rmtree(extracted_ok.parent, ignore_errors=True)
+            finally:
+                job.time.sleep = orig_dl_sleep
+            self.assertEqual(list(root.glob(".wakeword-dl-*")), [])
+
     def test_corpus_transcript_filtering_and_relative_merge(self):
         self.assertTrue(fetcher._text_matches_excluded("Эй, командир, включи свет", ["Командир"]))
         self.assertFalse(fetcher._text_matches_excluded("На кухне закипел чайник", ["Командир"]))
