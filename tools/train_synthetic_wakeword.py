@@ -6,9 +6,10 @@ API key (``VAST_API_KEY``, ``~/.config/vastai/vast_api_key``, or interactive
 prompt) and ``--word``. The script provisions a GPU worker, uploads the needed
 Capsulad sources, bootstraps dependencies, downloads license-clean negative
 datasets (filtered to exclude the wakeword), synthesizes diverse positives plus
-same-voice hard negatives and commands with OmniVoice, verifies clips with
-Parakeet ASR (via ``onnx-asr``), runs multi-seed native training, downloads the
-finished model, and destroys the Vast.ai instance automatically.
+same-voice hard negatives and commands with OmniVoice via ``audio.cpp``
+(``0xShug0/audio.cpp``), verifies clips with Parakeet TDT v3 ASR via the same
+``audio.cpp`` server, runs multi-seed native training, downloads the finished
+model, and destroys the Vast.ai instance automatically.
 
 Use ``--local`` to execute the training worker directly on the current machine.
 """
@@ -16,12 +17,12 @@ Use ``--local`` to execute the training worker directly on the current machine.
 from __future__ import annotations
 
 import argparse
+import array
 import concurrent.futures
 import getpass
 import gzip
 import hashlib
 import http.client
-import importlib.metadata
 import inspect
 import io
 import json
@@ -52,12 +53,13 @@ import fetch_wakeword_corpus as fetcher
 
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_MODEL = "k2-fsa/OmniVoice"
+DEFAULT_GGUF_REPO = "audio-cpp/audio.cpp-gguf"
+DEFAULT_MODEL = f"{DEFAULT_GGUF_REPO}:OmniVoice-GGUF/omnivoice-f16.gguf"
 DEFAULT_TTS_STEPS = 32
-DEFAULT_ASR_MODEL = "nemo-parakeet-tdt-0.6b-v3"
-CJK_FALLBACK_ASR_MODEL = "onnx-community/whisper-small"
+DEFAULT_ASR_MODEL = f"{DEFAULT_GGUF_REPO}:Parakeet-TDT-0.6B-v3-GGUF/parakeet-tdt-0.6b-v3-f16.gguf"
+CJK_FALLBACK_ASR_MODEL = f"{DEFAULT_GGUF_REPO}:Qwen3-ASR-0.6B-GGUF/qwen3-asr-0.6b-f16.gguf"
 PARAKEET_V3_LANGUAGES = frozenset({"en", "de", "fr", "ru", "pt", "es", "it"})
-DEFAULT_VAST_IMAGE = "pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime"
+DEFAULT_VAST_IMAGE = "ghcr.io/0xshug0/audio.cpp:full-cuda12"
 DEFAULT_VAST_API_BASE = "https://console.vast.ai/api/v0"
 DEFAULT_GO_VERSION = "1.22.6"
 
@@ -581,25 +583,19 @@ class _TerminalStatusBar:
             self.set_progress(0.09, "Uploading Capsulad wakeword sources…")
             return
         if "bootstrapping Go, ffmpeg" in s:
-            self.set_progress(0.11, "Bootstrapping worker (ffmpeg, Go, OmniVoice, Parakeet, CUDA)…")
+            self.set_progress(0.11, "Bootstrapping worker (ffmpeg, Go, audio.cpp, CUDA)…")
             return
         if "bootstrap: installing apt" in s:
-            self.set_progress(0.12, "Bootstrapping worker (installing ffmpeg/sox, Go, Python deps)…")
+            self.set_progress(0.12, "Bootstrapping worker (installing ffmpeg, python3, Go)…")
             return
         if "bootstrap: apt packages ready" in s:
-            self.set_progress(0.13, "Worker system packages ready; finishing Go/Python setup…")
+            self.set_progress(0.14, "Worker system packages ready; finishing Go setup…")
             return
         if "bootstrap: Go ready" in s:
-            self.set_progress(0.14, "Worker Go toolchain ready; finishing Python deps…")
+            self.set_progress(0.16, "Worker Go toolchain ready; running audio.cpp preflight…")
             return
-        if "bootstrap: installing Python packages" in s:
-            self.set_progress(0.15, "Installing OmniVoice & Parakeet ASR packages on worker…")
-            return
-        if "bootstrap: Python packages ready" in s:
-            self.set_progress(0.16, "Worker Python packages ready; running CUDA preflight…")
-            return
-        if "bootstrap: running CUDA preflight" in s:
-            self.set_progress(0.17, "Running CUDA FP16 preflight check on worker GPU…")
+        if "bootstrap: running audio.cpp" in s or "bootstrap: running CUDA preflight" in s:
+            self.set_progress(0.17, "Running audio.cpp & CUDA preflight check on worker GPU…")
             return
         m = re.search(r"preflight OK:\s*(.+)$", s)
         if m:
@@ -609,7 +605,7 @@ class _TerminalStatusBar:
             self.set_progress(0.18, "Starting automatic dataset fetch, synthesis & training…")
             return
         if "building native Capsulad tools" in s:
-            self.set_progress(0.19, "Building native Go tools & fetching negative datasets…")
+            self.set_progress(0.19, "Building native Go tools, datasets & GGUF models…")
             return
         m = re.search(r"fetch-wakeword-corpus:\s+(\S+):\s+.+\((\d+)%,\s*([^)]+)\)", s)
         if m:
@@ -628,13 +624,13 @@ class _TerminalStatusBar:
             self.set_progress(frac, f"Converting negative corpus audio ({self._neg_converted} clips)…")
             return
         if "wakeword-negatives: wrote " in s:
-            self.set_progress(0.35, "Negative corpus built; preparing TTS & ASR models…")
+            self.set_progress(0.35, "Negative corpus built; starting audio.cpp server…")
             return
-        if "loading ASR verifier" in s:
-            self.set_progress(0.36, "Loading Parakeet ASR verifier on GPU…")
+        if "starting audio.cpp server" in s:
+            self.set_progress(0.36, "Starting audio.cpp server & loading OmniVoice + Parakeet GGUFs…")
             return
-        if re.search(r"loading .+ on (cuda|cpu)$", s):
-            self.set_progress(0.38, "Loading OmniVoice TTS model on GPU…")
+        if "audio.cpp server ready" in s:
+            self.set_progress(0.39, "audio.cpp server ready; synthesizing wakeword takes…")
             return
         m = re.search(r"generated (\d+)/(\d+) verified positive takes", s)
         if m:
@@ -1497,27 +1493,126 @@ def _positive_duration_bounds_ms(durations_ms: list[int]) -> tuple[int, int]:
     return lo, hi
 
 
-def _trim_positive_tts_pcm(pcm, rate: int, *, multi_word: bool = False):
+def _decode_wav_mono_f32(wav_bytes: bytes) -> tuple[array.array, int]:
+    """Decode RIFF/WAVE PCM (8/16/24/32-bit int or 32-bit IEEE float) to mono float32 array."""
+    if len(wav_bytes) < 12 or wav_bytes[:4] != b"RIFF" or wav_bytes[8:12] != b"WAVE":
+        raise ValueError("audio.cpp returned invalid WAV payload (missing RIFF/WAVE header)")
+    fmt_tag: int | None = None
+    channels = 1
+    rate = 0
+    bits = 16
+    data: bytes | None = None
+    pos = 12
+    n = len(wav_bytes)
+    while pos + 8 <= n:
+        chunk_id = wav_bytes[pos : pos + 4]
+        chunk_size = struct.unpack_from("<I", wav_bytes, pos + 4)[0]
+        pos += 8
+        chunk_end = min(n, pos + chunk_size)
+        if chunk_id == b"fmt " and chunk_end - pos >= 16:
+            fmt_tag, channels, rate, _byte_rate, _block_align, bits = struct.unpack_from("<HHIIHH", wav_bytes, pos)
+            if fmt_tag == 0xFFFE and chunk_end - pos >= 40:
+                subfmt = struct.unpack_from("<H", wav_bytes, pos + 24)[0]
+                fmt_tag = subfmt
+        elif chunk_id == b"data":
+            data = wav_bytes[pos:chunk_end]
+        pos += chunk_size + (chunk_size & 1)
+    if fmt_tag not in (1, 3) or rate <= 0 or channels <= 0 or not data:
+        raise ValueError(f"unsupported WAV format from audio.cpp (tag={fmt_tag}, ch={channels}, rate={rate}, bits={bits})")
+
+    if fmt_tag == 3 and bits == 32:
+        raw = array.array("f")
+        raw.frombytes(data[: (len(data) // 4) * 4])
+        if sys.byteorder != "little":
+            raw.byteswap()
+        samples = raw
+    elif fmt_tag == 1 and bits == 16:
+        raw16 = array.array("h")
+        raw16.frombytes(data[: (len(data) // 2) * 2])
+        if sys.byteorder != "little":
+            raw16.byteswap()
+        inv = 1.0 / 32768.0
+        samples = array.array("f", (v * inv for v in raw16))
+    elif fmt_tag == 1 and bits == 32:
+        raw32 = array.array("i")
+        raw32.frombytes(data[: (len(data) // 4) * 4])
+        if sys.byteorder != "little":
+            raw32.byteswap()
+        inv = 1.0 / 2147483648.0
+        samples = array.array("f", (v * inv for v in raw32))
+    elif fmt_tag == 1 and bits == 24:
+        inv = 1.0 / 8388608.0
+        count = len(data) // 3
+        samples = array.array("f")
+        for i in range(count):
+            b0, b1, b2 = data[i * 3], data[i * 3 + 1], data[i * 3 + 2]
+            val = b0 | (b1 << 8) | (b2 << 16)
+            if val & 0x800000:
+                val -= 0x1000000
+            samples.append(val * inv)
+    elif fmt_tag == 1 and bits == 8:
+        samples = array.array("f", ((b - 128) / 128.0 for b in data))
+    else:
+        raise ValueError(f"unsupported WAV sample encoding (tag={fmt_tag}, bits={bits})")
+
+    if channels == 1:
+        return samples, rate
+    n_frames = len(samples) // channels
+    inv_ch = 1.0 / channels
+    mono = array.array("f", (
+        sum(samples[i * channels : (i + 1) * channels]) * inv_ch
+        for i in range(n_frames)
+    ))
+    return mono, rate
+
+
+def _write_pcm16_wav(pcm: array.array, rate: int, path: Path) -> None:
+    """Peak-normalize mono float32 PCM to 0.65 and write a 16-bit mono WAV."""
+    if not pcm:
+        raise ValueError("silent TTS output")
+    peak = max(abs(v) for v in pcm)
+    if not math.isfinite(peak) or peak < 0.005:
+        raise ValueError("silent TTS output")
+    scale = (0.65 / peak) * 32767.0
+    out = array.array("h", (
+        max(-32768, min(32767, int(round(v * scale))))
+        for v in pcm
+    ))
+    if sys.byteorder != "little":
+        out.byteswap()
+    with wave.open(str(path), "wb") as wav:
+        wav.setparams((1, 2, rate, 0, "NONE", "not compressed"))
+        wav.writeframes(out.tobytes())
+
+
+def _trim_positive_tts_pcm(pcm, rate: int, *, multi_word: bool = False) -> array.array | None:
     """Trim leading/trailing silence/breath from a raw TTS positive clip.
 
-    Returns the trimmed 1-D float array, or None if the clip is silent, has a
+    Returns the trimmed 1-D float32 array, or None if the clip is silent, has a
     detached trailing burst or internal pause, or falls outside a plausible
     wakeword duration (0.18..1.35 s).
     """
-    import numpy as np
-
-    if pcm.ndim != 1 or pcm.size < int(0.18 * rate) or not np.isfinite(pcm).all():
+    buf = pcm if isinstance(pcm, array.array) and pcm.typecode == "f" else array.array("f", pcm)
+    n_samples = len(buf)
+    if n_samples < int(0.18 * rate):
         return None
-    peak = float(np.max(np.abs(pcm)))
+    peak = 0.0
+    for v in buf:
+        if not math.isfinite(v):
+            return None
+        av = abs(v)
+        if av > peak:
+            peak = av
     if peak < 0.005:
         return None
     frame = max(1, int(0.02 * rate))  # 20 ms
     hop = max(1, int(0.01 * rate))    # 10 ms
-    n_frames = 1 + (pcm.size - frame) // hop
+    n_frames = 1 + (n_samples - frame) // hop
     if n_frames <= 0:
         return None
+    inv_frame = 1.0 / frame
     rms = [
-        float(np.sqrt(np.mean(pcm[i * hop : i * hop + frame] ** 2)))
+        math.sqrt(sum(v * v for v in buf[i * hop : i * hop + frame]) * inv_frame)
         for i in range(n_frames)
     ]
     span = _find_positive_active_span(rms, multi_word=multi_word)
@@ -1527,55 +1622,67 @@ def _trim_positive_tts_pcm(pcm, rate: int, *, multi_word: bool = False):
     lead_margin = int(0.03 * rate)  # keep 30 ms natural onset
     tail_margin = int(0.01 * rate)  # tight 10 ms tail so breath does not stretch wordEnd
     lo = max(0, first_frame * hop - lead_margin)
-    hi = min(pcm.size, last_frame * hop + frame + tail_margin)
+    hi = min(n_samples, last_frame * hop + frame + tail_margin)
     dur = (hi - lo) / rate
     if not 0.18 <= dur <= 1.35:
         return None
-    trimmed = np.array(pcm[lo:hi], dtype=np.float32, copy=True)
+    trimmed = array.array("f", buf[lo:hi])
     # Apply a brief 25 ms cosine fade-out on the trimmed edge so no sharp click
     # or quiet breath tail extends trimWord's energy boundary.
-    fade = min(int(0.025 * rate), trimmed.size // 4)
+    fade = min(int(0.025 * rate), len(trimmed) // 4)
     if fade > 1:
-        ramp = 0.5 * (1.0 + np.cos(np.linspace(0.0, math.pi, fade, dtype=np.float32)))
-        trimmed[-fade:] *= ramp
+        start = len(trimmed) - fade
+        denom = fade - 1
+        for k in range(fade):
+            trimmed[start + k] *= 0.5 * (1.0 + math.cos(math.pi * k / denom))
     return trimmed
 
 
-def _trim_negative_tts_pcm(pcm, rate: int, *, max_dur_s: float = 6.0):
+def _trim_negative_tts_pcm(pcm, rate: int, *, max_dur_s: float = 6.0) -> array.array | None:
     """Trim dead leading/trailing silence from a negative TTS clip."""
-    import numpy as np
-
-    if pcm.ndim != 1 or pcm.size < int(0.18 * rate) or not np.isfinite(pcm).all():
+    buf = pcm if isinstance(pcm, array.array) and pcm.typecode == "f" else array.array("f", pcm)
+    n_samples = len(buf)
+    if n_samples < int(0.18 * rate):
         return None
-    peak = float(np.max(np.abs(pcm)))
+    peak = 0.0
+    for v in buf:
+        if not math.isfinite(v):
+            return None
+        av = abs(v)
+        if av > peak:
+            peak = av
     if peak < 0.005:
         return None
     frame = max(1, int(0.02 * rate))
     hop = max(1, int(0.01 * rate))
-    n_frames = 1 + (pcm.size - frame) // hop
+    n_frames = 1 + (n_samples - frame) // hop
     if n_frames <= 0:
         return None
-    rms = np.array([
-        float(np.sqrt(np.mean(pcm[i * hop : i * hop + frame] ** 2)))
+    inv_frame = 1.0 / frame
+    rms = [
+        math.sqrt(sum(v * v for v in buf[i * hop : i * hop + frame]) * inv_frame)
         for i in range(n_frames)
-    ])
-    rms_peak = float(np.max(rms))
+    ]
+    rms_peak = max(rms)
     if rms_peak < 1e-4:
         return None
-    active = np.flatnonzero(rms >= rms_peak * 0.06)
-    if active.size < 10:
+    thresh = rms_peak * 0.06
+    active = [i for i, v in enumerate(rms) if v >= thresh]
+    if len(active) < 10:
         return None
     margin = int(0.04 * rate)
-    lo = max(0, int(active[0]) * hop - margin)
-    hi = min(pcm.size, int(active[-1]) * hop + frame + margin)
+    lo = max(0, active[0] * hop - margin)
+    hi = min(n_samples, active[-1] * hop + frame + margin)
     dur = (hi - lo) / rate
     if not 0.18 <= dur <= max_dur_s:
         return None
-    trimmed = np.array(pcm[lo:hi], dtype=np.float32, copy=True)
-    fade = min(int(0.015 * rate), trimmed.size // 4)
+    trimmed = array.array("f", buf[lo:hi])
+    fade = min(int(0.015 * rate), len(trimmed) // 4)
     if fade > 1:
-        ramp = 0.5 * (1.0 + np.cos(np.linspace(0.0, math.pi, fade, dtype=np.float32)))
-        trimmed[-fade:] *= ramp
+        start = len(trimmed) - fade
+        denom = fade - 1
+        for k in range(fade):
+            trimmed[start + k] *= 0.5 * (1.0 + math.cos(math.pi * k / denom))
     return trimmed
 
 
@@ -1646,14 +1753,38 @@ def _mix_room_floor_wav(
 
 
 def _resolve_asr_model(args: argparse.Namespace) -> str:
-    """Pick the onnx-asr model for args.language, falling back for CJK languages."""
+    """Pick the audio.cpp ASR model spec for args.language, falling back to Qwen3-ASR for CJK."""
     if args.asr_model == DEFAULT_ASR_MODEL and args.language not in PARAKEET_V3_LANGUAGES:
         note(
-            f"{DEFAULT_ASR_MODEL} covers European languages only; "
+            f"Parakeet TDT v3 covers European languages only; "
             f"using {CJK_FALLBACK_ASR_MODEL} for language={args.language}"
         )
         return CJK_FALLBACK_ASR_MODEL
     return args.asr_model
+
+
+def _infer_audiocpp_family(model_spec: str, *, task: str) -> str:
+    """Infer the audio.cpp model family name from a GGUF path/spec."""
+    low = model_spec.lower()
+    if task == "tts":
+        if "omnivoice" in low:
+            return "omnivoice"
+        if "qwen3" in low:
+            return "qwen3_tts"
+        if "kokoro" in low:
+            return "kokoro_tts"
+        if "pocket" in low:
+            return "pocket_tts"
+        return "omnivoice"
+    if "parakeet" in low or "orukeet" in low:
+        return "parakeet_tdt"
+    if "qwen3" in low:
+        return "qwen3_asr"
+    if "sensevoice" in low:
+        return "sensevoice"
+    if "whisper" in low:
+        return "whisper"
+    return "parakeet_tdt"
 
 
 def _extract_asr_text(result: object) -> str:
@@ -1661,6 +1792,8 @@ def _extract_asr_text(result: object) -> str:
         return ""
     if isinstance(result, str):
         return result.strip()
+    if isinstance(result, dict):
+        return str(result.get("text") or result.get("transcript") or "").strip()
     if hasattr(result, "text"):
         return str(getattr(result, "text") or "").strip()
     if isinstance(result, (list, tuple)):
@@ -1668,117 +1801,534 @@ def _extract_asr_text(result: object) -> str:
     return str(result).strip()
 
 
-def _load_asr_verifier(args: argparse.Namespace):
-    if args.no_asr_verify:
-        note("ASR verification disabled (--no-asr-verify)")
-        return None
-    try:
-        import onnx_asr
-    except ImportError as exc:
-        raise ImportError(
-            "onnx-asr is required for Parakeet ASR verification; install 'onnx-asr[gpu,hub]' "
-            "or pass --no-asr-verify explicitly"
-        ) from exc
+def _find_audiocpp_server(explicit: Path | str | None = None) -> Path:
+    """Locate the native audiocpp_server executable (from 0xShug0/audio.cpp)."""
+    candidates: list[Path] = []
+    if explicit:
+        candidates.append(Path(explicit).expanduser())
+    env_bin = os.environ.get("AUDIOCPP_SERVER", "").strip()
+    if env_bin:
+        candidates.append(Path(env_bin).expanduser())
+    which = shutil.which("audiocpp_server")
+    if which:
+        candidates.append(Path(which))
+    candidates.extend([
+        Path("/app/audiocpp_server"),
+        Path("/app/bin/audiocpp_server"),
+        Path("/usr/local/bin/audiocpp_server"),
+        Path("/opt/audio.cpp/bin/audiocpp_server"),
+        Path("/workspace/.tools/audio.cpp/build/bin/audiocpp_server"),
+    ])
+    for cand in candidates:
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand.resolve()
+    for root in (Path("/app"), Path("/opt"), Path("/usr/local")):
+        if not root.is_dir():
+            continue
+        try:
+            for item in root.rglob("audiocpp_server"):
+                if item.is_file() and os.access(item, os.X_OK):
+                    return item.resolve()
+        except OSError:
+            continue
+    raise FileNotFoundError(
+        "audiocpp_server binary not found; install 0xShug0/audio.cpp, pass --audiocpp-server PATH, "
+        "or use the default Vast.ai image (ghcr.io/0xshug0/audio.cpp:full-cuda12)"
+    )
 
-    asr_model = _resolve_asr_model(args)
-    device = "cuda" if args.device == "cuda" else "cpu"
-    providers: list[str] = ["CPUExecutionProvider"]
-    if device == "cuda":
+
+def _hf_head_ok(url: str) -> bool:
+    req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "capsulad-waketrain/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return 200 <= getattr(resp, "status", 200) < 400
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return False
+        return True
+    except OSError:
+        return True
+
+
+def _discover_hf_gguf(repo: str, hint_path: str, revision: str = "main") -> str | None:
+    """Query the public Hugging Face repo tree to locate a matching .gguf if hint_path moved."""
+    hint_parent = hint_path.rsplit("/", 1)[0] if "/" in hint_path else ""
+    hint_stem = Path(hint_path).stem.lower()
+    hint_tokens = [tok for tok in re.split(r"[^a-z0-9]+", hint_stem) if tok and tok not in ("f16", "bf16", "q8", "0", "gguf")]
+
+    def _list_tree(subpath: str) -> list[dict]:
+        suffix = f"/{subpath}" if subpath else ""
+        url = f"https://huggingface.co/api/models/{repo}/tree/{revision}{suffix}"
+        req = urllib.request.Request(url, headers={"User-Agent": "capsulad-waketrain/1.0"})
         try:
-            import torch  # noqa: F401
-        except ImportError:
-            pass
-        try:
-            import onnxruntime as ort
-            if hasattr(ort, "preload_dlls"):
-                ort.preload_dlls()
-            avail = set(ort.get_available_providers())
-            if "CUDAExecutionProvider" in avail:
-                providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                return data if isinstance(data, list) else []
         except Exception:
-            providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+            return []
 
-    quant_pref = "fp16" if device == "cuda" else "int8"
-    note(f"loading ASR verifier ({asr_model} via onnx-asr on {device}, providers={providers[0]})")
-    load_kw: dict[str, object] = {}
-    if _accepts_kwarg(onnx_asr.load_model, "providers"):
-        load_kw["providers"] = providers
-    if _accepts_kwarg(onnx_asr.load_model, "quantization"):
-        try:
-            model = onnx_asr.load_model(asr_model, quantization=quant_pref, **load_kw)
-        except Exception as exc:
-            note(f"ASR quantization={quant_pref!r} unavailable for {asr_model} ({exc}); falling back to default precision")
-            model = onnx_asr.load_model(asr_model, **load_kw)
-    else:
-        model = onnx_asr.load_model(asr_model, **load_kw)
-
-    pass_language = any(tag in asr_model.lower() for tag in ("whisper", "canary"))
-
-    def transcribe(wav_path: Path) -> str:
-        if pass_language:
-            try:
-                return _extract_asr_text(model.recognize(str(wav_path), language=args.language))
-            except TypeError:
-                pass
-        return _extract_asr_text(model.recognize(str(wav_path)))
-
-    transcribe.model_name = asr_model  # type: ignore[attr-defined]
-    return transcribe
-
-
-def _to_mono_f32_pcm(waveform: object):
-    """Normalize an OmniVoice output waveform (Tensor or ndarray, 1-D or 2-D) to mono float32 ndarray."""
-    import numpy as np
-
-    if hasattr(waveform, "detach"):
-        arr = waveform.detach().cpu().float().numpy()
-    else:
-        arr = np.asarray(waveform, dtype=np.float32)
-    if arr.ndim == 2:
-        arr = arr.mean(axis=0) if arr.shape[0] <= arr.shape[1] else arr.mean(axis=1)
-    return np.ascontiguousarray(arr.reshape(-1), dtype=np.float32)
-
-
-def _synthesize_omnivoice_batch(
-    tts: object,
-    *,
-    texts: list[str],
-    prompts: list[str],
-    lang_code: str,
-    speed: float,
-    num_step: int,
-    default_rate: int,
-) -> tuple[list, int]:
-    """Run one batched OmniVoice Voice Design generation call and return (mono_f32_pcms, rate)."""
-    gen_fn = getattr(tts, "generate")
-    kw: dict[str, object] = {
-        "text": texts,
-        "instruct": prompts,
-    }
-    if _accepts_kwarg(gen_fn, "language"):
-        kw["language"] = [lang_code] * len(texts)
-    elif _accepts_kwarg(gen_fn, "lang"):
-        kw["lang"] = [lang_code] * len(texts)
-    if _accepts_kwarg(gen_fn, "speed"):
-        kw["speed"] = float(speed)
-    if _accepts_kwarg(gen_fn, "num_step"):
-        kw["num_step"] = int(num_step)
-    out = gen_fn(**kw)
-    rate = default_rate
-    if isinstance(out, tuple) and len(out) == 2 and isinstance(out[1], (int, float)):
-        raw_audio, rate = out[0], int(out[1])
-    else:
-        raw_audio = out
-    if not isinstance(raw_audio, (list, tuple)):
-        raw_audio = [raw_audio]
-    return [_to_mono_f32_pcm(w) for w in raw_audio], rate
-
-
-def _pkg_version(name: str) -> str | None:
-    try:
-        return importlib.metadata.version(name)
-    except importlib.metadata.PackageNotFoundError:
+    files: list[str] = []
+    if hint_parent:
+        for entry in _list_tree(hint_parent):
+            if isinstance(entry, dict) and entry.get("type") == "file" and str(entry.get("path", "")).lower().endswith(".gguf"):
+                files.append(str(entry["path"]))
+    if not files:
+        for entry in _list_tree(""):
+            if not isinstance(entry, dict):
+                continue
+            p = str(entry.get("path", ""))
+            if entry.get("type") == "file" and p.lower().endswith(".gguf"):
+                files.append(p)
+            elif entry.get("type") == "directory" and any(tok in p.lower() for tok in hint_tokens[:2]):
+                for sub in _list_tree(p):
+                    if isinstance(sub, dict) and sub.get("type") == "file" and str(sub.get("path", "")).lower().endswith(".gguf"):
+                        files.append(str(sub["path"]))
+    if not files:
         return None
+
+    def _rank(path_str: str) -> tuple[int, int, int, str]:
+        low = path_str.lower()
+        tok_hits = sum(1 for tok in hint_tokens if tok in low)
+        is_legacy = 1 if "legacy" in low else 0
+        if "f16.gguf" in low and "bf16" not in low:
+            quant_prio = 0
+        elif "bf16.gguf" in low:
+            quant_prio = 1
+        elif "q8_0.gguf" in low:
+            quant_prio = 2
+        else:
+            quant_prio = 3
+        return (-tok_hits, is_legacy, quant_prio, path_str)
+
+    files.sort(key=_rank)
+    return files[0]
+
+
+def _resolve_gguf_model(
+    spec: str,
+    model_cache: Path,
+    *,
+    revision: str | None = None,
+    label: str = "model",
+) -> tuple[Path, dict[str, object]]:
+    """Resolve a local path, direct URL, or Hugging Face '<repo>:<path>' spec to a local GGUF."""
+    local = Path(spec).expanduser()
+    if local.exists():
+        resolved = local.resolve()
+        if resolved.is_file():
+            return resolved, {"model_path": str(resolved), "model_sha256": corpus.sha256_file(resolved)}
+        ggufs = sorted(resolved.rglob("*.gguf"))
+        return resolved, {
+            "model_dir": str(resolved),
+            "gguf_sha256": {str(f.relative_to(resolved)): corpus.sha256_file(f) for f in ggufs},
+        }
+
+    model_cache.mkdir(parents=True, exist_ok=True)
+    if spec.startswith(("https://", "http://")):
+        name = corpus.safe_stem(Path(spec.split("?", 1)[0]).stem) + ".gguf"
+        dest = model_cache / name
+        fetcher.download(spec, dest, connections=6)
+        return dest.resolve(), {"model_url": spec, "model_sha256": corpus.sha256_file(dest)}
+
+    if ":" not in spec:
+        raise ValueError(
+            f"invalid {label} spec {spec!r}: provide an existing local .gguf path, an https:// URL, "
+            f"or a Hugging Face '<repo_id>:<file_path>' spec (e.g. {DEFAULT_MODEL!r})"
+        )
+    repo, rel_path = spec.split(":", 1)
+    repo = repo.strip()
+    rel_path = rel_path.strip().lstrip("/")
+    rev = (revision or "main").strip()
+    if not repo or not rel_path:
+        raise ValueError(f"invalid Hugging Face {label} spec: {spec!r}")
+
+    repo_dir = model_cache / corpus.safe_stem(repo.replace("/", "__"))
+    dest = repo_dir / rel_path
+    url = f"https://huggingface.co/{repo}/resolve/{rev}/{rel_path}"
+    if not (dest.is_file() and dest.stat().st_size > 0):
+        if not _hf_head_ok(url):
+            discovered = _discover_hf_gguf(repo, rel_path, rev)
+            if discovered and discovered != rel_path:
+                note(f"resolved {label} GGUF via Hugging Face tree: {repo}:{discovered}")
+                rel_path = discovered
+                dest = repo_dir / rel_path
+                url = f"https://huggingface.co/{repo}/resolve/{rev}/{rel_path}"
+        note(f"downloading {label} GGUF ({Path(rel_path).name})")
+        fetcher.download(url, dest, connections=6)
+    else:
+        note(f"reusing cached {label} GGUF ({dest.name})")
+    return dest.resolve(), {
+        "hugging_face_repo": repo,
+        "hugging_face_path": rel_path,
+        "hugging_face_revision": rev,
+        "model_sha256": corpus.sha256_file(dest),
+    }
+
+
+def _collect_declared_option_names(node: object, out: set[str]) -> None:
+    """Recursively harvest option/parameter names from /v1/models?include_params=true."""
+    if isinstance(node, dict):
+        name = node.get("name") or node.get("key")
+        if isinstance(name, str) and name:
+            out.add(name)
+        for k, v in node.items():
+            if k in ("params", "parameters", "options", "request_options", "default_request_options", "fields", "schema"):
+                if isinstance(v, dict):
+                    out.update(str(opt) for opt in v.keys())
+                _collect_declared_option_names(v, out)
+            elif isinstance(v, (dict, list)):
+                _collect_declared_option_names(v, out)
+    elif isinstance(node, list):
+        for item in node:
+            _collect_declared_option_names(item, out)
+
+
+class _AudioCppServer:
+    """Manages a local 0xShug0/audio.cpp audiocpp_server process for TTS + ASR."""
+
+    def __init__(
+        self,
+        *,
+        binary: Path | None,
+        work: Path,
+        backend: str,
+        tts_model_path: Path,
+        tts_family: str,
+        asr_model_path: Path | None = None,
+        asr_family: str | None = None,
+        port: int | None = None,
+        startup_timeout_s: float = 300.0,
+    ) -> None:
+        self._binary = binary
+        self._work = work
+        self._backend = backend
+        self._tts_model_path = tts_model_path
+        self._tts_family = tts_family
+        self._asr_model_path = asr_model_path
+        self._asr_family = asr_family
+        self._port = port
+        self._startup_timeout_s = startup_timeout_s
+        self._proc: subprocess.Popen | None = None
+        self._log_fh = None
+        self._log_path = work / "audiocpp-server.log"
+        self._conn: http.client.HTTPConnection | None = None
+        self.health_info: dict[str, object] = {}
+        self._declared_options: dict[str, set[str]] = {}
+        self._disabled_tts_fields: set[str] = set()
+        self._use_multipart_asr = False
+
+    def _pick_free_port(self) -> int:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            return int(s.getsockname()[1])
+
+    def _tail_log(self, lines: int = 25) -> str:
+        try:
+            text = self._log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            return "\n".join(text[-lines:])
+        except OSError:
+            return ""
+
+    def _request_raw(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: bytes | None = None,
+        headers: dict[str, str] | None = None,
+        timeout: float = 180.0,
+    ) -> tuple[int, bytes, str]:
+        assert self._port is not None
+        last_err: Exception | None = None
+        for attempt in range(2):
+            try:
+                if self._conn is None:
+                    self._conn = http.client.HTTPConnection("127.0.0.1", self._port, timeout=timeout)
+                req_headers = {"Connection": "keep-alive"}
+                if headers:
+                    req_headers.update(headers)
+                self._conn.request(method, path, body=body, headers=req_headers)
+                resp = self._conn.getresponse()
+                data = resp.read()
+                ctype = resp.getheader("Content-Type", "")
+                return resp.status, data, ctype
+            except (http.client.HTTPException, OSError) as exc:
+                last_err = exc
+                if self._conn is not None:
+                    try:
+                        self._conn.close()
+                    except OSError:
+                        pass
+                    self._conn = None
+                if attempt == 0:
+                    continue
+        raise RuntimeError(f"audio.cpp server {method} {path} failed: {last_err}")
+
+    def __enter__(self) -> "_AudioCppServer":
+        if self._port is None:
+            self._port = self._pick_free_port()
+        if self._binary is not None:
+            models: list[dict[str, object]] = [
+                {
+                    "id": "tts",
+                    "family": self._tts_family,
+                    "path": str(self._tts_model_path),
+                    "task": "tts",
+                    "mode": "offline",
+                }
+            ]
+            if self._asr_model_path is not None and self._asr_family is not None:
+                models.append({
+                    "id": "asr",
+                    "family": self._asr_family,
+                    "path": str(self._asr_model_path),
+                    "task": "asr",
+                    "mode": "offline",
+                })
+            cfg_path = self._work / "audiocpp-server.json"
+            corpus.write_json_atomic(cfg_path, {
+                "host": "127.0.0.1",
+                "port": self._port,
+                "backend": self._backend,
+                "lazy_load": False,
+                "models": models,
+            })
+            env = dict(os.environ)
+            bin_dir = str(self._binary.parent)
+            lib_dir = str((self._binary.parent / ".." / "lib").resolve())
+            lib_key = "DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH"
+            prev_lib = env.get(lib_key, "")
+            env[lib_key] = f"{bin_dir}:{lib_dir}:{prev_lib}" if prev_lib else f"{bin_dir}:{lib_dir}"
+            note(
+                f"starting audio.cpp server (backend={self._backend}, tts={self._tts_family}"
+                + (f", asr={self._asr_family})" if self._asr_family else ", asr=disabled)")
+            )
+            self._log_fh = self._log_path.open("wb")
+            self._proc = subprocess.Popen(
+                [str(self._binary), "--config", str(cfg_path)],
+                cwd=self._work,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=self._log_fh,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+
+        deadline = time.monotonic() + self._startup_timeout_s
+        while time.monotonic() < deadline:
+            if self._proc is not None and self._proc.poll() is not None:
+                tail = self._tail_log()
+                raise RuntimeError(
+                    f"audiocpp_server exited early with status {self._proc.returncode}"
+                    + (f":\n{tail}" if tail else "")
+                )
+            try:
+                status, data, _ = self._request_raw("GET", "/health", timeout=5.0)
+                if status == 200:
+                    try:
+                        parsed = json.loads(data.decode("utf-8", errors="replace"))
+                        if isinstance(parsed, dict):
+                            self.health_info = parsed
+                    except json.JSONDecodeError:
+                        pass
+                    break
+            except RuntimeError:
+                pass
+            time.sleep(0.3)
+        else:
+            tail = self._tail_log()
+            self.__exit__(None, None, None)
+            raise RuntimeError(
+                f"timed out waiting for audiocpp_server /health after {self._startup_timeout_s:.0f}s"
+                + (f":\n{tail}" if tail else "")
+            )
+
+        self._inspect_models()
+        note(f"audio.cpp server ready on 127.0.0.1:{self._port}")
+        return self
+
+    def _inspect_models(self) -> None:
+        try:
+            status, data, _ = self._request_raw("GET", "/v1/models?include_params=true", timeout=15.0)
+            if status != 200:
+                return
+            doc = json.loads(data.decode("utf-8", errors="replace"))
+            rows = doc.get("data", doc.get("models", [])) if isinstance(doc, dict) else []
+            if not isinstance(rows, list):
+                return
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                mid = str(row.get("id") or "")
+                if not mid:
+                    continue
+                opts: set[str] = set()
+                _collect_declared_option_names(row, opts)
+                self._declared_options[mid] = opts
+        except Exception:
+            pass
+
+    def _tts_allows(self, opt: str) -> bool:
+        if opt in self._disabled_tts_fields:
+            return False
+        declared = self._declared_options.get("tts")
+        if declared:
+            return opt in declared
+        return True
+
+    def synthesize(
+        self,
+        text: str,
+        *,
+        instruct: str,
+        lang_code: str,
+        speed: float,
+        steps: int,
+        seed: int,
+    ) -> tuple[array.array, int]:
+        for _ in range(4):
+            payload: dict[str, object] = {
+                "model": "tts",
+                "input": text,
+                "response_format": "wav",
+            }
+            if instruct and self._tts_allows("instruct"):
+                payload["instruct"] = instruct
+            if abs(speed - 1.0) > 1e-3 and self._tts_allows("speed"):
+                payload["speed"] = round(float(speed), 3)
+            if self._tts_allows("seed"):
+                payload["seed"] = str(int(seed))
+            options: dict[str, object] = {}
+            if lang_code and self._tts_allows("language"):
+                options["language"] = lang_code
+            if steps > 0 and self._tts_allows("num_inference_steps"):
+                options["num_inference_steps"] = int(steps)
+            if options:
+                payload["options"] = options
+
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            status, data, _ = self._request_raw(
+                "POST",
+                "/v1/audio/speech",
+                body=body,
+                headers={"Content-Type": "application/json"},
+                timeout=180.0,
+            )
+            if status == 200:
+                return _decode_wav_mono_f32(data)
+            err_text = data.decode("utf-8", errors="replace")[:500]
+            if status == 400:
+                # Self-adapt if this model spec rejects an optional request parameter.
+                disabled_any = False
+                for opt in ("speed", "num_inference_steps", "language", "seed", "instruct"):
+                    if opt in err_text and opt not in self._disabled_tts_fields:
+                        self._disabled_tts_fields.add(opt)
+                        disabled_any = True
+                if disabled_any:
+                    continue
+            raise RuntimeError(f"audio.cpp /v1/audio/speech returned HTTP {status}: {err_text}")
+        raise RuntimeError("audio.cpp /v1/audio/speech failed after option adaptation")
+
+    def transcribe(self, wav_path: Path, *, lang_code: str = "") -> str:
+        asr_opts = self._declared_options.get("asr", set())
+        if not self._use_multipart_asr:
+            payload: dict[str, object] = {
+                "model": "asr",
+                "audio": str(wav_path.resolve()),
+            }
+            if lang_code and "language" in asr_opts:
+                payload["language"] = lang_code
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            status, data, _ = self._request_raw(
+                "POST",
+                "/v1/audio/transcriptions",
+                body=body,
+                headers={"Content-Type": "application/json"},
+                timeout=120.0,
+            )
+            if status == 200:
+                return self._parse_transcription(data)
+            if status in (400, 415):
+                self._use_multipart_asr = True
+            else:
+                raise RuntimeError(
+                    f"audio.cpp /v1/audio/transcriptions returned HTTP {status}: "
+                    f"{data.decode('utf-8', errors='replace')[:400]}"
+                )
+
+        boundary = f"----capsulad-{os.urandom(8).hex()}"
+        parts: list[bytes] = [
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nasr\r\n".encode("utf-8"),
+        ]
+        if lang_code and "language" in asr_opts:
+            parts.append(
+                f"--{boundary}\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\n{lang_code}\r\n".encode("utf-8")
+            )
+        wav_bytes = wav_path.read_bytes()
+        parts.append(
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{wav_path.name}\"\r\n"
+            f"Content-Type: audio/wav\r\n\r\n".encode("utf-8")
+            + wav_bytes
+            + b"\r\n"
+        )
+        parts.append(f"--{boundary}--\r\n".encode("utf-8"))
+        mp_body = b"".join(parts)
+        status, data, _ = self._request_raw(
+            "POST",
+            "/v1/audio/transcriptions",
+            body=mp_body,
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            timeout=120.0,
+        )
+        if status != 200:
+            raise RuntimeError(
+                f"audio.cpp /v1/audio/transcriptions (multipart) returned HTTP {status}: "
+                f"{data.decode('utf-8', errors='replace')[:400]}"
+            )
+        return self._parse_transcription(data)
+
+    @staticmethod
+    def _parse_transcription(data: bytes) -> str:
+        raw = data.decode("utf-8", errors="replace").strip()
+        if not raw:
+            return ""
+        try:
+            parsed = json.loads(raw)
+            return _extract_asr_text(parsed)
+        except json.JSONDecodeError:
+            return raw
+
+    def __exit__(self, _exc_type: object, _exc: object, _tb: object) -> bool:
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except OSError:
+                pass
+            self._conn = None
+        if self._proc is not None:
+            try:
+                if self._proc.poll() is None:
+                    try:
+                        os.killpg(self._proc.pid, signal.SIGTERM)
+                    except OSError:
+                        self._proc.terminate()
+                    try:
+                        self._proc.wait(timeout=5.0)
+                    except subprocess.TimeoutExpired:
+                        try:
+                            os.killpg(self._proc.pid, signal.SIGKILL)
+                        except OSError:
+                            self._proc.kill()
+                        self._proc.wait(timeout=5.0)
+            finally:
+                self._proc = None
+        if self._log_fh is not None:
+            try:
+                self._log_fh.close()
+            except OSError:
+                pass
+            self._log_fh = None
+        return False
 
 
 def _inspect_word_native(waketrain_bin: Path, wav_path: Path) -> dict[str, object]:
@@ -1799,36 +2349,54 @@ def _inspect_word_native(waketrain_bin: Path, wav_path: Path) -> dict[str, objec
         return {"ok": False, "error": f"invalid inspect output: {exc}"}
 
 
-def generate(args: argparse.Namespace, work: Path, waketrain_bin: Path | None = None) -> dict:
-    import numpy as np
-    import soundfile as sf
-    import torch
-    if "HF_HUB_ENABLE_HF_TRANSFER" not in os.environ:
-        try:
-            import hf_transfer  # noqa: F401
-            os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
-        except ImportError:
-            pass
-    from huggingface_hub import snapshot_download
-    from omnivoice import OmniVoice
-
-    if args.device == "cuda" and not torch.cuda.is_available():
-        raise ValueError("CUDA is unavailable; use a CUDA-enabled Vast image or --device cpu")
-    location = Path(args.tts_model).expanduser()
-    if location.is_dir():
-        if args.tts_revision:
-            raise ValueError("--tts-revision applies only to a Hugging Face model ID")
-        snapshot = location.resolve()
-        # Record the actual local weights, including the bundled tokenizer.
-        identity = {str(f.relative_to(snapshot)): corpus.sha256_file(f)
-                    for f in sorted(snapshot.rglob("*.safetensors"))}
-    else:
-        snapshot = Path(snapshot_download(repo_id=args.tts_model, revision=args.tts_revision))
-        identity = {"hugging_face_commit": snapshot.name}
-
+def generate(
+    args: argparse.Namespace,
+    work: Path,
+    waketrain_bin: Path | None = None,
+    *,
+    tts_resolved: tuple[Path, dict[str, object]] | None = None,
+    asr_resolved: tuple[Path, dict[str, object], str] | None = None,
+) -> dict:
     lang = LANGUAGES[args.language]
     lang_code = args.language
     tts_steps = int(getattr(args, "tts_steps", DEFAULT_TTS_STEPS))
+    model_cache = (
+        getattr(args, "model_cache", None)
+        or (Path(args.dataset_cache).expanduser().resolve().parent / "capsulad-models" if getattr(args, "dataset_cache", None) else work / "model-cache")
+    )
+    model_cache = Path(model_cache).expanduser().resolve()
+
+    if tts_resolved is None:
+        tts_path, tts_identity = _resolve_gguf_model(
+            args.tts_model,
+            model_cache,
+            revision=getattr(args, "tts_revision", None),
+            label="TTS",
+        )
+    else:
+        tts_path, tts_identity = tts_resolved
+    tts_family = getattr(args, "tts_family", None) or _infer_audiocpp_family(str(tts_path), task="tts")
+
+    asr_path: Path | None = None
+    asr_identity: dict[str, object] = {}
+    asr_family: str | None = None
+    resolved_asr_spec: str | None = None
+    if args.no_asr_verify:
+        note("ASR verification disabled (--no-asr-verify)")
+    else:
+        if asr_resolved is None:
+            resolved_asr_spec = _resolve_asr_model(args)
+            asr_path, asr_identity = _resolve_gguf_model(
+                resolved_asr_spec,
+                model_cache,
+                revision=getattr(args, "tts_revision", None),
+                label="ASR",
+            )
+        else:
+            asr_path, asr_identity, resolved_asr_spec = asr_resolved
+        asr_family = getattr(args, "asr_family", None) or _infer_audiocpp_family(str(asr_path), task="asr")
+
+    server_bin = _find_audiocpp_server(getattr(args, "audiocpp_server", None))
     rng = random.Random(args.seed)
     # Use strictly disjoint synthesis-only room clips (never work/noise which
     # belongs to waketrain's -ambient train/tune/test splits).
@@ -1840,354 +2408,347 @@ def generate(args: argparse.Namespace, work: Path, waketrain_bin: Path | None = 
     else:
         note("using synthetic pink-noise room floor (no spare noise clips beyond -ambient/CNEG)")
 
-    asr_transcribe = _load_asr_verifier(args)
-    resolved_asr_model = getattr(asr_transcribe, "model_name", None) if asr_transcribe is not None else None
-    torch.manual_seed(args.seed)
-    note(f"loading {args.tts_model} on {args.device}")
-    load_kw: dict[str, object] = {
-        "device_map": "cuda:0" if args.device == "cuda" else "cpu",
-        "dtype": torch.float16 if args.device == "cuda" else torch.float32,
-    }
-    # Disable OmniVoice's internal Whisper ASR (we verify clips with Parakeet via onnx-asr).
-    if _accepts_kwarg(OmniVoice.from_pretrained, "load_asr"):
-        load_kw["load_asr"] = False
-    tts = OmniVoice.from_pretrained(str(snapshot), **load_kw)
-    default_rate = int(getattr(tts, "sampling_rate", 24000))
-
     samples = work / "words"
     samples.mkdir(exist_ok=True)
     raw = work / "generated.wav"
     norm_16k = work / "generated_16k.wav"
 
-    def write_16k(pcm, rate: int, dst: Path, *, lead_samples: int = 5600, tail_samples: int = 7200) -> dict[str, object]:
-        peak = float(np.max(np.abs(pcm)))
-        if peak < 0.005:
-            raise ValueError("silent TTS output")
-        sf.write(raw, pcm * (0.65 / peak), rate, subtype="PCM_16")
+    def write_16k(pcm: array.array, rate: int, dst: Path, *, lead_samples: int = 5600, tail_samples: int = 7200) -> dict[str, object]:
+        _write_pcm16_wav(pcm, rate, raw)
         convert(raw, norm_16k)
         return _mix_room_floor_wav(norm_16k, dst, room_clips, rng, lead_samples=lead_samples, tail_samples=tail_samples)
 
-    # 1. Synthesize positive takes (oversample up to 3.2x so ASR/trim/duration
-    #    outlier rejections are replaced cleanly and --takes is honored strictly).
-    multi_word = len(args.word.split()) >= 2
-    max_attempts = max(args.takes + 24, math.ceil(args.takes * (3.2 if asr_transcribe else 1.8)))
-    pos_prompts = voice_plan(max_attempts, args.seed, lang_code)
-    pos_receipts = []
-    asr_checked = 0
-    asr_rejected = 0
-    native_trim_rejected = 0
-    py_trim_rejected = 0
-    duration_outlier_rejected = 0
-    dur_bounds: tuple[int, int] | None = None
-    asr_rejected_samples: list[str] = []
-    attempt_idx = 0
-    batch_idx = 0
-    next_pos_id = 0
-
-    while len(pos_receipts) < args.takes and attempt_idx < len(pos_prompts):
-        need = args.takes - len(pos_receipts)
-        batch_len = min(args.batch_size, len(pos_prompts) - attempt_idx, max(need, 1))
-        batch_prompts = pos_prompts[attempt_idx:attempt_idx + batch_len]
-        batch_texts = [
-            PUNCTUATION_VARIANTS[(attempt_idx + k) % len(PUNCTUATION_VARIANTS)].format(word=args.word)
-            for k in range(len(batch_prompts))
-        ]
-        batch_speed = VOICE_SPEEDS[batch_idx % len(VOICE_SPEEDS)]
-        attempt_idx += len(batch_prompts)
-        batch_idx += 1
-
-        audio, rate = _synthesize_omnivoice_batch(
-            tts,
-            texts=batch_texts,
-            prompts=batch_prompts,
-            lang_code=lang_code,
-            speed=batch_speed,
-            num_step=tts_steps,
-            default_rate=default_rate,
+    with _AudioCppServer(
+        binary=server_bin,
+        work=work,
+        backend=args.device,
+        tts_model_path=tts_path,
+        tts_family=tts_family,
+        asr_model_path=asr_path,
+        asr_family=asr_family,
+    ) as server:
+        asr_transcribe = (
+            (lambda wav_path: server.transcribe(wav_path, lang_code=lang_code))
+            if asr_path is not None
+            else None
         )
-        for pcm, prompt, spoken_text in zip(audio, batch_prompts, batch_texts, strict=True):
-            if len(pos_receipts) >= args.takes:
-                break
+
+        # 1. Synthesize positive takes (oversample up to 3.2x so ASR/trim/duration
+        #    outlier rejections are replaced cleanly and --takes is honored strictly).
+        multi_word = len(args.word.split()) >= 2
+        max_attempts = max(args.takes + 24, math.ceil(args.takes * (3.2 if asr_transcribe else 1.8)))
+        pos_prompts = voice_plan(max_attempts, args.seed, lang_code)
+        pos_receipts = []
+        asr_checked = 0
+        asr_rejected = 0
+        native_trim_rejected = 0
+        py_trim_rejected = 0
+        duration_outlier_rejected = 0
+        dur_bounds: tuple[int, int] | None = None
+        asr_rejected_samples: list[str] = []
+        attempt_idx = 0
+        next_pos_id = 0
+        log_every = max(1, int(args.batch_size))
+
+        while len(pos_receipts) < args.takes and attempt_idx < len(pos_prompts):
+            prompt = pos_prompts[attempt_idx]
+            spoken_text = PUNCTUATION_VARIANTS[attempt_idx % len(PUNCTUATION_VARIANTS)].format(word=args.word)
+            speed = VOICE_SPEEDS[attempt_idx % len(VOICE_SPEEDS)]
+            clip_seed = (args.seed * 1000003 + attempt_idx + 1) & 0x7FFFFFFF
+            attempt_idx += 1
+
+            pcm, rate = server.synthesize(
+                spoken_text,
+                instruct=prompt,
+                lang_code=lang_code,
+                speed=speed,
+                steps=tts_steps,
+                seed=clip_seed,
+            )
             trimmed = _trim_positive_tts_pcm(pcm, rate, multi_word=multi_word)
             if trimmed is None:
                 py_trim_rejected += 1
-                continue
-            path = samples / f"{next_pos_id:04d}_word.wav"
-            next_pos_id += 1
-            floor_meta = write_16k(trimmed, rate, path)
-            native_meta: dict[str, object] = {}
-            if waketrain_bin is not None:
-                native_meta = _inspect_word_native(waketrain_bin, path)
-                if not native_meta.get("ok") or int(native_meta.get("duration_ms", 0)) > 1350:
-                    native_trim_rejected += 1
+            else:
+                path = samples / f"{next_pos_id:04d}_word.wav"
+                next_pos_id += 1
+                floor_meta = write_16k(trimmed, rate, path)
+                native_meta: dict[str, object] = {}
+                accepted = True
+                if waketrain_bin is not None:
+                    native_meta = _inspect_word_native(waketrain_bin, path)
+                    if not native_meta.get("ok") or int(native_meta.get("duration_ms", 0)) > 1350:
+                        native_trim_rejected += 1
+                        path.unlink(missing_ok=True)
+                        accepted = False
+                dur_ms = int(native_meta.get("duration_ms", 0)) if native_meta else int(round(len(trimmed) * 1000.0 / rate))
+                if accepted and dur_bounds is not None and not (dur_bounds[0] <= dur_ms <= dur_bounds[1]):
+                    duration_outlier_rejected += 1
                     path.unlink(missing_ok=True)
-                    continue
-            dur_ms = int(native_meta.get("duration_ms", 0)) if native_meta else int(round(trimmed.size * 1000.0 / rate))
-            if dur_bounds is not None and not (dur_bounds[0] <= dur_ms <= dur_bounds[1]):
-                duration_outlier_rejected += 1
-                path.unlink(missing_ok=True)
-                continue
-            transcript = ""
-            if asr_transcribe is not None:
-                transcript = asr_transcribe(path)
-                asr_checked += 1
-                if not asr_matches_word(transcript, args.word):
-                    asr_rejected += 1
-                    if len(asr_rejected_samples) < 8:
-                        asr_rejected_samples.append(transcript or "<empty>")
-                    path.unlink(missing_ok=True)
-                    if asr_checked >= 12 and asr_rejected / asr_checked > 0.70:
-                        raise RuntimeError(
-                            f"ASR rejected {asr_rejected}/{asr_checked} synthesized clips for {args.word!r} "
-                            f"(samples: {asr_rejected_samples}); verify --language={args.language} or pass "
-                            "--no-asr-verify explicitly for an invented/out-of-vocabulary wakeword"
+                    accepted = False
+                transcript = ""
+                if accepted and asr_transcribe is not None:
+                    transcript = asr_transcribe(path)
+                    asr_checked += 1
+                    if not asr_matches_word(transcript, args.word):
+                        asr_rejected += 1
+                        if len(asr_rejected_samples) < 8:
+                            asr_rejected_samples.append(transcript or "<empty>")
+                        path.unlink(missing_ok=True)
+                        accepted = False
+                        if asr_checked >= 12 and asr_rejected / asr_checked > 0.70:
+                            raise RuntimeError(
+                                f"ASR rejected {asr_rejected}/{asr_checked} synthesized clips for {args.word!r} "
+                                f"(samples: {asr_rejected_samples}); verify --language={args.language} or pass "
+                                "--no-asr-verify explicitly for an invented/out-of-vocabulary wakeword"
+                            )
+                if accepted:
+                    pos_receipts.append({
+                        "file": path.name,
+                        "text": spoken_text,
+                        "voice_prompt": prompt,
+                        "speed": speed,
+                        "asr_transcript": transcript,
+                        "asr_verified": asr_transcribe is not None,
+                        "measured_duration_ms": dur_ms,
+                        **floor_meta,
+                        **({f"native_{k}": v for k, v in native_meta.items() if k != "ok"} if native_meta else {}),
+                        "wav_sha256": corpus.sha256_file(path),
+                    })
+                    if dur_bounds is None and args.takes >= 12 and len(pos_receipts) >= 12:
+                        dur_bounds = _positive_duration_bounds_ms([int(r["measured_duration_ms"]) for r in pos_receipts])
+                        kept: list[dict] = []
+                        pruned = 0
+                        for rec in pos_receipts:
+                            rec_dur = int(rec["measured_duration_ms"])
+                            if dur_bounds[0] <= rec_dur <= dur_bounds[1]:
+                                kept.append(rec)
+                            else:
+                                pruned += 1
+                                duration_outlier_rejected += 1
+                                (samples / str(rec["file"])).unlink(missing_ok=True)
+                        pos_receipts = kept
+                        note(
+                            f"calibrated positive duration band {dur_bounds[0]}..{dur_bounds[1]} ms "
+                            f"(pruned {pruned} early outlier(s))"
                         )
-                    continue
-            pos_receipts.append({
-                "file": path.name,
-                "text": spoken_text,
-                "voice_prompt": prompt,
-                "asr_transcript": transcript,
-                "asr_verified": asr_transcribe is not None,
-                "measured_duration_ms": dur_ms,
-                **floor_meta,
-                **({f"native_{k}": v for k, v in native_meta.items() if k != "ok"} if native_meta else {}),
-                "wav_sha256": corpus.sha256_file(path),
-            })
-            if dur_bounds is None and args.takes >= 12 and len(pos_receipts) >= 12:
-                dur_bounds = _positive_duration_bounds_ms([int(r["measured_duration_ms"]) for r in pos_receipts])
-                kept: list[dict] = []
-                pruned = 0
-                for rec in pos_receipts:
-                    rec_dur = int(rec["measured_duration_ms"])
-                    if dur_bounds[0] <= rec_dur <= dur_bounds[1]:
-                        kept.append(rec)
-                    else:
-                        pruned += 1
-                        duration_outlier_rejected += 1
-                        (samples / str(rec["file"])).unlink(missing_ok=True)
-                pos_receipts = kept
+            if attempt_idx % log_every == 0 or len(pos_receipts) >= args.takes or attempt_idx >= len(pos_prompts):
                 note(
-                    f"calibrated positive duration band {dur_bounds[0]}..{dur_bounds[1]} ms "
-                    f"(pruned {pruned} early outlier(s))"
+                    f"generated {len(pos_receipts)}/{args.takes} verified positive takes "
+                    f"(asr_rej={asr_rejected}, trim_rej={py_trim_rejected + native_trim_rejected}, "
+                    f"dur_rej={duration_outlier_rejected})"
                 )
-        note(
-            f"generated {len(pos_receipts)}/{args.takes} verified positive takes "
-            f"(asr_rej={asr_rejected}, trim_rej={py_trim_rejected + native_trim_rejected}, "
-            f"dur_rej={duration_outlier_rejected})"
-        )
 
-    if len(pos_receipts) < args.takes:
-        raise RuntimeError(
-            f"only generated {len(pos_receipts)}/{args.takes} usable positive takes "
-            f"(asr_rej={asr_rejected}, py_trim_rej={py_trim_rejected}, native_trim_rej={native_trim_rejected}, "
-            f"dur_rej={duration_outlier_rejected}, asr_samples={asr_rejected_samples}); "
-            "try checking --language or passing --no-asr-verify"
-        )
+        if len(pos_receipts) < args.takes:
+            raise RuntimeError(
+                f"only generated {len(pos_receipts)}/{args.takes} usable positive takes "
+                f"(asr_rej={asr_rejected}, py_trim_rej={py_trim_rejected}, native_trim_rej={native_trim_rejected}, "
+                f"dur_rej={duration_outlier_rejected}, asr_samples={asr_rejected_samples}); "
+                "try checking --language or passing --no-asr-verify"
+            )
 
-    # 2. Same-voice synthetic negatives ("KWS.md main rule": synthesize
-    #    confusable words and everyday commands with the EXACT SAME TTS voices
-    #    so the classifier cannot shortcut on TTS-vs-human acoustic artifacts).
-    synth_false_receipts = []
-    synth_speech_receipts = []
-    synth_neg_asr_dropped = 0
-    confusable_phrases: list[str] = []
+        # 2. Same-voice synthetic negatives ("KWS.md main rule": synthesize
+        #    confusable words and everyday commands with the EXACT SAME TTS voices
+        #    so the classifier cannot shortcut on TTS-vs-human acoustic artifacts).
+        synth_false_receipts = []
+        synth_speech_receipts = []
+        synth_neg_asr_dropped = 0
+        confusable_phrases: list[str] = []
 
-    if not args.no_synthetic_negatives:
-        extra_conf = parse_confusables_arg(args.confusables)
-        confusable_phrases = generate_confusables(args.word, args.language, extra_conf)
-        command_phrases = everyday_negatives(args.word, args.language)
+        if not args.no_synthetic_negatives:
+            extra_conf = parse_confusables_arg(args.confusables)
+            confusable_phrases = generate_confusables(args.word, args.language, extra_conf)
+            command_phrases = everyday_negatives(args.word, args.language)
 
-        false_dir = work / "false"
-        false_dir.mkdir(exist_ok=True)
-        speech_dir = work / "speech"
-        speech_dir.mkdir(exist_ok=True)
+            false_dir = work / "false"
+            false_dir.mkdir(exist_ok=True)
+            speech_dir = work / "speech"
+            speech_dir.mkdir(exist_ok=True)
 
-        # Preserve EVERY valid confusable phrase and synthesize distinct voices
-        # per phrase (default 3 voices/phrase, replenishing rejected slots).
-        voices_per_conf = max(1, int(getattr(args, "confusable_voices", 3)))
-        neg_conf_count = len(confusable_phrases) * voices_per_conf
-        neg_cmd_count = min(max(48, args.takes), len(command_phrases) * 3)
+            # Preserve EVERY valid confusable phrase and synthesize distinct voices
+            # per phrase (default 4 voices/phrase, replenishing rejected slots).
+            voices_per_conf = max(1, int(getattr(args, "confusable_voices", 4)))
+            neg_conf_count = len(confusable_phrases) * voices_per_conf
+            neg_cmd_count = min(max(48, args.takes), len(command_phrases) * 3)
 
-        def synth_negative_group(
-            phrases: list[str],
-            repeats_per_phrase: int,
-            target_count: int,
-            dest_dir: Path,
-            prefix: str,
-            seed_offset: int,
-            *,
-            lead_samples: int = 2560,   # 160 ms (warmNegative adds 2.3 s preroll)
-            tail_samples: int = 16000,  # 1.0 s postroll so +240..+400 ms windows are always evaluated
-            require_all_phrases: bool = False,
-        ) -> list[dict]:
-            nonlocal synth_neg_asr_dropped
-            if not phrases or target_count <= 0:
-                return []
-            group_rng = random.Random(args.seed + seed_offset)
-            # Track per-phrase voice schedules without replacement so no phrase
-            # repeats a voice description (for repeats <= len(VOICES)) even across
-            # replenishment retries.
-            phrase_voice_pools: dict[str, list[int]] = {}
-            phrase_style_cursor: dict[str, int] = {}
-            phrase_target: dict[str, int] = {}
-            phrase_accepted: dict[str, int] = {}
-            phrase_asr_dropped: dict[str, int] = {}
-            pending: list[tuple[str, int, str]] = []
-            scheduled_total = 0
-            for p_idx, phrase in enumerate(phrases):
-                order = list(range(len(VOICES)))
-                group_rng.shuffle(order)
-                phrase_voice_pools[phrase] = order
-                phrase_style_cursor[phrase] = p_idx
-                phrase_accepted[phrase] = 0
-                phrase_asr_dropped[phrase] = 0
-                want = min(repeats_per_phrase, max(0, target_count - scheduled_total))
-                phrase_target[phrase] = want
-                scheduled_total += want
-                for _ in range(want):
-                    v_idx = order.pop(0) if order else group_rng.randrange(len(VOICES))
+            def synth_negative_group(
+                phrases: list[str],
+                repeats_per_phrase: int,
+                target_count: int,
+                dest_dir: Path,
+                prefix: str,
+                seed_offset: int,
+                *,
+                lead_samples: int = 2560,   # 160 ms (warmNegative adds 2.3 s preroll)
+                tail_samples: int = 16000,  # 1.0 s postroll so +240..+400 ms windows are always evaluated
+                require_all_phrases: bool = False,
+            ) -> list[dict]:
+                nonlocal synth_neg_asr_dropped
+                if not phrases or target_count <= 0:
+                    return []
+                group_rng = random.Random(args.seed + seed_offset)
+                # Track per-phrase voice schedules without replacement so no phrase
+                # repeats a voice description (for repeats <= len(VOICES)) even across
+                # replenishment retries.
+                phrase_voice_pools: dict[str, list[int]] = {}
+                phrase_style_cursor: dict[str, int] = {}
+                phrase_target: dict[str, int] = {}
+                phrase_accepted: dict[str, int] = {}
+                phrase_asr_dropped: dict[str, int] = {}
+                pending: list[tuple[str, int, str]] = []
+                scheduled_total = 0
+                for p_idx, phrase in enumerate(phrases):
+                    order = list(range(len(VOICES)))
+                    group_rng.shuffle(order)
+                    phrase_voice_pools[phrase] = order
+                    phrase_style_cursor[phrase] = p_idx
+                    phrase_accepted[phrase] = 0
+                    phrase_asr_dropped[phrase] = 0
+                    want = min(repeats_per_phrase, max(0, target_count - scheduled_total))
+                    phrase_target[phrase] = want
+                    scheduled_total += want
+                    for _ in range(want):
+                        v_idx = order.pop(0) if order else group_rng.randrange(len(VOICES))
+                        st_idx = phrase_style_cursor[phrase]
+                        phrase_style_cursor[phrase] += 1
+                        prompt = _format_voice_prompt(VOICES[v_idx], lang_code, st_idx)
+                        pending.append((phrase, v_idx, prompt))
+
+                group_rng.shuffle(pending)
+                replenish_budget = max(24, target_count // 2)
+                replenish_used = 0
+                replenish_queue: list[tuple[str, int, str]] = []
+                receipts_out = []
+                attempts = 0
+
+                def enqueue_replacement(phrase: str) -> None:
+                    nonlocal replenish_used
+                    if replenish_used >= replenish_budget:
+                        return
+                    pool = phrase_voice_pools[phrase]
+                    if not pool:
+                        return
+                    replenish_used += 1
+                    v_idx = pool.pop(0)
                     st_idx = phrase_style_cursor[phrase]
                     phrase_style_cursor[phrase] += 1
                     prompt = _format_voice_prompt(VOICES[v_idx], lang_code, st_idx)
-                    pending.append((phrase, v_idx, prompt))
+                    replenish_queue.append((phrase, v_idx, prompt))
 
-            group_rng.shuffle(pending)
-            replenish_budget = max(24, target_count // 2)
-            replenish_used = 0
-            replenish_queue: list[tuple[str, int, str]] = []
-            receipts_out = []
-            attempts = 0
-            neg_batch_idx = 0
-
-            def enqueue_replacement(phrase: str) -> None:
-                nonlocal replenish_used
-                if replenish_used >= replenish_budget:
-                    return
-                pool = phrase_voice_pools[phrase]
-                if not pool:
-                    return
-                replenish_used += 1
-                v_idx = pool.pop(0)
-                st_idx = phrase_style_cursor[phrase]
-                phrase_style_cursor[phrase] += 1
-                prompt = _format_voice_prompt(VOICES[v_idx], lang_code, st_idx)
-                replenish_queue.append((phrase, v_idx, prompt))
-
-            while pending and len(receipts_out) < scheduled_total:
-                batch = pending[: args.batch_size]
-                pending = pending[args.batch_size :]
-                b_texts = [t for t, _, _ in batch]
-                b_prompts = [p for _, _, p in batch]
-                b_speed = VOICE_SPEEDS[neg_batch_idx % len(VOICE_SPEEDS)]
-                attempts += len(batch)
-                neg_batch_idx += 1
-                audio, rate = _synthesize_omnivoice_batch(
-                    tts,
-                    texts=b_texts,
-                    prompts=b_prompts,
-                    lang_code=lang_code,
-                    speed=b_speed,
-                    num_step=tts_steps,
-                    default_rate=default_rate,
-                )
-                for pcm, (text, v_idx, prompt) in zip(audio, batch, strict=True):
-                    if len(receipts_out) >= scheduled_total:
-                        break
+                while pending and len(receipts_out) < scheduled_total:
+                    text, v_idx, prompt = pending.pop(0)
+                    b_speed = VOICE_SPEEDS[attempts % len(VOICE_SPEEDS)]
+                    clip_seed = ((args.seed + seed_offset) * 1000003 + attempts + 1) & 0x7FFFFFFF
+                    attempts += 1
+                    pcm, rate = server.synthesize(
+                        text,
+                        instruct=prompt,
+                        lang_code=lang_code,
+                        speed=b_speed,
+                        steps=tts_steps,
+                        seed=clip_seed,
+                    )
                     trimmed = _trim_negative_tts_pcm(pcm, rate, max_dur_s=6.0 if prefix == "cmd" else 3.0)
                     if trimmed is None:
                         enqueue_replacement(text)
-                        continue
-                    slug = corpus.safe_stem(transliterate_word(text))[:24] or "clip"
-                    dst = dest_dir / f"synth-{prefix}-{len(receipts_out):04d}-{slug}.wav"
-                    floor_meta = write_16k(trimmed, rate, dst, lead_samples=lead_samples, tail_samples=tail_samples)
-                    transcript = ""
-                    if asr_transcribe is not None:
-                        transcript = asr_transcribe(dst)
-                        if asr_negative_collides_with_word(transcript, args.word, text):
-                            synth_neg_asr_dropped += 1
-                            phrase_asr_dropped[text] = phrase_asr_dropped.get(text, 0) + 1
-                            dst.unlink(missing_ok=True)
-                            enqueue_replacement(text)
-                            continue
-                    phrase_accepted[text] += 1
-                    receipts_out.append({
-                        "file": dst.name,
-                        "text": text,
-                        "voice_index": v_idx,
-                        "voice_prompt": prompt,
-                        "asr_transcript": transcript,
-                        **floor_meta,
-                        "wav_sha256": corpus.sha256_file(dst),
-                    })
-                if not pending and replenish_queue and len(receipts_out) < scheduled_total:
-                    group_rng.shuffle(replenish_queue)
-                    pending.extend(replenish_queue)
-                    replenish_queue.clear()
-                note(f"synthesized {len(receipts_out)}/{scheduled_total} {prefix} negatives ({attempts} attempts)")
+                    else:
+                        slug = corpus.safe_stem(transliterate_word(text))[:24] or "clip"
+                        dst = dest_dir / f"synth-{prefix}-{len(receipts_out):04d}-{slug}.wav"
+                        floor_meta = write_16k(trimmed, rate, dst, lead_samples=lead_samples, tail_samples=tail_samples)
+                        transcript = ""
+                        collided = False
+                        if asr_transcribe is not None:
+                            transcript = asr_transcribe(dst)
+                            if asr_negative_collides_with_word(transcript, args.word, text):
+                                synth_neg_asr_dropped += 1
+                                phrase_asr_dropped[text] = phrase_asr_dropped.get(text, 0) + 1
+                                dst.unlink(missing_ok=True)
+                                enqueue_replacement(text)
+                                collided = True
+                        if not collided:
+                            phrase_accepted[text] += 1
+                            receipts_out.append({
+                                "file": dst.name,
+                                "text": text,
+                                "voice_index": v_idx,
+                                "voice_prompt": prompt,
+                                "speed": b_speed,
+                                "asr_transcript": transcript,
+                                **floor_meta,
+                                "wav_sha256": corpus.sha256_file(dst),
+                            })
+                    if not pending and replenish_queue and len(receipts_out) < scheduled_total:
+                        group_rng.shuffle(replenish_queue)
+                        pending.extend(replenish_queue)
+                        replenish_queue.clear()
+                    if attempts % log_every == 0 or len(receipts_out) >= scheduled_total or not pending:
+                        note(f"synthesized {len(receipts_out)}/{scheduled_total} {prefix} negatives ({attempts} attempts)")
 
-            if require_all_phrases:
-                asr_skipped = [
-                    p for p, want in phrase_target.items()
-                    if want > 0 and phrase_accepted.get(p, 0) == 0 and phrase_asr_dropped.get(p, 0) > 0
-                ]
-                missing = [
-                    p for p, want in phrase_target.items()
-                    if want > 0 and phrase_accepted.get(p, 0) == 0 and phrase_asr_dropped.get(p, 0) == 0
-                ]
-                under = [
-                    f"{p} ({phrase_accepted.get(p, 0)}/{want})"
-                    for p, want in phrase_target.items()
-                    if want > 0 and 0 < phrase_accepted.get(p, 0) < want
-                ]
-                if asr_skipped:
-                    note(
-                        f"warning: dropped {len(asr_skipped)} {prefix} phrase(s) whose TTS clips collided with "
-                        f"{args.word!r} under ASR: {', '.join(asr_skipped[:10])}"
-                    )
-                if missing or not receipts_out:
-                    raise RuntimeError(
-                        f"failed to synthesize any usable {prefix} negative clips for {len(missing)} phrase(s): "
-                        f"{', '.join(missing[:10])}"
-                    )
-                if under:
-                    note(f"warning: {len(under)} {prefix} phrase(s) finished below target voices: {', '.join(under[:8])}")
-            return receipts_out
+                if require_all_phrases:
+                    asr_skipped = [
+                        p for p, want in phrase_target.items()
+                        if want > 0 and phrase_accepted.get(p, 0) == 0 and phrase_asr_dropped.get(p, 0) > 0
+                    ]
+                    missing = [
+                        p for p, want in phrase_target.items()
+                        if want > 0 and phrase_accepted.get(p, 0) == 0 and phrase_asr_dropped.get(p, 0) == 0
+                    ]
+                    under = [
+                        f"{p} ({phrase_accepted.get(p, 0)}/{want})"
+                        for p, want in phrase_target.items()
+                        if want > 0 and 0 < phrase_accepted.get(p, 0) < want
+                    ]
+                    if asr_skipped:
+                        note(
+                            f"warning: dropped {len(asr_skipped)} {prefix} phrase(s) whose TTS clips collided with "
+                            f"{args.word!r} under ASR: {', '.join(asr_skipped[:10])}"
+                        )
+                    if missing or not receipts_out:
+                        raise RuntimeError(
+                            f"failed to synthesize any usable {prefix} negative clips for {len(missing)} phrase(s): "
+                            f"{', '.join(missing[:10])}"
+                        )
+                    if under:
+                        note(f"warning: {len(under)} {prefix} phrase(s) finished below target voices: {', '.join(under[:8])}")
+                return receipts_out
 
-        note(
-            f"synthesizing {neg_conf_count} same-voice confusable hard negatives "
-            f"({len(confusable_phrases)} unique phrases x {voices_per_conf} distinct voices)"
-        )
-        synth_false_receipts = synth_negative_group(
-            confusable_phrases, voices_per_conf, neg_conf_count, false_dir, "conf", 101,
-            require_all_phrases=True,
-        )
-        note(f"synthesizing {neg_cmd_count} same-voice everyday commands/phrases")
-        cmd_repeats = max(1, math.ceil(neg_cmd_count / max(1, len(command_phrases))))
-        synth_speech_receipts = synth_negative_group(
-            command_phrases, cmd_repeats, neg_cmd_count, speech_dir, "cmd", 202,
-            lead_samples=4000, tail_samples=16000,
-        )
-        note(
-            f"synthesized {len(synth_false_receipts)} hard negatives and "
-            f"{len(synth_speech_receipts)} same-voice commands (asr dropped {synth_neg_asr_dropped})"
-        )
+            note(
+                f"synthesizing {neg_conf_count} same-voice confusable hard negatives "
+                f"({len(confusable_phrases)} unique phrases x {voices_per_conf} distinct voices)"
+            )
+            synth_false_receipts = synth_negative_group(
+                confusable_phrases, voices_per_conf, neg_conf_count, false_dir, "conf", 101,
+                require_all_phrases=True,
+            )
+            note(f"synthesizing {neg_cmd_count} same-voice everyday commands/phrases")
+            cmd_repeats = max(1, math.ceil(neg_cmd_count / max(1, len(command_phrases))))
+            synth_speech_receipts = synth_negative_group(
+                command_phrases, cmd_repeats, neg_cmd_count, speech_dir, "cmd", 202,
+                lead_samples=4000, tail_samples=16000,
+            )
+            note(
+                f"synthesized {len(synth_false_receipts)} hard negatives and "
+                f"{len(synth_speech_receipts)} same-voice commands (asr dropped {synth_neg_asr_dropped})"
+            )
+
+        server_health = dict(server.health_info)
 
     return {
+        "engine": "audio.cpp",
+        "audiocpp_server": str(server_bin),
+        "audiocpp_health": server_health,
         "model": args.tts_model,
-        **identity,
+        "tts_family": tts_family,
+        **tts_identity,
         "device": args.device,
         "language": lang,
-        "omnivoice_version": _pkg_version("omnivoice"),
-        "onnx_asr_version": None if args.no_asr_verify else _pkg_version("onnx-asr"),
-        "torch_version": torch.__version__,
         "tts_steps": tts_steps,
-        "batch_size": args.batch_size,
         "asr_mode": "disabled" if args.no_asr_verify else "enabled",
-        "asr_model": resolved_asr_model,
+        "asr_model": resolved_asr_spec,
+        "asr_family": asr_family,
+        "asr_identity": asr_identity or None,
         "asr_checked": asr_checked,
-        "asr_accepted": len(pos_receipts) if asr_transcribe is not None else 0,
-        "asr_unverified": 0 if asr_transcribe is not None else len(pos_receipts),
+        "asr_accepted": len(pos_receipts) if not args.no_asr_verify else 0,
+        "asr_unverified": 0 if not args.no_asr_verify else len(pos_receipts),
         "asr_rejected": asr_rejected,
         "asr_rejected_samples": asr_rejected_samples,
         "py_trim_rejected": py_trim_rejected,
@@ -2267,19 +2828,51 @@ def train(args: argparse.Namespace) -> None:
         work = Path(temp)
         result = work / "result"
         result.mkdir()
-        note("building native Capsulad tools and preparing negative datasets in parallel")
+        note("building native Capsulad tools, downloading GGUF models and preparing negative datasets in parallel")
         command = ["go", "build", "-trimpath"]
         if sys.platform == "darwin":
             command.extend(("-ldflags", "-linkmode=external"))
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        model_cache = (
+            getattr(args, "model_cache", None)
+            or (Path(args.dataset_cache).expanduser().resolve().parent / "capsulad-models" if getattr(args, "dataset_cache", None) else work / "model-cache")
+        )
+        model_cache = Path(model_cache).expanduser().resolve()
+        asr_spec = None if args.no_asr_verify else _resolve_asr_model(args)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
             build_fut = pool.submit(
                 run,
                 [*command, "-o", f"{work}/", "./cmd/wakeword-negatives", "./cmd/waketrain", "./cmd/wakeprobe"],
             )
+            tts_fut = pool.submit(
+                _resolve_gguf_model,
+                args.tts_model,
+                model_cache,
+                revision=getattr(args, "tts_revision", None),
+                label="TTS",
+            )
+            asr_fut = (
+                pool.submit(
+                    _resolve_gguf_model,
+                    asr_spec,
+                    model_cache,
+                    revision=getattr(args, "tts_revision", None),
+                    label="ASR",
+                )
+                if asr_spec is not None
+                else None
+            )
             manifest = resolve_negatives_manifest(args, work)
             build_fut.result()
+            tts_resolved = tts_fut.result()
+            asr_resolved = (*asr_fut.result(), asr_spec) if asr_fut is not None and asr_spec is not None else None
         negatives, reserved = prepare_negatives(args, manifest, work, result, work / "wakeword-negatives")
-        synthesis = generate(args, work, waketrain_bin=work / "waketrain")
+        synthesis = generate(
+            args,
+            work,
+            waketrain_bin=work / "waketrain",
+            tts_resolved=tts_resolved,
+            asr_resolved=asr_resolved,
+        )
         note("training and evaluating the Capsulad classifier")
         model = result / f"{args.model_id}.json"
         waketrain_cmd: list[str | Path] = [
@@ -3254,9 +3847,8 @@ install_apt() {{
   local pkgs=()
   command -v ffmpeg >/dev/null 2>&1 || pkgs+=(ffmpeg)
   command -v ffprobe >/dev/null 2>&1 || pkgs+=(ffmpeg)
-  command -v sox >/dev/null 2>&1 || pkgs+=(sox)
   command -v curl >/dev/null 2>&1 || pkgs+=(curl ca-certificates)
-  python3 -m venv --help >/dev/null 2>&1 || pkgs+=(python3-venv)
+  command -v python3 >/dev/null 2>&1 || pkgs+=(python3)
   if [ "${{#pkgs[@]}}" -gt 0 ]; then
     echo "bootstrap: installing apt packages (${{pkgs[*]}})"
     apt-get -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 update -qq </dev/null
@@ -3292,57 +3884,49 @@ install_go() {{
   echo "bootstrap: Go ready"
 }}
 
-install_py() {{
-  local venv=/workspace/.venv-waketrain-v2
-  if [ ! -x "$venv/bin/python" ]; then
-    python3 -m venv --system-site-packages "$venv" </dev/null
+find_audiocpp_server() {{
+  if command -v audiocpp_server >/dev/null 2>&1; then
+    command -v audiocpp_server
+    return 0
   fi
-  if ! "$venv/bin/python" -c "import omnivoice, soundfile, onnx_asr" >/dev/null 2>&1 </dev/null; then
-    echo "bootstrap: installing Python packages (omnivoice, soundfile, onnx-asr[gpu,hub])"
-    local constraints
-    constraints="$(mktemp /tmp/capsulad-pip-constraints-XXXXXX.txt)"
-    "$venv/bin/python" -c "import importlib.metadata as m; print('torch==' + m.version('torch'))" > "$constraints" </dev/null || true
-    if ! "$venv/bin/python" -c "import torchaudio" >/dev/null 2>&1 </dev/null; then
-      local torch_base
-      torch_base="$("$venv/bin/python" -c "import importlib.metadata as m; print(m.version('torch').split('+')[0])" </dev/null)"
-      "$venv/bin/python" -m pip install --timeout 60 --prefer-binary --no-cache-dir -q -c "$constraints" \
-        "torchaudio==${{torch_base}}" --extra-index-url https://download.pytorch.org/whl/cu124 </dev/null
+  local cand
+  for cand in /app/audiocpp_server /app/bin/audiocpp_server /usr/local/bin/audiocpp_server /opt/audio.cpp/bin/audiocpp_server /workspace/.tools/audio.cpp/build/bin/audiocpp_server; do
+    if [ -x "$cand" ]; then
+      echo "$cand"
+      return 0
     fi
-    "$venv/bin/python" -c "import importlib.metadata as m; print('torchaudio==' + m.version('torchaudio'))" >> "$constraints" </dev/null || true
-    "$venv/bin/python" -m pip install --timeout 60 --prefer-binary --no-cache-dir -q -c "$constraints" \
-      'omnivoice' 'soundfile>=0.12.1,<1' 'onnx-asr[gpu,hub]' </dev/null
-    rm -f "$constraints"
-  fi
-  # Optional Rust accelerator for fast multi-connection Hugging Face model downloads.
-  "$venv/bin/python" -m pip install --timeout 20 --prefer-binary --no-cache-dir -q 'hf-transfer>=0.1.8,<1' >/dev/null 2>&1 </dev/null || true
-  echo "bootstrap: Python packages ready"
+  done
+  find /app /usr/local /opt -maxdepth 4 -name audiocpp_server -type f -executable 2>/dev/null | head -n 1 || true
 }}
 
-# Run independent bootstrap steps concurrently whenever curl and venv are already present.
-if command -v curl >/dev/null 2>&1 && python3 -m venv --help >/dev/null 2>&1; then
+# Run apt and Go setup concurrently whenever curl is already present.
+if command -v curl >/dev/null 2>&1; then
   install_apt &
   pid_apt=$!
   install_go &
   pid_go=$!
-  install_py &
-  pid_py=$!
   wait "$pid_apt"
   wait "$pid_go"
-  wait "$pid_py"
 else
   install_apt
-  install_go &
-  pid_go=$!
-  install_py &
-  pid_py=$!
-  wait "$pid_go"
-  wait "$pid_py"
+  install_go
 fi
 
 cd {shlex.quote(remote_src)}
-VENV=/workspace/.venv-waketrain-v2
-echo "bootstrap: running CUDA preflight"
-"$VENV/bin/python" -u -c "import torch, soundfile, omnivoice, onnx_asr, onnxruntime as ort; (ort.preload_dlls() if hasattr(ort, 'preload_dlls') else None); assert torch.cuda.is_available(), 'CUDA unavailable on worker'; x = torch.ones((16, 16), device='cuda', dtype=torch.float16); assert float((x @ x).sum().item()) == 4096.0, 'CUDA kernel preflight failed'; torch.cuda.synchronize(); print('preflight OK:', torch.cuda.get_device_name(0), '(ort=' + ','.join(ort.get_available_providers()) + ')', flush=True)" </dev/null
+echo "bootstrap: running audio.cpp & CUDA preflight"
+AUDIOCPP_BIN="$(find_audiocpp_server)"
+if [ -z "$AUDIOCPP_BIN" ] || [ ! -x "$AUDIOCPP_BIN" ]; then
+  echo "audiocpp_server not found in container image; use ghcr.io/0xshug0/audio.cpp:full-cuda12" >&2
+  exit 1
+fi
+GPU_NAME="$(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -n 1 | xargs || true)"
+if [ -z "$GPU_NAME" ]; then
+  echo "CUDA GPU unavailable on worker (nvidia-smi returned no GPU)" >&2
+  exit 1
+fi
+python3 --version >/dev/null
+ffmpeg -version >/dev/null
+echo "preflight OK: $GPU_NAME (audio.cpp: $AUDIOCPP_BIN)"
 """
 
 
@@ -3355,7 +3939,7 @@ def _build_remote_worker_command(
 ) -> str:
     go_cache = f"/workspace/.tools/go{DEFAULT_GO_VERSION}"
     cmd = [
-        "/workspace/.venv-waketrain-v2/bin/python",
+        "python3",
         "-u",
         "tools/train_synthetic_wakeword.py",
         "--local",
@@ -3364,6 +3948,7 @@ def _build_remote_worker_command(
         "--language", args.language,
         "--output", remote_result,
         "--dataset-cache", "/workspace/capsulad-datasets",
+        "--model-cache", "/workspace/capsulad-models",
         "--tts-model", args.tts_model,
         "--tts-steps", str(getattr(args, "tts_steps", DEFAULT_TTS_STEPS)),
         "--device", args.device,
@@ -3374,6 +3959,10 @@ def _build_remote_worker_command(
         "--candidate-seeds", str(args.candidate_seeds),
         "--asr-model", args.asr_model,
     ]
+    if getattr(args, "tts_family", None):
+        cmd.extend(("--tts-family", args.tts_family))
+    if getattr(args, "asr_family", None):
+        cmd.extend(("--asr-family", args.asr_family))
     if args.tts_revision:
         cmd.extend(("--tts-revision", args.tts_revision))
     if args.no_asr_verify:
@@ -3886,7 +4475,7 @@ def run_on_vast(args: argparse.Namespace) -> None:
                     job_deadline=job_deadline,
                 )
 
-            note("bootstrapping Go, ffmpeg, OmniVoice, Parakeet ASR and CUDA preflight on worker")
+            note("bootstrapping Go, ffmpeg, audio.cpp and CUDA preflight on worker")
             boot_script = _remote_bootstrap_script(remote_src).encode("utf-8")
             try:
                 if _STATUS_BAR.active:
@@ -4257,17 +4846,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--local", action="store_true", help="run directly on this machine instead of provisioning Vast.ai")
     parser.add_argument("--negatives", type=Path, help="optional local dataset manifest JSON (only with --local; auto-downloaded if omitted)")
     parser.add_argument("--dataset-cache", type=Path, help="cache directory for auto-downloaded datasets (only with --local)")
+    parser.add_argument("--model-cache", type=Path, help="cache directory for downloaded audio.cpp GGUF models (only with --local)")
+    parser.add_argument("--audiocpp-server", type=Path, help="path to audiocpp_server binary from 0xShug0/audio.cpp (only with --local)")
     parser.add_argument("--confusables", action="append", default=[], help="comma-separated confusable words/phrases or @file path")
-    parser.add_argument("--tts-model", default=DEFAULT_MODEL, help="OmniVoice Hub ID or local snapshot (default: k2-fsa/OmniVoice)")
-    parser.add_argument("--tts-revision", help="optional Hugging Face commit, branch or tag")
+    parser.add_argument("--tts-model", default=DEFAULT_MODEL, help=f"audio.cpp TTS GGUF path, URL, or <repo>:<file> (default: {DEFAULT_MODEL})")
+    parser.add_argument("--tts-family", help="optional audio.cpp TTS family override (default: inferred from --tts-model, e.g. omnivoice)")
+    parser.add_argument("--tts-revision", help="optional Hugging Face revision for GGUF downloads (default: main)")
     parser.add_argument("--tts-steps", type=int, default=DEFAULT_TTS_STEPS, help=f"OmniVoice diffusion steps (default: {DEFAULT_TTS_STEPS})")
-    parser.add_argument("--device", default="cuda", choices=("cuda", "cpu"), help="synthesis device; fitting always uses CPU")
+    parser.add_argument("--device", default="cuda", choices=("cuda", "metal", "vulkan", "cpu"), help="audio.cpp compute backend; fitting always uses CPU")
     parser.add_argument("--takes", type=int, default=96, help="number of verified positive utterances (default: 96)")
-    parser.add_argument("--batch-size", type=int, default=6, help="TTS utterances per GPU batch (default: 6)")
+    parser.add_argument("--batch-size", type=int, default=6, help="progress reporting cadence in clips (default: 6)")
     parser.add_argument("--confusable-voices", type=int, default=4, help="distinct TTS voices per confusable phrase (default: 4)")
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--candidate-seeds", type=int, default=5, help="candidate seeds evaluated on tune before final test (default: 5)")
-    parser.add_argument("--asr-model", default=DEFAULT_ASR_MODEL, help=f"onnx-asr model for clip verification (default: {DEFAULT_ASR_MODEL}; falls back to {CJK_FALLBACK_ASR_MODEL} for zh/ja/ko)")
+    parser.add_argument("--asr-model", default=DEFAULT_ASR_MODEL, help=f"audio.cpp ASR GGUF path, URL, or <repo>:<file> (default: {DEFAULT_ASR_MODEL}; falls back to {CJK_FALLBACK_ASR_MODEL} for zh/ja/ko)")
+    parser.add_argument("--asr-family", help="optional audio.cpp ASR family override (default: inferred from --asr-model, e.g. parakeet_tdt)")
     parser.add_argument("--no-asr-verify", action="store_true", help="skip ASR verification of synthesized clips")
     parser.add_argument("--no-synthetic-negatives", action="store_true", help="skip same-voice synthetic hard negatives and commands")
 

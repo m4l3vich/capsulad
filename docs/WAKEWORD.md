@@ -525,27 +525,29 @@ In default (Vast.ai) mode the script:
 1. Generates an ephemeral Ed25519 SSH keypair (with per-attempt `known_hosts`), searches verified
    on-demand Vast.ai GPU offers (default `>= 12 GB` VRAM, `>= 16 GB` RAM, `>= 4` CPU cores,
    `CUDA >= 12.4`, `compute_cap 7.5–9.0` unless `--gpu` is set, reliability `>= 95%`, `>= 40 GB`
-   disk, `<= $0.80/hr`; tune with `--min-vram-gb`, `--max-price`, `--gpu`, `--max-runtime-minutes`),
-   tries the highest-compute distinct host first, attaches the ephemeral key, and
-   automatically destroys and fails over to random other strong distinct hosts (up to 4 attempts)
-   if SSH readiness, source upload, or remote bootstrap fails.
+   disk, `<= $0.80/hr`, image `ghcr.io/0xshug0/audio.cpp:full-cuda12`; tune with `--min-vram-gb`,
+   `--max-price`, `--gpu`, `--max-runtime-minutes`), tries the highest-compute distinct host first,
+   attaches the ephemeral key, and automatically destroys and fails over to random other strong
+   distinct hosts (up to 4 attempts) if SSH readiness, source upload, or remote bootstrap fails.
 2. Uploads the minimal Capsulad Go/Python wakeword sources into an isolated per-run directory
-   (`/workspace/runs/...`), bootstraps `ffmpeg`, `sox`, Go 1.22.6, `omnivoice`, `soundfile`
-   and `onnx-asr[gpu,hub]`, and runs a CUDA + disk preflight check.
-3. Automatically downloads and caches license-clean negative datasets in parallel via
-   `tools/fetch_wakeword_corpus.py`: MS-SNSD Freesound noise (CC0), Kevin MacLeod music
-   (CC-BY-4.0), LibriSpeech `test-clean` (CC-BY-4.0, MD5-verified) and Google FLEURS `dev` for the
-   target language (CC-BY-4.0), verifying transcript coverage and excluding any negative utterance
-   whose transcript contains the target wake word (`--exclude-text`).
-4. Synthesizes positive takes across 24 OmniVoice Voice Design profiles, speaking-rate variations
-   and punctuation variants using [OmniVoice](https://huggingface.co/k2-fsa/OmniVoice),
-   **plus same-voice confusable hard negatives (`--confusable-voices`, default 4 distinct voices per
-   confusable phrase) and everyday commands/phrases** using the exact same TTS voices so the
-   classifier cannot shortcut on TTS-vs-human acoustic artifacts. Clips are padded with a disjoint
-   room noise floor (never reusing held-out `-ambient` files or digital zeros), validated through
-   native `waketrain -inspect-word` (`ProcessCaptureS16` + `trimWord`), and verified with local
-   Parakeet TDT v3 ASR (`onnx-asr` `nemo-parakeet-tdt-0.6b-v3` for European languages, falling back
-   to `onnx-community/whisper-small` for `zh`/`ja`/`ko`; skip explicitly with `--no-asr-verify`).
+   (`/workspace/runs/...`), bootstraps `ffmpeg`, `python3` and Go 1.22.6 (no Python ML stack or
+   PyTorch required — TTS and ASR run natively via [0xShug0/audio.cpp](https://github.com/0xShug0/audio.cpp)),
+   and runs an `audiocpp_server` + CUDA + disk preflight check.
+3. Automatically downloads and caches license-clean negative datasets and GGUF models in parallel
+   (reusing `/workspace/capsulad-datasets` and `/workspace/capsulad-models`): MS-SNSD Freesound
+   noise (CC0), Kevin MacLeod music (CC-BY-4.0), LibriSpeech `test-clean` (CC-BY-4.0, MD5-verified),
+   Google FLEURS `dev` for the target language (CC-BY-4.0, excluding any utterance whose transcript
+   contains the target wake word via `--exclude-text`), and native GGUFs from
+   `audio-cpp/audio.cpp-gguf` (`omnivoice-f16.gguf` and `parakeet-tdt-0.6b-v3-f16.gguf`, or
+   `qwen3-asr-0.6b-f16.gguf` for `zh`/`ja`/`ko`).
+4. Launches a local `audiocpp_server` holding both GGUF models warm on GPU (`--device cuda|metal|vulkan|cpu`),
+   synthesizes positive takes across 24 OmniVoice Voice Design profiles, speaking-rate variations
+   and punctuation variants, **plus same-voice confusable hard negatives (`--confusable-voices`,
+   default 4 distinct voices per confusable phrase) and everyday commands/phrases** using the exact
+   same TTS voices so the classifier cannot shortcut on TTS-vs-human acoustic artifacts. Clips are
+   padded with a disjoint room noise floor (never reusing held-out `-ambient` files or digital zeros),
+   validated through native `waketrain -inspect-word` (`ProcessCaptureS16` + `trimWord`), and
+   verified with Parakeet TDT v3 ASR via `audiocpp_server` (skip explicitly with `--no-asr-verify`).
 5. Builds the warm `CNEG0002` corpus, runs multi-seed native `waketrain` (`--candidate-seeds 5`,
    selecting the best seed on `tune` + `auxiliary_tune` before evaluating `final_test` once),
    verifies the artifact with `wakeprobe`, downloads and validates `<model-id>.json`,

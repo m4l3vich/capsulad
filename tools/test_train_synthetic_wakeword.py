@@ -5,6 +5,7 @@ import argparse
 import gzip
 import io
 import json
+import math
 import os
 import random
 import shutil
@@ -62,9 +63,13 @@ class SyntheticWakewordTest(unittest.TestCase):
         cjk_id = job.derive_model_id("你好")
         self.assertRegex(cjk_id, r"^word\.[a-f0-9]{10}$")
 
-        # OmniVoice voice design profiles & Parakeet ASR routing.
-        self.assertEqual(job.DEFAULT_MODEL, "k2-fsa/OmniVoice")
-        self.assertEqual(job.DEFAULT_ASR_MODEL, "nemo-parakeet-tdt-0.6b-v3")
+        # audio.cpp GGUF defaults, voice design profiles, family inference, bootstrap & HTTP client.
+        self.assertEqual(job.DEFAULT_VAST_IMAGE, "ghcr.io/0xshug0/audio.cpp:full-cuda12")
+        self.assertEqual(job.DEFAULT_MODEL, "audio-cpp/audio.cpp-gguf:OmniVoice-GGUF/omnivoice-f16.gguf")
+        self.assertEqual(job.DEFAULT_ASR_MODEL, "audio-cpp/audio.cpp-gguf:Parakeet-TDT-0.6B-v3-GGUF/parakeet-tdt-0.6b-v3-f16.gguf")
+        self.assertEqual(job._infer_audiocpp_family(job.DEFAULT_MODEL, task="tts"), "omnivoice")
+        self.assertEqual(job._infer_audiocpp_family(job.DEFAULT_ASR_MODEL, task="asr"), "parakeet_tdt")
+        self.assertEqual(job._infer_audiocpp_family(job.CJK_FALLBACK_ASR_MODEL, task="asr"), "qwen3_asr")
         self.assertEqual(len(set(job.VOICES)), len(job.VOICES))
         ru_plan = job.voice_plan(len(job.VOICES), seed=1, language="ru")
         self.assertEqual(len(set(ru_plan)), len(job.VOICES))
@@ -74,41 +79,164 @@ class SyntheticWakewordTest(unittest.TestCase):
 
         self.assertEqual(
             job._resolve_asr_model(argparse.Namespace(asr_model=job.DEFAULT_ASR_MODEL, language="ru")),
-            "nemo-parakeet-tdt-0.6b-v3",
+            job.DEFAULT_ASR_MODEL,
         )
         self.assertEqual(
             job._resolve_asr_model(argparse.Namespace(asr_model=job.DEFAULT_ASR_MODEL, language="ja")),
             job.CJK_FALLBACK_ASR_MODEL,
         )
         self.assertEqual(
-            job._resolve_asr_model(argparse.Namespace(asr_model="custom-asr", language="ja")),
-            "custom-asr",
+            job._resolve_asr_model(argparse.Namespace(asr_model="/tmp/custom.gguf", language="ja")),
+            "/tmp/custom.gguf",
         )
-        self.assertEqual(job._extract_asr_text("  Крыса  "), "Крыса")
+        self.assertEqual(job._extract_asr_text({"text": "  Крыса  "}), "Крыса")
         self.assertEqual(job._extract_asr_text(argparse.Namespace(text="Маруся")), "Маруся")
 
         boot = job._remote_bootstrap_script("/workspace/src")
-        self.assertIn("omnivoice", boot)
-        self.assertIn("onnx-asr[gpu,hub]", boot)
-        self.assertIn(".venv-waketrain-v2", boot)
+        self.assertIn("audiocpp_server", boot)
+        self.assertIn("nvidia-smi", boot)
+        self.assertNotIn("pip install", boot)
         self.assertNotIn("qwen-tts", boot)
         self.assertNotIn("faster-whisper", boot)
 
         remote_cmd = job._build_remote_worker_command(
             argparse.Namespace(
                 word="Крыса", model_id="word.krysa", language="ru",
-                tts_model=job.DEFAULT_MODEL, tts_revision=None, tts_steps=24,
+                tts_model=job.DEFAULT_MODEL, tts_family=None, tts_revision=None, tts_steps=24,
                 device="cuda", takes=96, batch_size=6, confusable_voices=4,
-                seed=1, candidate_seeds=5, asr_model=job.DEFAULT_ASR_MODEL,
+                seed=1, candidate_seeds=5, asr_model=job.DEFAULT_ASR_MODEL, asr_family=None,
                 no_asr_verify=False, no_synthetic_negatives=False,
             ),
             remote_src="/workspace/src",
             remote_result="/workspace/res",
         )
-        self.assertIn("/workspace/.venv-waketrain-v2/bin/python", remote_cmd)
-        self.assertIn("--tts-model k2-fsa/OmniVoice", remote_cmd)
+        self.assertIn("python3 -u tools/train_synthetic_wakeword.py", remote_cmd)
+        self.assertIn("--model-cache /workspace/capsulad-models", remote_cmd)
+        self.assertIn(f"--tts-model {job.DEFAULT_MODEL}", remote_cmd)
         self.assertIn("--tts-steps 24", remote_cmd)
-        self.assertIn("--asr-model nemo-parakeet-tdt-0.6b-v3", remote_cmd)
+        self.assertIn(f"--asr-model {job.DEFAULT_ASR_MODEL}", remote_cmd)
+
+        # Pure-stdlib WAV decode/trim + _AudioCppServer loopback HTTP client (including 400 option adaptation & multipart ASR fallback).
+        seen_tts_payloads: list[dict] = []
+        seen_asr_modes: list[str] = []
+
+        # Build a clean 24 kHz mono 16-bit WAV with 0.45 s tone surrounded by silence.
+        wav_buf = io.BytesIO()
+        with wave.open(wav_buf, "wb") as wf:
+            wf.setparams((1, 2, 24000, 0, "NONE", "not compressed"))
+            lead = [0] * 2400
+            tone = [int(14000 * math.sin(2.0 * math.pi * 440.0 * i / 24000)) for i in range(10800)]
+            tail = [0] * 2400
+            wf.writeframes(struct.pack(f"<{len(lead) + len(tone) + len(tail)}h", *(lead + tone + tail)))
+        sample_wav_bytes = wav_buf.getvalue()
+
+        class FakeAudioCppHandler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_GET(self):
+                if self.path == "/health":
+                    body = json.dumps({"status": "ok", "version": "0.9.10"}).encode("utf-8")
+                elif self.path.startswith("/v1/models"):
+                    body = json.dumps({
+                        "data": [
+                            {"id": "tts", "options": {"instruct": {}, "language": {}, "num_inference_steps": {}, "speed": {}, "seed": {}}},
+                            {"id": "asr", "options": {}},
+                        ]
+                    }).encode("utf-8")
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                raw_body = self.rfile.read(length)
+                ctype = self.headers.get("Content-Type", "")
+                if self.path == "/v1/audio/speech":
+                    doc = json.loads(raw_body.decode("utf-8"))
+                    seen_tts_payloads.append(doc)
+                    if "speed" in doc:
+                        err = b'{"error":{"message":"unsupported parameter: speed"}}'
+                        self.send_response(400)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(err)))
+                        self.end_headers()
+                        self.wfile.write(err)
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Type", "audio/wav")
+                    self.send_header("Content-Length", str(len(sample_wav_bytes)))
+                    self.end_headers()
+                    self.wfile.write(sample_wav_bytes)
+                    return
+                if self.path == "/v1/audio/transcriptions":
+                    if "application/json" in ctype:
+                        seen_asr_modes.append("json")
+                        err = b'{"error":{"message":"multipart required"}}'
+                        self.send_response(415)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(err)))
+                        self.end_headers()
+                        self.wfile.write(err)
+                        return
+                    seen_asr_modes.append("multipart")
+                    res = json.dumps({"text": "Крыса"}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(res)))
+                    self.end_headers()
+                    self.wfile.write(res)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), FakeAudioCppHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                clip_wav = tmp_path / "clip.wav"
+                with job._AudioCppServer(
+                    binary=None,
+                    work=tmp_path,
+                    backend="cpu",
+                    tts_model_path=tmp_path / "tts.gguf",
+                    tts_family="omnivoice",
+                    asr_model_path=tmp_path / "asr.gguf",
+                    asr_family="parakeet_tdt",
+                    port=srv.server_port,
+                ) as client:
+                    pcm, rate = client.synthesize(
+                        "Крыса.",
+                        instruct="female, young adult, high pitch",
+                        lang_code="ru",
+                        speed=1.08,
+                        steps=32,
+                        seed=7,
+                    )
+                    self.assertEqual(rate, 24000)
+                    trimmed = job._trim_positive_tts_pcm(pcm, rate)
+                    self.assertIsNotNone(trimmed)
+                    job._write_pcm16_wav(trimmed, rate, clip_wav)
+                    self.assertEqual(client.transcribe(clip_wav, lang_code="ru"), "Крыса")
+                    # Second transcribe should remember multipart mode without retrying JSON.
+                    self.assertEqual(client.transcribe(clip_wav, lang_code="ru"), "Крыса")
+            self.assertEqual(len(seen_tts_payloads), 2)
+            self.assertIn("speed", seen_tts_payloads[0])
+            self.assertNotIn("speed", seen_tts_payloads[1])
+            self.assertEqual(seen_tts_payloads[1]["instruct"], "female, young adult, high pitch")
+            self.assertEqual(seen_tts_payloads[1]["options"]["language"], "ru")
+            self.assertEqual(seen_tts_payloads[1]["options"]["num_inference_steps"], 32)
+            self.assertEqual(seen_asr_modes, ["json", "multipart", "multipart"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
     def test_confusables_and_asr_matching(self):
         confs = job.generate_confusables("Командир", "ru", ["командировка", "Командир"])
@@ -1890,7 +2018,7 @@ class SyntheticWakewordTest(unittest.TestCase):
             try:
                 self.assertTrue(bar.active)
                 bar.observe_line("synthetic-wakeword: renting Vast.ai offer 123 (RTX_4090, $0.450/hr, 16 vCPU, US)")
-                bar.observe_line("bootstrap: Python packages ready")
+                bar.observe_line("bootstrap: Go ready")
                 self.assertGreaterEqual(bar._fraction, 0.16)
                 bar.observe_line("synthetic-wakeword: generated 48/96 verified positive takes (asr_rej=1, trim_rej=0)")
                 bar.observe_line("  train       50%")
