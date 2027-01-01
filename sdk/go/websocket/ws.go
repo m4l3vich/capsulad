@@ -23,6 +23,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 // Stream is the byte transport a websocket needs. *capsulad.TCPStream
@@ -96,8 +97,9 @@ type Conn struct {
 	wmu    sync.Mutex
 	closed atomic.Bool
 
-	onPong func(payload []byte)
-	onPing func(payload []byte)
+	handlerMu sync.RWMutex
+	onPong    func(payload []byte)
+	onPing    func(payload []byte)
 }
 
 // ctxReader lets bufio read through the SDK's context-aware Read. The context
@@ -181,11 +183,19 @@ func Dial(ctx context.Context, s Stream, opts Options) (*Conn, error) {
 
 // SetPongHandler installs a callback for a pong, used by the link's keepalive.
 // It must not block.
-func (c *Conn) SetPongHandler(f func(payload []byte)) { c.onPong = f }
+func (c *Conn) SetPongHandler(f func(payload []byte)) {
+	c.handlerMu.Lock()
+	c.onPong = f
+	c.handlerMu.Unlock()
+}
 
 // SetPingHandler installs a callback after an automatic pong reply. It must
 // not block.
-func (c *Conn) SetPingHandler(f func(payload []byte)) { c.onPing = f }
+func (c *Conn) SetPingHandler(f func(payload []byte)) {
+	c.handlerMu.Lock()
+	c.onPing = f
+	c.handlerMu.Unlock()
+}
 
 // ReadMessage reads the next data message, answering pings and honoring a
 // close internally. It returns OpText or OpBinary and the fully reassembled
@@ -206,13 +216,19 @@ func (c *Conn) ReadMessage(ctx context.Context) (Opcode, []byte, error) {
 		switch op {
 		case OpPing:
 			_ = c.writeControl(ctx, OpPong, payload)
-			if c.onPing != nil {
-				c.onPing(payload)
+			c.handlerMu.RLock()
+			handler := c.onPing
+			c.handlerMu.RUnlock()
+			if handler != nil {
+				handler(payload)
 			}
 			continue
 		case OpPong:
-			if c.onPong != nil {
-				c.onPong(payload)
+			c.handlerMu.RLock()
+			handler := c.onPong
+			c.handlerMu.RUnlock()
+			if handler != nil {
+				handler(payload)
 			}
 			continue
 		case OpClose:
@@ -356,6 +372,19 @@ func (c *Conn) Close(ctx context.Context) error {
 	_ = c.writeClose(ctx, CloseNormal, "")
 	c.closed.Store(true)
 	return c.s.Close()
+}
+
+func (c *Conn) CloseWithStatus(ctx context.Context, code uint16, reason string) error {
+	if code < 1000 || code >= 5000 || (code >= 1015 && code < 3000) || code == 1004 || code == 1005 || code == 1006 || len(reason) > 123 || !utf8.ValidString(reason) {
+		return ErrProtocol
+	}
+	err := c.writeClose(ctx, code, reason)
+	c.closed.Store(true)
+	closeErr := c.s.Close()
+	if err != nil {
+		return err
+	}
+	return closeErr
 }
 
 // CloseNow closes the stream without a close frame; the link uses it when the

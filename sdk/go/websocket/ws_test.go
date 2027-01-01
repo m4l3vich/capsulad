@@ -310,6 +310,29 @@ func TestFragmentedMessageReassembled(t *testing.T) {
 }
 
 func TestCloseFrameIsAnError(t *testing.T) {
+	t.Run("outbound status", func(t *testing.T) {
+		cs, srv := newPipe(t)
+		conn, _ := connect(t, cs, srv)
+		defer conn.CloseNow()
+		if err := conn.CloseWithStatus(context.Background(), 1006, ""); !errors.Is(err, websocket.ErrProtocol) {
+			t.Fatalf("invalid close: %v", err)
+		}
+		frame := make(chan []byte, 1)
+		go func() {
+			op, payload := srv.recv()
+			if op != byte(websocket.OpClose) {
+				t.Errorf("opcode = %d", op)
+			}
+			frame <- payload
+		}()
+		if err := conn.CloseWithStatus(context.Background(), websocket.CloseInvalidPayload, "bad"); err != nil {
+			t.Fatal(err)
+		}
+		payload := <-frame
+		if len(payload) != 5 || binary.BigEndian.Uint16(payload) != websocket.CloseInvalidPayload || string(payload[2:]) != "bad" {
+			t.Fatalf("close payload = %v", payload)
+		}
+	})
 	cs, srv := newPipe(t)
 	conn, _ := connect(t, cs, srv)
 	defer conn.CloseNow()

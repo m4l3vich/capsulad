@@ -101,6 +101,14 @@ Reads and writes follow the timeout convention above: `0` polls once, `0xFFFFFFF
 anything else bounds that operation in milliseconds. A `TIMEOUT` is not a broken stream — a poll
 loop can keep reading — while a `TRANSPORT` error means the connection is unusable.
 
+### Go WebSocket client
+
+`capsulad/sdk/websocket` runs WebSocket framing over an SDK stream. `SetPingHandler` and
+`SetPongHandler` may be replaced concurrently with the reader; handlers must not block.
+`CloseWithStatus(ctx, code, reason)` sends a close frame and closes the stream. The status must
+be a valid sendable code and the UTF-8 reason must fit within 123 bytes; invalid arguments return
+`ErrProtocol` without closing the stream. The write is bounded and its error is returned.
+
 ## UDP
 
 ```c
