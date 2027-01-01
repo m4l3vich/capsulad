@@ -110,8 +110,40 @@ capsulad service and active provider.
   to 29 days. Explicit sound, ramp and limit overrides are unsupported; alerts
   use the clock's offline chime by default. Managed alarms, reminders and
   snoozes persist in ClockService; timers do not survive its restart.
-- **No `media.url`:** arbitrary URL playback is not advertised. Cards, screens
-  and tasks are not device roles of this client. Optional capsulad MCP tools
+- **Play a URL:** From the Cadence dashboard, enter a direct HTTP(S) audio URL.
+  `media.url` → `play` accepts `mode: "session"` (the default) or
+  `mode: "overlay"`, optional title, artist, album and artwork URL, and an
+  optional `startMs` offset. Session mode starts a separate player in Now
+  Playing; pause, resume, seek (when seekable) or stop it there or through
+  `media.player`. Overlay mode plays the URL once over the current audio with
+  a ducking conversation for its lifetime and publishes no player or media
+  session state; a newer overlay cuts the older one, and a failing overlay
+  never displaces the managed session. A session play is announced only after
+  its first PCM write, so a rejected replacement leaves the current track
+  playing. A circle tap toggles the managed player when no alert or voice turn
+  takes priority. Closing a voice turn leaves the music running. Losing the
+  device link stops URL playback.
+- **Formats and seeking:** WAV, L16, MP3, Ogg or WebM/Matroska Opus, ADTS AAC,
+  unfragmented MP4/M4A AAC (up to 10 MiB), FLAC and clear HLS
+  with supported audio depend on the
+  [shared decoders](../../docs/app_development/sdk.md#optional-go-firmware-decoders).
+  A web page (including a YouTube watch link), unsupported codecs, encrypted
+  media and fragmented MP4 return `unsupported`. `startMs` and seek are
+  accepted only for seekable finite media, including supported HLS playlists. Live and otherwise
+  unseekable streams refuse a nonzero offset or seek with `unsupported`.
+  A bounded probe reads response headers and at most a small body prefix
+  (bounded HLS playlists) over the same URL policy as playback, without any
+  credentials. With no range request support, a seek or nonzero start replays
+  the finite item once and decodes/discards PCM up to the target, capped at
+  10 MiB of discarded PCM; targets beyond the media or the bound are refused.
+  A play request succeeds only after the first PCM write. Network or speaker
+  failures return `failed`, slow startup returns `timeout`, and a concurrent
+  session start can return `busy`.
+- **Network access:** The configured Cadence origin can serve local audio with
+  its configured CA. Other hosts must resolve to public addresses. Update the
+  native runtime with the app: older engines reject the `public_only` option.
+  No device token goes to media URLs. HTTP is unencrypted, including query strings.
+- Cards, screens and tasks are not device roles of this client. Optional capsulad MCP tools
   provide additional app, sensor and ring operations beyond these native
   capabilities.
 - **Trust:** API activations are refused; they do not prove a person spoke or

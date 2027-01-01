@@ -141,6 +141,11 @@ The AirPlay receiver's incoming network surface is daemon-mediated.
   provisioning attach, which carries the device serial and the configured `xtoken_id` (empty when
   unset) and whose refusal is logged. A turn with no recognised text and no command is reported as
   a no-answer with the terminal error indication, never as a completed turn.
+- `apps/cadence` accepts `media.url` play requests over the enrolled device link.
+  The speaker fetches HTTP(S) media itself, including HLS segments, without the device
+  token. Only the configured server origin can use the configured CA or private
+  addresses. Other destinations use the native `public_only` filter on every dial.
+  Playback does not require microphone access and stops on disconnect.
 - `apps/opencapsula`, the OpenCapsula client. A configured run keeps one WebSocket
   link to the operator's server. `wss://` uses verified TLS; a deliberately
   configured `ws://` link sends its token and turn audio in clear. A local

@@ -367,6 +367,12 @@ an idle or paused state remains addressable exactly as described above.
 `removed{player_id}`. `PlayerCommandResult` = `{accepted, detail}`: the command is acknowledged
 synchronously, while actual playback changes arrive through `WatchPlayers` or `GetStatus`.
 
+Cadence Client publishes its `url` player while a `media.url` session is buffering,
+playing or paused. It supports stop and, once started, pause or resume. Only issue
+`Seek` when the selected player advertises `MEDIA_SEEK`. A live stream may never
+advertise it. Cadence removes the player on completion, failure, stop or link loss.
+Neither a one-shot `overlay` nor an ordinary voice reply creates a player.
+
 ### Providing the contract
 
 Declare the interface in the manifest and add the provide hint so administrators can find it:

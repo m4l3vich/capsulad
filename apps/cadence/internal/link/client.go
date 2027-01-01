@@ -1,12 +1,6 @@
 // Package link keeps the client's Cadence device link up: it dials through the
-// shared SDK, performs the cadence.v2 hello/welcome handshake, reports the one
-// capability this speaker can honour (audio.output) and its state, then reads
-// envelopes until the link drops and reconnects with jittered backoff.
-//
-// The client is deliberately a voice-only speaker: audio.output lets the server
-// choose reply/announcement audio and the dashboard show the speaker, while
-// media.player, cards, screens and tasks would need implementations this app
-// does not have.
+// shared SDK, performs the cadence.v2 hello/welcome handshake, reports the
+// speaker's capabilities and forwards envelopes until the next reconnect.
 package link
 
 import (
@@ -101,6 +95,7 @@ type Capabilities interface {
 	States(context.Context) []*cadencev2.StateDelta
 	Watch(context.Context, func(*cadencev2.Envelope) error)
 	ApplyConfig(context.Context, *cadencev2.ConfigSet) *cadencev2.ConfigApplied
+	DispatchMedia(context.Context, *cadencev2.CapabilityCommand) <-chan *cadencev2.CommandResult
 }
 
 func (c *Client) SetCapabilities(b Capabilities) error {
@@ -358,6 +353,20 @@ func (c *Client) session(ctx context.Context, refused *bool) (up time.Duration, 
 			}
 			continue
 		}
+		// Reserve URL sessions in wire order, outside the shorter voice turn.
+		// Never block the reader waiting for a network stream to start.
+		if cmd := env.GetCapabilityCommand(); cmd != nil && c.capabilities != nil {
+			if reply := c.capabilities.DispatchMedia(upCtx, cmd); reply != nil {
+				go func() {
+					select {
+					case r := <-reply:
+						_ = c.SendGeneration(linkGen, &cadencev2.Envelope{Body: &cadencev2.Envelope_CommandResult{CommandResult: r}})
+					case <-upCtx.Done():
+					}
+				}()
+				continue
+			}
+		}
 		c.handler.Message(linkGen, env)
 	}
 }
@@ -373,8 +382,7 @@ func closureReason(err error) string {
 	}
 }
 
-// handshake sends Hello, waits for Welcome, then sends this device's full
-// (empty) capability report.
+// handshake sends Hello, waits for Welcome and reports capabilities on request.
 func (c *Client) handshake(ctx context.Context, conn Conn) error {
 	hctx, cancel := context.WithTimeout(ctx, helloWait)
 	defer cancel()

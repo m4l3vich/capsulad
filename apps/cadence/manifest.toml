@@ -5,7 +5,12 @@ description = "Voice-assistant client for a self-hosted Cadence server: streams 
 background = false
 start_on_boot = false
 restart_on_failure = true
-provides = ["voice_assistant"]
+provides = ["voice_assistant", "media_player"]
+
+[[interfaces]]
+service = "capsulad.contracts.media.v1.MediaPlayerService"
+version = "v1"
+descriptor = "proto/media.protoset"
 
 [entrypoint]
 runtime = "native"

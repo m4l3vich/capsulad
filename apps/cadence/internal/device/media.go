@@ -21,6 +21,10 @@ type mediaPlayer struct {
 	Album            string   `json:"album"`
 	DurationMS       uint64   `json:"durationMs,string"`
 	PositionMS       uint64   `json:"positionMs,string"`
+	AppName          string   `json:"appName,omitempty"`
+	SourceName       string   `json:"sourceName,omitempty"`
+	Revision         uint64   `json:"revision,string"`
+	artwork          string
 }
 type selectedMedia struct {
 	appID string
@@ -45,7 +49,7 @@ func selectMedia(ctx context.Context, c caller) (*selectedMedia, error) {
 	sort.Slice(list.Interfaces, func(i, j int) bool { return list.Interfaces[i].AppID < list.Interfaces[j].AppID })
 	var paused *selectedMedia
 	for _, iface := range list.Interfaces {
-		if !iface.Available || iface.Service != mediaService {
+		if !iface.Available || iface.Service != mediaService || iface.AppID == cadenceAppID {
 			continue
 		}
 		var response struct {
@@ -73,6 +77,9 @@ func selectMedia(ctx context.Context, c caller) (*selectedMedia, error) {
 	return paused, nil
 }
 func (b *Bridge) currentMedia(ctx context.Context) (*selectedMedia, error) {
+	if local := b.urlStatus(); local != nil {
+		return &selectedMedia{appID: cadenceAppID, mediaPlayer: *local}, nil
+	}
 	p, err := selectMedia(ctx, b.client)
 	if p != nil && p.PlaybackState != "PLAYBACK_PAUSED" {
 		return p, nil
@@ -202,7 +209,7 @@ func (b *Bridge) watchMedia(ctx context.Context, send func(*cadencev2.Envelope) 
 			}
 			active := map[string]bool{}
 			for _, it := range list.Interfaces {
-				if !it.Available || it.Service != mediaService {
+				if !it.Available || it.Service != mediaService || it.AppID == cadenceAppID {
 					continue
 				}
 				active[it.AppID] = true
@@ -232,19 +239,23 @@ func (b *Bridge) watchMedia(ctx context.Context, send func(*cadencev2.Envelope) 
 			signal()
 		}
 	}()
+	local, unsubscribe := b.subscribeURL()
+	defer unsubscribe()
 	signal()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-changes:
-			p, err := b.currentMedia(ctx)
-			if err != nil && p == nil {
-				continue
-			}
-			state := mediaSession(p)
-			_ = send(&cadencev2.Envelope{Body: &cadencev2.Envelope_MediaSessionState{MediaSessionState: state}})
+		case <-local:
 		}
+		p, err := b.currentMedia(ctx)
+		if err != nil && p == nil {
+			continue
+		}
+		state := mediaSession(p)
+		b.addURLState(state)
+		_ = send(&cadencev2.Envelope{Body: &cadencev2.Envelope_MediaSessionState{MediaSessionState: state}})
 	}
 }
 func (b *Bridge) watchPlayer(ctx context.Context, appID string, signal func()) {
@@ -273,6 +284,10 @@ func mediaSession(p *selectedMedia) *cadencev2.MediaSessionState {
 	s.SessionId = p.appID + ":" + p.PlayerID
 	s.Source = cadencev2.MediaSource_MEDIA_SOURCE_EXTERNAL
 	s.AudioRoute = cadencev2.AudioRoute_AUDIO_ROUTE_EXTERNAL
+	if p.appID == cadenceAppID {
+		s.Source = cadencev2.MediaSource_MEDIA_SOURCE_URL
+		s.AudioRoute = cadencev2.AudioRoute_AUDIO_ROUTE_MIXER
+	}
 	if p.bluetooth {
 		s.SessionId = "bluetooth:" + p.PlayerID
 		s.Source = cadencev2.MediaSource_MEDIA_SOURCE_BLUETOOTH
@@ -285,7 +300,7 @@ func mediaSession(p *selectedMedia) *cadencev2.MediaSessionState {
 	case "PLAYBACK_BUFFERING":
 		s.State = cadencev2.PlaybackState_PLAYBACK_STATE_BUFFERING
 	}
-	s.Metadata = &cadencev2.MediaMetadata{Title: p.Title, Artist: p.Artist, Album: p.Album}
+	s.Metadata = &cadencev2.MediaMetadata{Title: p.Title, Artist: p.Artist, Album: p.Album, ArtworkUrl: p.artwork}
 	s.PositionMs = p.PositionMS
 	s.PositionAtMs = time.Now().UnixMilli()
 	if s.State == cadencev2.PlaybackState_PLAYBACK_STATE_PLAYING {

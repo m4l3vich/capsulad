@@ -18,6 +18,7 @@ const noArgs = `{"type":"object","additionalProperties":false}`
 type Bridge struct {
 	client *capsulad.Client
 	alarms *Alarms
+	urls   urlPlayer
 }
 
 func New(client *capsulad.Client) *Bridge { return &Bridge{client: client, alarms: NewAlarms(client)} }
@@ -31,6 +32,7 @@ func (b *Bridge) Descriptors() []*cadencev2.Descriptor {
 		{Id: "audio.input", Version: 1, ConfigSchema: emptySchema, StateSchema: `{"type":"object","properties":{"muted":{"type":"boolean"},"wake":{"type":"boolean"}},"required":["muted","wake"],"additionalProperties":false}`},
 		{Id: "display.lights", Version: 1, ConfigSchema: `{"type":"object","properties":{"lights":{"type":"boolean"},"clock":{"type":"boolean"}},"additionalProperties":false}`, StateSchema: `{"type":"object","properties":{"lights":{"type":"boolean"},"clock":{"type":"boolean"}},"required":["lights","clock"],"additionalProperties":false}`},
 		{Id: "media.player", Version: 1, ConfigSchema: emptySchema, StateSchema: `{"type":"object","properties":{"duckMode":{"enum":["duck"]}},"required":["duckMode"],"additionalProperties":false}`, Commands: map[string]string{"pause": noArgs, "resume": noArgs, "stop": noArgs, "seek": `{"type":"object","properties":{"positionMs":{"type":"integer","minimum":0}},"required":["positionMs"],"additionalProperties":false}`, "next": noArgs, "previous": noArgs}},
+		urlDescriptor(),
 		b.alarms.Descriptor(),
 	}
 }

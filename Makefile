@@ -505,8 +505,8 @@ marusia: $(PACKAGER_TARGET)
 
 # Cadence is the third optional first-party assistant: a client for a
 # self-hosted Cadence server. Its own Makefile owns the package contents (the
-# binary, manifest and README.md guide; no runtime assets), and the repository
-# target supplies the output directory and the build-host packager.
+# binary, manifest, README.md guide and the public media descriptor), and the
+# repository target supplies the output directory and the build-host packager.
 cadence: $(PACKAGER_TARGET)
 	$(MAKE) -C apps/cadence package OUT=$(abspath $(APPDIR)) CLI=$(abspath $(PACKAGER))
 

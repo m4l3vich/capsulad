@@ -321,6 +321,14 @@ feedback.
   snapshots of contact IDs only; default subscribers are unchanged. The
   indication releases to black when no contacts remain. Partial-capture circles
   continue to control framework volume.
+- **Cadence URL audio.** A linked server can start a direct audio URL as a standalone
+  media session. Now Playing shows buffering, then playing or paused. A replacement
+  must produce audio before it takes over. Unsupported content is refused without
+  stopping an existing track. A voice turn can duck the session; dismissing that turn
+  does not stop it. Stop, link loss and app shutdown cancel the stream. Normal completion
+  drains the output and removes the player. Cadence can seek within bounded
+  finite media, not live streams. An overlay plays once without replacing
+  the session or claiming Now Playing. A new overlay interrupts the old one.
 - **Media control.** A short circle tap toggles current media and left/right swipes skip
   previous/next. A standalone stream from an assistant that publishes a media player
   does not count as a voice turn. Its active conversation, microphone or turn capture

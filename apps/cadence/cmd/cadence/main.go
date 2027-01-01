@@ -60,6 +60,9 @@ func main() {
 		os.Exit(1)
 	}
 	bridge := device.New(client)
+	bridge.ConfigureMedia(dialer.Config)
+	bridge.ServeMedia()
+	defer bridge.CloseMedia()
 	if err := linkClient.SetCapabilities(bridge); err != nil {
 		logger.Printf("capabilities: %v", err)
 		os.Exit(1)

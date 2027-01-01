@@ -365,7 +365,10 @@ with an `Authorization: Bearer <assistant-key>` header, adds the provider to the
 `mcp` list, and explicitly enables the desired tools for the device. A Cadence device-link
 token does not register providers, and the speaker client does not register one on enrollment.
 MCP is optional for Cadence's native device-link controls; use an assistant-scoped key only
-when the additional MCP tools are wanted.
+when the additional MCP tools are wanted. Start direct audio URLs with Cadence's
+`media.url` capability, not MCP. While the URL player is active, `media_command`
+can pause or resume it. Use Cadence's `media.player` command to stop it or seek
+on a supported finite track. An overlay does not register a player.
 
 ## Proof level and limits
 
