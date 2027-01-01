@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	playbackQueue = 32
+	playbackQueue = 8192
 	writeWait     = 250 * time.Millisecond
 )
 
@@ -41,6 +41,7 @@ type playbackSink struct {
 
 	aborted atomic.Bool
 	closing atomic.Bool
+	queued  atomic.Int64
 	drainIn sync.Once
 	abortIn sync.Once
 
@@ -80,14 +81,26 @@ func (s *playbackSink) Write(pcm []byte) error {
 	if s.aborted.Load() || s.closing.Load() {
 		return errPlaybackClosed
 	}
+	if s.queued.Add(int64(len(pcm))) > 8<<20 {
+		s.queued.Add(-int64(len(pcm)))
+		return errPlaybackBackpressure
+	}
 	timer := time.NewTimer(writeWait)
 	defer timer.Stop()
 	select {
 	case s.input <- pcm:
 		return nil
 	case <-s.ctx.Done():
+		s.queued.Add(-int64(len(pcm)))
+		return errPlaybackClosed
+	case <-s.done:
+		s.queued.Add(-int64(len(pcm)))
+		if err := s.getErr(); err != nil {
+			return err
+		}
 		return errPlaybackClosed
 	case <-timer.C:
+		s.queued.Add(-int64(len(pcm)))
 		return errPlaybackBackpressure
 	}
 }
@@ -119,6 +132,7 @@ func (s *playbackSink) writeLoop() {
 }
 
 func (s *playbackSink) writePaced(pcm []byte, next *time.Time) bool {
+	defer s.queued.Add(-int64(len(pcm)))
 	if !next.IsZero() {
 		if wait := time.Until(*next); wait > 0 {
 			timer := time.NewTimer(wait)
@@ -134,7 +148,11 @@ func (s *playbackSink) writePaced(pcm []byte, next *time.Time) bool {
 		s.setErr(err)
 		return false
 	}
-	*next = time.Now().Add(s.duration(len(pcm)))
+	now := time.Now()
+	if next.IsZero() || now.Sub(*next) > 100*time.Millisecond {
+		*next = now
+	}
+	*next = next.Add(s.duration(len(pcm)))
 	return true
 }
 

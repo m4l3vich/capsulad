@@ -42,10 +42,13 @@ type session struct {
 
 	turns             chan activationItem
 	remoteTurns       chan *turn
+	alarmUpdates      chan alarmUpdate
 	seenRemote        map[string]struct{}
 	remoteHistory     []string
 	remoteHistoryNext int
 	wireBlocked       bool
+	wireAmbiguous     bool
+	ambiguousRemote   string
 	dismissEpoch      uint64
 	bridgePending     int    // guarded by mu; bounds plugin tool workers
 	commandPending    int    // bounds workers including rejected command result writes
@@ -56,6 +59,11 @@ type session struct {
 	pending *activationItem
 }
 
+type alarmUpdate struct {
+	received time.Time
+	rings    []protocol.AlarmRing
+}
+
 type inboundFrame struct {
 	op      websocket.Opcode
 	payload []byte
@@ -64,13 +72,14 @@ type inboundFrame struct {
 
 func newSession(a *Assistant, link *remote.Link, cfg config.Config) *session {
 	return &session{
-		a:           a,
-		link:        link,
-		dialConfig:  cfg,
-		log:         a.log,
-		turns:       make(chan activationItem, activationQueue),
-		remoteTurns: make(chan *turn, 1),
-		seenRemote:  make(map[string]struct{}),
+		a:            a,
+		link:         link,
+		dialConfig:   cfg,
+		log:          a.log,
+		turns:        make(chan activationItem, activationQueue),
+		remoteTurns:  make(chan *turn, 1),
+		alarmUpdates: make(chan alarmUpdate, 1),
+		seenRemote:   make(map[string]struct{}),
 	}
 }
 
@@ -81,16 +90,29 @@ func (s *session) run() {
 	defer s.cancel()
 	s.a.mu.Lock()
 	s.a.alarmSession = s
+	if s.a.cfg != s.dialConfig {
+		s.cancel()
+	}
 	s.a.mu.Unlock()
+	s.a.notifyMedia()
 	defer func() {
 		s.a.mu.Lock()
 		s.a.alarmSession = nil
 		s.a.mu.Unlock()
+		s.a.notifyMedia()
 	}()
 
 	inbound := make(chan inboundFrame, inboundQueue)
+	pong := make(chan struct{}, 1)
+	s.link.SetPongHandler(func([]byte) {
+		select {
+		case pong <- struct{}{}:
+		default:
+		}
+	})
 	go readInbound(s.ctx, s.link.Read, inbound)
-	go s.keepAlive()
+	go s.keepAlive(pong)
+	go s.runAlarmUpdates()
 
 	runnerDone := make(chan struct{})
 	go s.turnRunner(runnerDone)
@@ -157,14 +179,20 @@ func readInbound(ctx context.Context, read func(context.Context) (websocket.Opco
 	}
 }
 
-func (s *session) keepAlive() {
-	pong := make(chan struct{}, 1)
-	s.link.SetPongHandler(func([]byte) {
+func (s *session) runAlarmUpdates() {
+	for {
 		select {
-		case pong <- struct{}{}:
-		default:
+		case <-s.ctx.Done():
+			return
+		case update := <-s.alarmUpdates:
+			if err := s.a.ReplaceManagedAlarms(s.ctx, update.received, update.rings); err != nil && s.ctx.Err() == nil {
+				s.log.Printf("opencapsula: managed alarm update failed: %v", err)
+			}
 		}
-	})
+	}
+}
+
+func (s *session) keepAlive(pong <-chan struct{}) {
 	ticker := time.NewTicker(pingInterval)
 	defer ticker.Stop()
 	for {
@@ -212,7 +240,12 @@ func (s *session) dispatch(frame inboundFrame) {
 		s.mu.Lock()
 		active := s.active
 		blocked := s.wireBlocked
+		ambiguous := s.wireAmbiguous
 		s.mu.Unlock()
+		if ambiguous {
+			s.cancel()
+			return
+		}
 		if active != nil && !blocked {
 			active.PushAudio(frame.payload)
 		}
@@ -228,7 +261,19 @@ func (s *session) dispatch(frame inboundFrame) {
 	}
 	switch message.Type {
 	case protocol.TypeAlarms:
-		s.a.alarms.replace(time.Now(), message.Alarms.Rings, alarmSourceFor(s.dialConfig))
+		update := alarmUpdate{received: time.Now(), rings: message.Alarms.Rings}
+		select {
+		case s.alarmUpdates <- update:
+		default:
+			select {
+			case <-s.alarmUpdates:
+			default:
+			}
+			select {
+			case s.alarmUpdates <- update:
+			default:
+			}
+		}
 	case protocol.TypeRemoteTurn, protocol.TypeAnnounce:
 		s.acceptRemote(message)
 	case protocol.TypeTranscript:
@@ -249,6 +294,12 @@ func (s *session) dispatch(frame inboundFrame) {
 		s.pushControl(control{kind: controlInterrupted, turnID: message.TurnID})
 	case protocol.TypeTurnComplete:
 		s.mu.Lock()
+		if s.ambiguousRemote != "" && message.TurnID == s.ambiguousRemote {
+			s.wireAmbiguous = false
+			s.ambiguousRemote = ""
+			s.mu.Unlock()
+			return
+		}
 		active := s.active
 		if active != nil && active.fencePluginCommands(message.TurnID) {
 			s.wireBlocked = true
@@ -290,10 +341,14 @@ func (s *session) rememberRemote(id string) bool {
 // safely demultiplexed, so terminate the link before accepting more PCM.
 func (s *session) acceptRemote(message *protocol.Message) {
 	s.mu.Lock()
-	if !s.rememberRemote(message.TurnID) || s.active != nil || s.pending != nil || len(s.turns) != 0 || s.a.alarms.active() {
-		s.wireBlocked = true
+	if !s.rememberRemote(message.TurnID) || s.active != nil || s.pending != nil || len(s.turns) != 0 {
+		if !s.wireAmbiguous && (s.active == nil || s.active.ID() != message.TurnID) {
+			s.ambiguousRemote = message.TurnID
+		} else {
+			s.ambiguousRemote = ""
+		}
+		s.wireAmbiguous = true
 		s.mu.Unlock()
-		s.cancel()
 		return
 	}
 	s.surfaces.dropPending()
@@ -326,11 +381,6 @@ func (s *session) onActivation(item activationItem) {
 		return
 	}
 	s.mu.Lock()
-	if s.a.alarms.active() {
-		s.mu.Unlock()
-		s.a.forgetRelease(item.activation.ID)
-		return
-	}
 	item.dismissEpoch = s.dismissEpoch
 	active := s.active
 	if active == nil {
@@ -368,12 +418,6 @@ func (s *session) onActivation(item activationItem) {
 }
 
 func (s *session) onDismiss(action actionItem) {
-	if s.a.alarms.dismiss() {
-		if action.invocation != nil {
-			go s.a.notifyAction(action.invocation, true, "alarm dismissed")
-		}
-		return
-	}
 	if s.cancelForAlarm() == nil {
 		s.surfaces.resetAll()
 	}
@@ -686,7 +730,7 @@ func (s *session) turnRunner(done chan<- struct{}) {
 				}
 				t = newTurn(s, &item)
 				s.mu.Lock()
-				if item.dismissEpoch != s.dismissEpoch || s.a.alarms.active() {
+				if item.dismissEpoch != s.dismissEpoch {
 					s.mu.Unlock()
 					t.cancel()
 					s.a.forgetRelease(item.activation.ID)

@@ -2,7 +2,7 @@
 
 [OpenCapsula](https://github.com/yawaflua/OpenCapsule) is a first-party
 `voice_assistant` client for an OpenCapsule server. A framework activation opens
-the ring, captures the request with an energy endpointer and streams 16 kHz mono
+the ring, captures the request with a shared speech-band endpointer and streams 16 kHz mono
 PCM to the server's `/v1/stream` websocket. The reply plays through the framework
 playback endpoint; the server can also ask the speaker to read the volume, control
 a Bluetooth source or end the conversation.
@@ -35,13 +35,16 @@ capture.
    device token. The default server URL assumes the server runs on the speaker
    host at port 8080; a typical LAN deployment is
    `ws://192.168.1.10:8080/v1/stream`. Use `wss://` when the server terminates
-   TLS with a certificate the speaker's system trust store accepts.
+   TLS with a certificate the speaker's system trust store accepts, or supply
+   additional PEM-encoded trust roots in **Custom TLS CA**.
 3. Set **OpenCapsule server URL** and **Device token** in the app settings. Both
    are validated on the next settings snapshot; an invalid URL or a field of the
    wrong JSON type is rejected and the last good value stays in effect. A new URL
-   or token is used by the next connection, not by a connection already up.
+   or token immediately reconnects the link; other connection settings do too.
+   **Test connection** checks the configured endpoint and device handshake;
+   **Connection status** reports connecting, connected, or unauthorized.
 4. Optionally set language, location, and IANA time zone, and choose whether to
-   enable local follow-up questions and earcons. Separately opt in to spoken
+   enable local follow-up questions. Separately opt in to spoken
    replies to server announcements if desired. Leave **Device ID** empty to use
    the framework's stable device ID.
 
@@ -61,9 +64,11 @@ headers. Both requests use the URL and token snapshot taken for that connection.
 - The microphone is opened with an explicit 16 kHz mono `PCM_S16LE` preference.
   The app validates the started format and refuses a capture that is not 16 kHz
   mono PCM16, because that is what the server protocol accepts.
-- An energy VAD keeps 300 ms of pre-roll. Speech onset sends `turn_start`, then
+- The speech-band endpointer keeps up to 1.2 seconds of pre-roll. Confirmed speech sends `turn_start`, then
   the pre-roll, then live PCM. For wakeword and summon turns, sustained silence
-  or server `listen_end` sends `turn_end`. For a hold-to-talk touch, the matched
+  or server `listen_end` sends `turn_end`, unless the server advertises
+  `server_vad`, in which case the server ends speech (subject to the safety cap).
+  For a hold-to-talk touch, the matched
   release ends input instead; a pause does not. No speech on the initial turn
   shows the error indication; a quiet follow-up simply returns to idle.
   A safety limit bounds long holds.
@@ -87,7 +92,13 @@ headers. Both requests use the URL and token snapshot taken for that connection.
   Consent to answer does not grant the server device command authority for that turn.
   The answer's `turn_start` carries `reply_to`; a declined answer sends a
   correlated cancellation. Duplicate or overlapping remote turns close the
-  link for reconnect because untagged PCM cannot safely be attributed.
+  link for reconnect only if subsequent untagged PCM makes attribution ambiguous.
+
+The daemon supplies the listening cue and one standard error cue per failed
+activation; cancellation is silent. The app publishes the standard media-player
+and managed-alarm-player interfaces. Server alarms are scheduled by
+`capsulad.clock`, isolated from manually created alarms, and can use server
+music with the clock's offline fallback.
 
 ## Announced capabilities
 
@@ -197,7 +208,8 @@ guaranteeing a result.
 
 ## Connection behavior
 
-The app dials through `capsulad.OpenTCP` (verified TLS for `wss`, system roots)
+The app dials through `capsulad.OpenTCP` (verified TLS for `wss`, system roots
+plus optional `ca_pem`)
 and the shared `capsulad/sdk/websocket` client. The production binary does not
 import `net/http`, `crypto/tls` or a gRPC stack. A failed attempt backs off from
 1 s to 30 s; a successful `ready` resets the delay. A framework activation wakes
@@ -207,30 +219,14 @@ every 20 s with a 10 s pong deadline drops a half-open link.
 
 ## Server alarms and timers
 
-- The v1 `alarms` push replaces the complete upcoming schedule, including with
-  an empty list. The app schedules by relative milliseconds and stable alarm
-  ID, with at most 256 occurrences per snapshot and a 30-day lookahead. An
-  invalid snapshot is ignored as a unit. Occurrences at least two minutes
-  late or repeated within two minutes of the last firing for that ID are skipped.
-  The recent-ID history holds 1024 IDs; new IDs are skipped if it is full.
-- Alarms work through websocket reconnects and outages for the lifetime of the
-  app run. One alarm rings at a time, oldest due first. A push changes upcoming
-  alarms, not the one already ringing. Ringing interrupts the current assistant
-  turn and ends on the normal dismiss gesture or action, after ten minutes, or
-  when the app stops. Dismissal does not start a new turn.
-- The app uses an amber ring and plays audio through normal framework
-  presentation and playback, including on Fat. It neither edits the local Clock
-  schedule nor dismisses Clock alerts. Releasing the alarm restores the
-  framework-selected baseline. The app does not pause other media providers.
-  A foreground presentation may hide the alarm's quiet ring lease without
-  silencing its audio.
-- A music query is searched on the emitting server's same-origin `/v1/media`
-  endpoint only while a matching device link and settings are current. If
-  music is absent, unavailable after a five-second startup window, fails,
-  ends, or loses its matching link or settings, the app plays the offline chime. Positive
-  `volume` caps the alarm's PCM gain without changing master volume or
-  overriding output mute. Microphone mute is independent: ringing opens no
-  microphone.
+- Each v1 `alarms` push replaces this server's managed schedule in
+  `capsulad.clock`, including when the list is empty. Manual clock alarms are
+  independent and are not replaced. Clock owns scheduling, display, ring and
+  dismissal, including its offline chime.
+- A music query is resolved through the configured server's same-origin
+  `/v1/media` endpoint while the matching link remains live. Clock falls back
+  to its offline chime when server music is unavailable. The requested alarm
+  gain does not change master volume or override output mute.
 
 ## Known limits
 
@@ -275,8 +271,8 @@ and [`internal/agent/session.go`](https://github.com/yawaflua/OpenCapsule/blob/a
 | Volume read/set/adjust/mute | Public conversation-scoped framework control. |
 | Media status and transport | Same-origin server URL/search streaming and transport; standard app media contract and Bluetooth fallback. Available operations depend on the selected source. |
 | Bluetooth pair/connect/disconnect/list | Administrator-owned pairing and peer controls; no remote peer administration by this app. |
-| Remote turn and announcement | Playback by default; `announce.listen` and correlated `reply_to` supported only with explicit opt-in, provider selection and the framework mic gates. Duplicate or overlapping turns cause reconnect. |
-| Pushed alarms | App-lifetime relative scheduling, same-origin alarm music and offline chimes; independent of native Clock alarms. See [Server alarms and timers](#server-alarms-and-timers). |
+| Remote turn and announcement | Playback by default; `announce.listen` and correlated `reply_to` require opt-in and framework mic gates. Ambiguous overlapping audio causes reconnect. |
+| Pushed alarms | Managed Clock scheduling, same-origin alarm music and Clock offline fallback, independent of manual Clock alarms. See [Server alarms and timers](#server-alarms-and-timers). |
 | Server wake stream and buffered idle audio | Not advertised: framework wakeword detection owns idle microphone access; this app opens capture only during a turn. |
 | Ring, display, night light and sensors commands | Temporary run-owned outputs and public sensor observations; display, ring-reset and sensor tools are also announced through `hello.plugin_tools` so the model can request them. No device brightness writes, persistent night light, raw touch history, or inferred sleep state. |
 | `hello.plugin_tools` and `plugin` frames | Built-in bridge only: panel-only device actions, app-interface discovery, run-bound unary app calls with a declared descriptor and catalogued framework calls. Third-party plugin processes and administrator operations are not exposed. |

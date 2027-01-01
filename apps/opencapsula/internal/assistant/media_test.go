@@ -24,7 +24,7 @@ func TestMediaSelectsPlayingOverPausedAndRoutesToggle(t *testing.T) {
 	f := &mediaFake{replies: map[string]string{
 		"/ListInterfaces": `{"interfaces":[{"appId":"a","grpcService":"capsulad.contracts.media.v1.MediaPlayerService","available":true},{"appId":"b","grpcService":"capsulad.contracts.media.v1.MediaPlayerService","available":true}]}`,
 		"a/ListPlayers":   `{"players":[{"playerId":"p1","playbackState":"PLAYBACK_PAUSED"}]}`,
-		"b/ListPlayers":   `{"players":[{"playerId":"p2","playbackState":"PLAYBACK_PLAYING","title":"Song"}]}`,
+		"b/ListPlayers":   `{"players":[{"playerId":"p2","playbackState":"PLAYBACK_BUFFERING","title":"Song","mediaName":"Track","sourceName":"Station"}]}`,
 		"b/Pause":         `{"accepted":true}`,
 	}}
 	p, err := selectMediaPlayer(context.Background(), f)
@@ -32,7 +32,7 @@ func TestMediaSelectsPlayingOverPausedAndRoutesToggle(t *testing.T) {
 		t.Fatalf("player=%+v error=%v", p, err)
 	}
 	data, err := p.command(context.Background(), f, "toggle")
-	if err != nil || f.target != "b" || f.method != "Pause" || data["playing"] != true {
+	if err != nil || f.target != "b" || f.method != "Pause" || data["playing"] != true || data["media_name"] != "Track" || data["source_name"] != "Station" {
 		t.Fatalf("result=%v target=%s method=%s error=%v", data, f.target, f.method, err)
 	}
 }
@@ -40,11 +40,47 @@ func TestMediaSelectsPlayingOverPausedAndRoutesToggle(t *testing.T) {
 func TestMediaRejectsUnsupportedAndRefusedCommands(t *testing.T) {
 	f := &mediaFake{replies: map[string]string{"a/Play": `{"accepted":false,"detail":"unavailable"}`}}
 	p := &selectedPlayer{appID: "a", mediaPlayer: mediaPlayer{PlayerID: "p"}}
-	if _, err := p.command(context.Background(), f, "stop"); err == nil {
-		t.Fatal("stop accepted")
+	if _, err := p.command(context.Background(), f, "unsupported"); err == nil {
+		t.Fatal("unsupported command accepted")
 	}
 	if _, err := p.command(context.Background(), f, "play"); err == nil {
 		t.Fatal("refusal accepted")
+	}
+}
+
+func TestMediaProviderSnapshotAndNotifications(t *testing.T) {
+	a := &Assistant{}
+	s := &session{a: a}
+	a.alarmSession = s
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cur := &serverPlayback{ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), done: make(chan struct{}), title: "Song", duration: 5 * time.Second, buffering: true}
+	s.media.current = cur
+	s.media.notify = a.notifyMedia
+	state := a.mediaWatchState()
+	updates := make(chan struct{}, 1)
+	state.watchers = map[chan struct{}]struct{}{updates: {}}
+	player := a.mediaSnapshot()[0].(map[string]any)
+	if player["playbackState"] != "PLAYBACK_BUFFERING" || player["durationMs"] != "5000" {
+		t.Fatalf("initial status: %v", player)
+	}
+	if _, ok, err := s.media.control("pause"); !ok || err != nil {
+		t.Fatalf("pause: %v %v", ok, err)
+	}
+	select {
+	case <-updates:
+	case <-time.After(time.Second):
+		t.Fatal("pause did not notify watchers")
+	}
+	player = a.mediaSnapshot()[0].(map[string]any)
+	if player["playbackState"] != "PLAYBACK_PAUSED" {
+		t.Fatalf("paused status: %v", player)
+	}
+	if _, ok, err := s.media.control("stop"); !ok || err != nil {
+		t.Fatalf("stop: %v %v", ok, err)
+	}
+	if len(a.mediaSnapshot()) != 0 {
+		t.Fatal("stopped player remained visible")
 	}
 }
 
@@ -83,6 +119,29 @@ func TestServerMediaRejectsMissingSelectionsAndStoppedSession(t *testing.T) {
 	if _, err := s.startServerMedia(context.Background(), "q", "song"); err == nil {
 		t.Fatal("stopped session accepted playback")
 	}
+}
+
+func TestServerMediaReplacementHonorsCommandCancellation(t *testing.T) {
+	s := &session{ctx: context.Background(), a: &Assistant{}}
+	previousCtx, previousCancel := context.WithCancel(context.Background())
+	previous := &serverPlayback{ctx: previousCtx, cancel: previousCancel, done: make(chan struct{})}
+	s.media.current = previous
+	s.media.wg.Add(1)
+	commandCtx, cancel := context.WithCancel(context.Background())
+	result := make(chan error, 1)
+	go func() { _, err := s.startServerMedia(commandCtx, "q", "song"); result <- err }()
+	<-previousCtx.Done()
+	cancel()
+	select {
+	case err := <-result:
+		if err != context.Canceled {
+			t.Fatalf("got %v, want cancellation", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("canceled replacement waited for previous playback")
+	}
+	s.media.finish(previous)
+	s.media.stop()
 }
 
 func TestServerMediaReplacementCanceledDuringShutdown(t *testing.T) {

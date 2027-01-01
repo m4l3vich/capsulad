@@ -47,6 +47,8 @@ build:
 	$(GOBUILD) -o $(OUT)/opencapsula ./cmd/opencapsula
 	cp manifest.toml $(OUT)/manifest.toml
 	cp README.md $(OUT)/README.md
+	mkdir -p $(OUT)/proto
+	cp proto/contracts.protoset $(OUT)/proto/contracts.protoset
 
 # package writes the installable artifact beside the package directory:
 # <artifact-dir>/org.capsulad.opencapsula-<version>.tar.gz. The version comes

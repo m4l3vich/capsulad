@@ -511,8 +511,8 @@ cadence: $(PACKAGER_TARGET)
 	$(MAKE) -C apps/cadence package OUT=$(abspath $(APPDIR)) CLI=$(abspath $(PACKAGER))
 
 # OpenCapsula is the fourth optional first-party assistant: a client for a
-# self-hosted OpenCapsula server, with no runtime assets beyond manifest.toml
-# and the README.md guide. Compiled and packaged on the build host like
+# self-hosted OpenCapsula server. It publishes the media and managed alarm
+# descriptors. Compiled and packaged on the build host like
 # dumbassistant; the staged package directory and its <id>-<version>.tar.gz
 # land side by side in $(APPDIR).
 opencapsula: $(PACKAGER_TARGET)
@@ -521,6 +521,8 @@ opencapsula: $(PACKAGER_TARGET)
 	cd apps/opencapsula && CGO_ENABLED=1 $(GOBUILD) -o $(abspath $(APPDIR))/org.capsulad.opencapsula/opencapsula ./cmd/opencapsula
 	cp apps/opencapsula/manifest.toml $(APPDIR)/org.capsulad.opencapsula/manifest.toml
 	cp apps/opencapsula/README.md $(APPDIR)/org.capsulad.opencapsula/README.md
+	mkdir -p $(APPDIR)/org.capsulad.opencapsula/proto
+	cp apps/opencapsula/proto/contracts.protoset $(APPDIR)/org.capsulad.opencapsula/proto/
 	@$(MAKE) check-target-toolchain
 	@if [ "$(GOOS)" = linux ]; then sh tools/stage-manifest-abi.sh $(APPDIR)/org.capsulad.opencapsula/manifest.toml "$(TARGET_ABI)"; fi
 	@$(MAKE) check-target-toolchain

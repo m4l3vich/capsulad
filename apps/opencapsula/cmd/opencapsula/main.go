@@ -34,6 +34,8 @@ func main() {
 	defer client.Close()
 
 	app := assistant.New(runCtx, env, client, log.Default())
+	app.ServeMediaContract(runCtx)
+	app.ServeManagedAlarmContract(runCtx)
 	app.ResolveIdentity(runCtx)
 	client.SetHandlers(app.Handlers())
 

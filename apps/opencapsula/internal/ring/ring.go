@@ -20,7 +20,6 @@ import (
 const ResourceID = "light.ring.main"
 
 const (
-	pixels    = 12
 	frameRate = 33 * time.Millisecond
 	levelRise = 70 * time.Millisecond
 	levelFall = 240 * time.Millisecond
@@ -79,7 +78,6 @@ type View struct {
 	target  float64
 	last    time.Time
 	gen     uint64
-	buf     []capsulad.RGB
 }
 
 // New creates a closed view. Nothing is opened until Show.
@@ -87,7 +85,7 @@ func New(client *capsulad.Client, logger *log.Logger) *View {
 	if logger == nil {
 		logger = log.Default()
 	}
-	return &View{client: client, log: logger, buf: make([]capsulad.RGB, pixels)}
+	return &View{client: client, log: logger}
 }
 
 // Generation changes on every Show, so a delayed release from an error state
@@ -280,11 +278,7 @@ func (v *View) writeFrame(pres *capsulad.Presentation, now time.Time) error {
 		return pres.Effect("system.ring.assistant.error", nil)
 	case StateDisconnected:
 		brightness := 0.18 + 0.42*(0.5+0.5*math.Sin(float64(now.UnixNano())/1e9*1.6))
-		pixel := scale(amber, brightness)
-		for i := range v.buf {
-			v.buf[i] = pixel
-		}
-		return pres.Ring(v.buf)
+		return pres.Effect("system.ring.breathe", map[string]any{"color": scale(amber, brightness)})
 	default:
 		return pres.Blank()
 	}

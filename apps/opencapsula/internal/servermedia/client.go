@@ -45,7 +45,13 @@ func (t *Track) Close() error               { return t.conn.Close() }
 // Open sends the selection only to the operator-configured origin. Redirects
 // are rejected, so credentials are never forwarded to another origin.
 func Open(ctx context.Context, env capsulad.Env, server, token, key, value string) (*Track, error) {
-	return OpenWithDialDeadline(ctx, env, server, token, key, value, time.Time{})
+	return OpenWithCA(ctx, env, server, token, key, value, "", time.Time{})
+}
+
+func OpenWithCA(ctx context.Context, env capsulad.Env, server, token, key, value, caPEM string, deadline time.Time) (*Track, error) {
+	return openWithCA(ctx, env, server, token, key, value, caPEM, deadline, func(ctx context.Context, env capsulad.Env, host string, port uint16, opts capsulad.TCPOptions) (connection, error) {
+		return capsulad.OpenTCP(ctx, env, host, port, opts)
+	})
 }
 
 // OpenWithDialDeadline also bounds the native DNS/TCP/TLS handshake by deadline.
@@ -56,6 +62,10 @@ func OpenWithDialDeadline(ctx context.Context, env capsulad.Env, server, token, 
 	})
 }
 func open(ctx context.Context, env capsulad.Env, server, token, key, value string, deadline time.Time, dial dialer) (*Track, error) {
+	return openWithCA(ctx, env, server, token, key, value, "", deadline, dial)
+}
+
+func openWithCA(ctx context.Context, env capsulad.Env, server, token, key, value, caPEM string, deadline time.Time, dial dialer) (*Track, error) {
 	if key != "url" && key != "q" || value == "" || (key == "q" && len(value) > 300) {
 		return nil, errors.New("invalid media selection")
 	}
@@ -84,7 +94,7 @@ func open(ctx context.Context, env capsulad.Env, server, token, key, value strin
 		dialDeadline = deadline
 	}
 	dialCtx, cancel := context.WithDeadline(ctx, dialDeadline)
-	conn, err := dial(dialCtx, env, u.Hostname(), uint16(port), capsulad.TCPOptions{TLS: u.Scheme == "wss", Roots: "system", ServerName: u.Hostname()})
+	conn, err := dial(dialCtx, env, u.Hostname(), uint16(port), capsulad.TCPOptions{TLS: u.Scheme == "wss", Roots: "system", CAPEM: []byte(caPEM), ServerName: u.Hostname()})
 	cancel()
 	if err != nil {
 		return nil, err
@@ -99,7 +109,12 @@ func open(ctx context.Context, env capsulad.Env, server, token, key, value strin
 		return nil, err
 	}
 	q := url.Values{key: []string{value}}
-	req := "GET /v1/media?" + q.Encode() + " HTTP/1.1\r\nHost: " + u.Host + "\r\nAccept-Encoding: identity\r\nConnection: close\r\n"
+	path := ""
+	if streamPath := strings.TrimRight(u.EscapedPath(), "/"); strings.HasSuffix(streamPath, "/v1/stream") {
+		path = strings.TrimSuffix(streamPath, "/v1/stream")
+	}
+	path += "/v1/media"
+	req := "GET " + path + "?" + q.Encode() + " HTTP/1.1\r\nHost: " + u.Host + "\r\nAccept-Encoding: identity\r\nConnection: close\r\n"
 	if token != "" {
 		req += "Authorization: Bearer " + token + "\r\n"
 	}
@@ -142,10 +157,21 @@ func open(ctx context.Context, env capsulad.Env, server, token, key, value strin
 			return nil, errors.New("invalid media header")
 		}
 		name = strings.ToLower(strings.TrimSpace(name))
-		if _, exists := headers[name]; exists {
-			return nil, errors.New("duplicate media header")
+		val = strings.TrimSpace(val)
+		if previous, exists := headers[name]; exists {
+			switch name {
+			case "content-length":
+				if previous != val {
+					return nil, errors.New("conflicting media content length")
+				}
+			case "transfer-encoding", "content-encoding", "x-media-format", "x-media-title", "x-media-duration":
+				return nil, errors.New("duplicate media header")
+			default:
+				headers[name] = previous + ", " + val
+			}
+		} else {
+			headers[name] = val
 		}
-		headers[name] = strings.TrimSpace(val)
 	}
 	if f := headers["x-media-format"]; f != "" && f != "s16le;rate=48000;channels=1" {
 		return nil, errors.New("unsupported media format")

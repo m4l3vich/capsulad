@@ -104,6 +104,12 @@ func TestApplyClearsUnsetMaskedValue(t *testing.T) {
 	if cfg.Token != "" || cfg.DeviceID != "" {
 		t.Fatalf("config = %+v", cfg)
 	}
+	cfg, rejected = Apply(current, &capsulad.SettingsChanged{Values: []capsulad.SettingValue{
+		value(KeyDeviceID, `"kitchen"`),
+	}})
+	if len(rejected) != 0 || cfg.Token != "" {
+		t.Fatalf("omitted masked token not cleared: %+v %v", cfg, rejected)
+	}
 }
 
 func TestParseEndpoint(t *testing.T) {

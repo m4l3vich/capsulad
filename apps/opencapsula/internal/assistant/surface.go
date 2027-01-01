@@ -141,6 +141,7 @@ type surfaceOutput struct {
 	preset                            string
 	args                              map[string]any
 	cells                             []uint16
+	colon                             bool
 	clock                             *time.Location
 	started                           bool                   // guarded by surfaceOutputs.mu
 	presentation                      *capsulad.Presentation // guarded by surfaceOutputs.mu
@@ -259,9 +260,6 @@ func (s *session) showSurfaces() {
 }
 
 func (s *session) openSurface(o *surfaceOutput) error {
-	if s.a.alarms.active() {
-		return fmt.Errorf("an alert is active")
-	}
 	pres, err := s.a.client.OpenCapturePresentation(o.ctx, o.resource)
 	if err != nil {
 		return err
@@ -269,10 +267,6 @@ func (s *session) openSurface(o *surfaceOutput) error {
 	if err = o.frame(pres, time.Now()); err != nil {
 		_ = pres.Close()
 		return err
-	}
-	if s.a.alarms.active() {
-		_ = pres.Close()
-		return fmt.Errorf("an alert is active")
 	}
 	cap, err := s.a.client.OpenQuietCapture(o.ctx, o.resource, pres.ID())
 	if err != nil {
@@ -285,7 +279,7 @@ func (s *session) openSurface(o *surfaceOutput) error {
 		return err
 	}
 	s.surfaces.mu.Lock()
-	publish := o.ctx.Err() == nil && !s.a.alarms.active()
+	publish := o.ctx.Err() == nil
 	if publish {
 		o.presentation = pres
 	}
@@ -366,7 +360,7 @@ func (o *surfaceOutput) frame(p interface {
 		h, m := now.Hour(), now.Minute()
 		return p.Segment([]uint16{digits[h/10], digits[h%10], digits[m/10], digits[m%10]}, true)
 	case o.cells != nil:
-		return p.Segment(o.cells, false)
+		return p.Segment(o.cells, o.colon)
 	case o.preset == "":
 		return p.Blank()
 	case o.resource == displayResource:
@@ -379,25 +373,43 @@ func (o *surfaceOutput) frame(p interface {
 var digits = [...]uint16{63, 6, 91, 79, 102, 109, 125, 7, 127, 111}
 
 func surfaceText(text string) ([]uint16, error) {
-	if len(text) == 0 || len(text) > 4 {
+	if len(text) == 0 {
 		return nil, fmt.Errorf("text requires 1..4 segment characters")
 	}
-	glyph := map[byte]uint16{' ': 0, '-': 64, '_': 8, 'A': 119, 'B': 124, 'C': 57, 'D': 94, 'E': 121, 'F': 113, 'G': 61, 'H': 118, 'I': 6, 'J': 30, 'L': 56, 'N': 84, 'O': 63, 'P': 115, 'Q': 103, 'R': 80, 'S': 109, 'T': 120, 'U': 62, 'Y': 110}
-	cells := make([]uint16, len(text))
+	glyph := map[byte]uint16{' ': 0, '-': 64, '_': 8, 'A': 119, 'B': 124, 'C': 57, 'D': 94, 'E': 121, 'F': 113, 'G': 61, 'H': 118, 'I': 6, 'J': 30, 'K': 118, 'L': 56, 'M': 55, 'N': 84, 'O': 63, 'P': 115, 'Q': 103, 'R': 80, 'S': 109, 'T': 120, 'U': 62, 'V': 62, 'W': 62, 'X': 118, 'Y': 110, 'Z': 91}
+	text = strings.ReplaceAll(text, "°", "@")
+	glyph['@'] = 99
+	cells := make([]uint16, 0, len(text))
 	for i := 0; i < len(text); i++ {
 		c := text[i]
+		if c == '.' {
+			if len(cells) == 0 {
+				return nil, fmt.Errorf("decimal point requires a preceding character")
+			}
+			cells[len(cells)-1] |= 128
+			continue
+		}
+		if c == ':' {
+			if len(cells) != 2 || strings.Count(text, ":") != 1 {
+				return nil, fmt.Errorf("colon must appear between the second and third characters")
+			}
+			continue
+		}
 		if c >= 'a' && c <= 'z' {
 			c -= 'a' - 'A'
 		}
 		if c >= '0' && c <= '9' {
-			cells[i] = digits[c-'0']
+			cells = append(cells, digits[c-'0'])
 			continue
 		}
 		mask, ok := glyph[c]
 		if !ok {
 			return nil, fmt.Errorf("unsupported segment character")
 		}
-		cells[i] = mask
+		cells = append(cells, mask)
+	}
+	if len(cells) == 0 || len(cells) > 4 {
+		return nil, fmt.Errorf("text requires 1..4 segment characters")
 	}
 	return cells, nil
 }
@@ -474,11 +486,11 @@ func ringOutput(o *surfaceOutput, c *protocol.Command) error {
 		return err
 	}
 	gain := float64(o.brightness) / 100
-	if gain == 0 {
+	if _, supplied := c.Args["brightness"]; !supplied {
 		gain = 1
-	}
-	if o.name == "night" && o.brightness == 0 {
-		gain = .2
+		if o.name == "night" {
+			gain = .2
+		}
 	}
 	scale := func(c capsulad.RGB) capsulad.RGB {
 		return capsulad.RGB{R: uint8(math.Round(float64(c.R) * gain)), G: uint8(math.Round(float64(c.G) * gain)), B: uint8(math.Round(float64(c.B) * gain))}
@@ -499,13 +511,13 @@ func ringOutput(o *surfaceOutput, c *protocol.Command) error {
 	case "rainbow":
 		o.args = map[string]any{"color": scale(capsulad.RGB{R: 255}), "color_b": scale(capsulad.RGB{G: 255}), "color_c": scale(capsulad.RGB{B: 255})}
 		return nil
-	case "listening", "thinking", "speaking", "error", "announcing", "disconnected":
-		if o.brightness != 0 {
+	case "listening", "thinking", "speaking", "error", "announcing":
+		if _, supplied := c.Args["brightness"]; supplied {
 			return fmt.Errorf("assistant scene brightness is not adjustable")
 		}
-		if o.name == "disconnected" {
-			o.args = map[string]any{"color": capsulad.RGB{R: 200, G: 120}}
-		}
+		return nil
+	case "disconnected":
+		o.args = map[string]any{"color": scale(capsulad.RGB{R: 200, G: 120})}
 		return nil
 	}
 	if color != "" {
@@ -652,6 +664,7 @@ func (s *session) surfaceCommand(ctx context.Context, active *turn, c *protocol.
 			if err != nil {
 				return nil, err
 			}
+			o.colon = strings.Contains(o.text, ":")
 		case "clock", "off", "face", "sleep", "wake":
 			o.preset, _ = modePreset(displayModes, o.name)
 		default:
@@ -663,7 +676,7 @@ func (s *session) surfaceCommand(ctx context.Context, active *turn, c *protocol.
 	}
 	digitCount, colon := s.surfaceHardware.digits, s.surfaceHardware.colon
 	if resource == displayResource {
-		if len(o.cells) > digitCount || (o.name == "clock" && (digitCount < 4 || !colon)) {
+		if len(o.cells) > digitCount || (o.colon && !colon) || (o.name == "clock" && (digitCount < 4 || !colon)) {
 			return nil, fmt.Errorf("display format exceeds available segment resources")
 		}
 	}

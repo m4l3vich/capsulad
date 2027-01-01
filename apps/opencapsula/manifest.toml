@@ -5,7 +5,17 @@ description = "First-party OpenCapsule voice-assistant client using framework au
 background = false
 start_on_boot = false
 restart_on_failure = true
-provides = ["voice_assistant"]
+provides = ["voice_assistant", "media_player"]
+
+[[interfaces]]
+service = "capsulad.contracts.media.v1.MediaPlayerService"
+version = "v1"
+descriptor = "proto/contracts.protoset"
+
+[[interfaces]]
+service = "capsulad.contracts.clock.v1.ManagedAlarmPlayer"
+version = "v1"
+descriptor = "proto/contracts.protoset"
 
 [entrypoint]
 runtime = "native"
@@ -25,12 +35,31 @@ id = "dismiss"
 label = "Dismiss alarm or current turn"
 description = "Silences a ringing OpenCapsule alarm or aborts the current turn, returning control to the previous presentation without restarting the app."
 
+[[actions]]
+id = "test_connection"
+label = "Test connection"
+description = "Connect to the configured server and report whether it accepts the device."
+
+[[settings]]
+key = "connection_status"
+label = "Connection status"
+description = "Most recent connection state."
+type = "text"
+default = "reconnecting"
+
 [[settings]]
 key = "server_url"
 label = "OpenCapsule server URL"
 description = "Streaming endpoint of the OpenCapsule server, for example ws://192.168.1.10:8080/v1/stream or wss://voice.example.test/v1/stream. The path is required; query strings and credentials are rejected."
 type = "text"
 default = "ws://127.0.0.1:8080/v1/stream"
+
+[[settings]]
+key = "ca_pem"
+label = "Custom TLS CA"
+description = "Optional PEM-encoded CA certificates added to the system trust store for the server."
+type = "text"
+default = ""
 
 [[settings]]
 key = "token"
@@ -92,6 +121,6 @@ max = 60000
 [[settings]]
 key = "earcons"
 label = "Earcons"
-description = "Play short generated tones when listening starts and when a turn fails. The tones are synthesized in memory; the package ships no audio files."
+description = "Legacy preference retained for existing installations; the daemon supplies standard listening and error cues."
 type = "boolean"
 default = true
