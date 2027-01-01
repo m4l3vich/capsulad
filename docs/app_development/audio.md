@@ -132,6 +132,33 @@ The framework keeps a rolling **1 second** of capture history.
   `discontinuity`/`dropped_frames_before` on the next chunk; the daemon does not pretend the
   whole history was delivered.
 
+### Go speech endpointer
+
+`capsulad/sdk/speech` provides a zero-value `Endpointer` for mono `PCM_S16LE`.
+Pass the actual sample rate to `Observe(pcm, rate, feed)`; use a stable rate above
+6800 Hz so the 3400 Hz speech-band cutoff is below Nyquist. It analyzes fixed
+20 ms frames, independent of chunk boundaries. It does not resample or downmix.
+Pass complete 16-bit samples.
+
+Use `speech.FeedCalibrate` for the oldest pre-roll, at least 420 ms before the
+activation timestamp, `speech.FeedWarm` for the remaining pre-activation audio
+(including the wakeword), and `speech.FeedLive` for audio at or after activation
+or when timestamps are unavailable. Calibration learns a low-percentile room
+floor; warm samples update filter state without learning or detecting speech.
+Call `Gap()` before feeding a chunk marked discontinuous or reporting dropped
+frames. It clears filter and partial-frame state without counting missing audio
+as silence, while preserving the learned floor and any confirmed utterance.
+`Reset()` also clears the current hypothesis but retains the floor and pending
+calibration; use a new zero-value endpointer for a new turn.
+
+`Observe` returns `Events` with `Started`, `Ended`, and `Rejected` flags.
+`Started` is a hypothesis, not proof of speech; `ConfirmedSpeech()` reports
+confirmation while active, and `Ended` signals a confirmed utterance after a
+700 ms level drop. `Active()` includes unconfirmed hypotheses. A steady tone
+can be indistinguishable from a sustained vowel. Apply independent no-speech and
+maximum-duration limits, and for hold-to-talk use the input release rather than
+automatic end-of-speech.
+
 ### Buffering and backpressure
 
 - Each capture has a bounded event queue (64 entries, enough for the 1-second pre-roll plus
