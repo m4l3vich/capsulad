@@ -288,7 +288,11 @@ func setupAndExec(spec execSpec) error {
 
 	// In mountns mode the helper is host root and must drop to the app UID.
 	if !spec.UserNamespace {
-		if err := unix.Setgroups([]int{}); err != nil {
+		// Android paranoid-network kernels gate AF_INET socket creation on the
+		// AID_INET supplemental group (3003); a bare setgroups([]) + setuid drop
+		// leaves sandboxed apps unable to open any outbound socket. Keep the
+		// AID_INET group through the drop; every other group is discarded.
+		if err := unix.Setgroups([]int{aidInetGID}); err != nil {
 			return fmt.Errorf("setgroups: %w", err)
 		}
 		if err := unix.Setgid(spec.GID); err != nil {
@@ -333,6 +337,11 @@ func touch(path string) error {
 	}
 	return f.Close()
 }
+
+// aidInetGID is Android's AID_INET (3003). Android paranoid-network kernels
+// allow AF_INET sockets only for root, CAP_NET_ADMIN holders or processes in
+// this supplemental group; the Capsula Mini stock kernel enforces it.
+const aidInetGID = 3003
 
 // applySeccomp installs a small deny list. It is not a capability policy; it
 // removes operations an unprivileged local app has no reason to perform.

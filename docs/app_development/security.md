@@ -15,7 +15,7 @@ namespaces always runs `mountns` even if `-sandbox uid` was requested. `none` is
 | Mode | Isolation | Typical use |
 |---|---|---|
 | `namespaces` | User + mount namespace, pivoted read-only root, distinct app UID when the daemon is privileged, optional seccomp deny list. | Kernels with unprivileged user namespaces. |
-| `mountns` | Mount namespace and pivoted read-only root, distinct app UID, no user namespace. Requires a privileged daemon. | Stock Capsula Mini kernels. |
+| `mountns` | Mount namespace and pivoted read-only root, distinct app UID, no user namespace. Requires a privileged daemon. The credential drop keeps the `AID_INET` (3003) group so apps can open sockets on Android paranoid-network kernels. | Stock Capsula Mini kernels. |
 | `uid` | Credential drop only; no filesystem isolation. | Fallback when the host has no usable namespace mode. |
 | `none` | The app runs with the daemon's credentials and filesystem view. | Explicit `-sandbox none` or a kernel with no usable namespaces. |
 
@@ -200,7 +200,10 @@ The AirPlay receiver's incoming network surface is daemon-mediated.
 - In `namespaces`, the app sees UID 0 inside its user namespace; on the host it is the assigned
   UID when the daemon is privileged.
 - In `mountns`, the helper starts as host root, pivots and mounts, then drops to the app UID
-  before `exec`.
+  before `exec`. The drop keeps the Android `AID_INET` supplemental group (3003): stock
+  Capsula Mini kernels gate `AF_INET` socket creation on it (`CONFIG_ANDROID_PARANOID_NETWORK`),
+  and a bare drop would leave every sandboxed app unable to open an outbound socket. No other
+  group survives the drop.
 - The framework knows the app from the supervised process: `AppHello{run_id}` is resolved
   against the daemon's run table and compared with the Unix-socket peer PID (`SO_PEERCRED`). A
   mismatched or unknown run ID is `PERMISSION_DENIED`.
