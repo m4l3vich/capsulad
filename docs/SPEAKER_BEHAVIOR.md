@@ -227,6 +227,9 @@ feedback.
   output writer; capture loss, dismissal, cancellation and terminal completion
   release the presentation to the chosen baseline. This is software behavior,
   not optical parity evidence.
+  OpenCapsula converts supported PCM16 microphone formats to 16 kHz mono.
+  Replies at 16 or 24 kHz mono play directly. Other supported LINEAR16 formats
+  are downmixed and resampled; cancellation discards buffered samples.
   OpenCapsula keeps a touch hold-to-talk turn open through ordinary pauses and
   ends it on the matching release (or its safety limit); release without speech
   produces the error indication. Its volume commands use the live

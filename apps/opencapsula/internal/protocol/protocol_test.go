@@ -126,6 +126,9 @@ func TestAudioFormatValidation(t *testing.T) {
 	for _, format := range []AudioFormat{
 		{Encoding: EncodingLinear16, SampleRateHertz: 16000, Channels: 1},
 		{Encoding: EncodingLinear16, SampleRateHertz: 24000, Channels: 1},
+		{Encoding: EncodingLinear16, SampleRateHertz: 7350, Channels: 1},
+		{Encoding: EncodingLinear16, SampleRateHertz: 48000, Channels: 2},
+		{Encoding: EncodingLinear16, SampleRateHertz: 192000, Channels: 32},
 	} {
 		if err := format.Validate(); err != nil {
 			t.Errorf("%+v: %v", format, err)
@@ -133,8 +136,10 @@ func TestAudioFormatValidation(t *testing.T) {
 	}
 	for _, format := range []AudioFormat{
 		{Encoding: "OPUS", SampleRateHertz: 16000, Channels: 1},
-		{Encoding: EncodingLinear16, SampleRateHertz: 48000, Channels: 1},
-		{Encoding: EncodingLinear16, SampleRateHertz: 16000, Channels: 2},
+		{Encoding: EncodingLinear16, SampleRateHertz: 7349, Channels: 1},
+		{Encoding: EncodingLinear16, SampleRateHertz: 192001, Channels: 1},
+		{Encoding: EncodingLinear16, SampleRateHertz: 16000, Channels: 0},
+		{Encoding: EncodingLinear16, SampleRateHertz: 16000, Channels: 33},
 	} {
 		if err := format.Validate(); err == nil {
 			t.Errorf("accepted %+v", format)

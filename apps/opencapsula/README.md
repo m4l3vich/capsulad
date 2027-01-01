@@ -62,8 +62,10 @@ headers. Both requests use the URL and token snapshot taken for that connection.
   replaces that level feedback. Thinking is a blue chase, speaking is green and
   level-reactive, errors are red and a lost link is amber.
 - The microphone is opened with an explicit 16 kHz mono `PCM_S16LE` preference.
-  The app validates the started format and refuses a capture that is not 16 kHz
-  mono PCM16, because that is what the server protocol accepts.
+  The app validates the started format and adapts other PCM16 rates or channel
+  layouts to 16 kHz mono through the shared streaming resampler. A 16 kHz mono
+  capture is passed through unchanged. Non-PCM16 or out-of-range formats end
+  the turn.
 - The speech-band endpointer keeps up to 1.2 seconds of pre-roll. Confirmed speech sends `turn_start`, then
   the pre-roll, then live PCM. For wakeword and summon turns, sustained silence
   or server `listen_end` sends `turn_end`, unless the server advertises
@@ -72,9 +74,11 @@ headers. Both requests use the URL and token snapshot taken for that connection.
   release ends input instead; a pause does not. No speech on the initial turn
   shows the error indication; a quiet follow-up simply returns to idle.
   A safety limit bounds long holds.
-- Reply audio is played at the `ready` output format, which must be LINEAR16 mono
-  at 16 kHz or 24 kHz. The writer paces chunks at real time and drains the
-  framework playback tail after `turn_complete` before a follow-up.
+- Reply audio from `ready` uses LINEAR16. The already-supported 16 kHz and
+  24 kHz mono formats play at their exact rate; other valid rates or channel
+  layouts are adapted to 16 kHz mono through the shared streaming resampler.
+  The writer paces the adapted output at real time, flushes the resampler tail,
+  and drains the framework playback tail after `turn_complete` before a follow-up.
 - With follow-up enabled, the app listens for another question within
   `follow_up_timeout_ms` without another wake word. No speech, a failed turn, a
   `conversation.end` command or follow-up disabled returns everything to idle.
@@ -246,11 +250,15 @@ every 20 s with a 10 s pong deadline drops a half-open link.
 - The `plugin_tools` bridge is implemented by the app itself. A server-side
   plugin can still call only the actions in `hello.capabilities`; it cannot
   invent app authority or call an administrator method through this app.
-- Reply audio must be LINEAR16 mono at 16 kHz or 24 kHz. Other `ready` output
-  formats are rejected with a clear log line and the link reconnects with
-  backoff. The app does not resample.
-- The microphone must deliver 16 kHz mono PCM16. A backend that reports another
-  format ends the turn instead of sending a stream the server would misread.
+- Reply input must be LINEAR16 at 7350 to 192000 Hz and 1 to 32 channels. The
+  16 kHz and 24 kHz mono formats play unchanged; every other valid format is
+  adapted to 16 kHz mono. A format outside that range is rejected with a clear
+  log line and the link reconnects with backoff.
+- The microphone must deliver PCM16 (or leave the sample format unspecified at
+  capture start) at 7350 to 192000 Hz and 1 to 32 channels. Other formats end
+  the turn instead of sending a stream the server would misread. Resampled
+  capture stays continuous across chunk boundaries, flushes its tail when the
+  utterance ends, and discards buffered samples at a reported gap.
 - If the guarded default-assistant microphone cannot open, the app declines
   the announcement answer rather than reopening an ordinary microphone.
   Bluetooth pairing and discoverability remain administrator-controlled.

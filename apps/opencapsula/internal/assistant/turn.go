@@ -3,7 +3,6 @@ package assistant
 import (
 	"context"
 	"errors"
-	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -425,6 +424,62 @@ func (t *turn) listenOnce(activationID string, noSpeech time.Duration) bool {
 		return captureActive() && t.sendAudio(micCtx, pcm)
 	}
 
+	adapter := newCaptureAdapter()
+	var pending []byte
+	appendPending := func(tail []byte) {
+		if len(tail) > 0 {
+			pending = append(pending, tail...)
+		}
+	}
+	configureFormat := func(format *capsulad.AudioFormat) bool {
+		if format == nil {
+			return true
+		}
+		tail, err := adapter.configure(*format)
+		if err != nil {
+			t.fail("%v", err)
+			return false
+		}
+		appendPending(tail)
+		return true
+	}
+	adaptChunk := func(pcm []byte, discontinuity bool) []byte {
+		if discontinuity {
+			adapter.reset()
+			pending = pending[:0]
+		}
+		out := adapter.process(pcm)
+		if len(pending) == 0 {
+			return out
+		}
+		if len(out) == 0 {
+			out, pending = pending, nil
+			return out
+		}
+		joined := make([]byte, 0, len(pending)+len(out))
+		joined = append(joined, pending...)
+		joined = append(joined, out...)
+		pending = nil
+		return joined
+	}
+	flushCapture := func() bool {
+		tail := adapter.flush()
+		if len(pending) > 0 {
+			if len(tail) == 0 {
+				tail, pending = pending, nil
+			} else {
+				joined := make([]byte, 0, len(pending)+len(tail))
+				joined = append(joined, pending...)
+				joined = append(joined, tail...)
+				tail, pending = joined, nil
+			}
+		}
+		if len(tail) == 0 {
+			return true
+		}
+		return sendCaptured(tail)
+	}
+
 	var endpointer speech.Endpointer
 	preRoll := preRollMS
 	if t.replyTo != "" {
@@ -453,6 +508,9 @@ func (t *turn) listenOnce(activationID string, noSpeech time.Duration) bool {
 			return false
 		}
 		if !t.hasEnded() {
+			if !flushCapture() {
+				return false
+			}
 			if !t.send(micCtx, protocol.TypeTurnEnd) {
 				return false
 			}
@@ -491,14 +549,19 @@ func (t *turn) listenOnce(activationID string, noSpeech time.Duration) bool {
 						t.fail("microphone notice %s: %s", chunk.Notice.Code, chunk.Notice.Detail)
 						return false
 					}
-					if chunk.Format != nil {
-						if err := validateInputFormat(*chunk.Format); err != nil {
-							t.fail("%v", err)
+					if !configureFormat(chunk.Format) {
+						return false
+					}
+					if chunk.Chunk != nil {
+						pcm := adaptChunk(chunk.Chunk.PCM, chunk.Chunk.Discontinuity)
+						if len(pcm) > 0 && !sendCaptured(pcm) {
 							return false
 						}
-					}
-					if chunk.Chunk != nil && !sendCaptured(chunk.Chunk.PCM) {
-						return false
+					} else if len(pending) > 0 {
+						if !sendCaptured(pending) {
+							return false
+						}
+						pending = nil
 					}
 				default:
 					return finishHeld()
@@ -519,7 +582,7 @@ func (t *turn) listenOnce(activationID string, noSpeech time.Duration) bool {
 				}
 				if t.hasStarted() {
 					if !t.hasEnded() {
-						if !t.send(micCtx, protocol.TypeTurnEnd) {
+						if !flushCapture() || !t.send(micCtx, protocol.TypeTurnEnd) {
 							return false
 						}
 						t.markEnded()
@@ -555,11 +618,8 @@ func (t *turn) listenOnce(activationID string, noSpeech time.Duration) bool {
 				}
 				return false
 			}
-			if chunk.Format != nil {
-				if err := validateInputFormat(*chunk.Format); err != nil {
-					t.fail("%v", err)
-					return false
-				}
+			if !configureFormat(chunk.Format) {
+				return false
 			}
 			if chunk.Notice != nil {
 				switch chunk.Notice.Code {
@@ -580,8 +640,8 @@ func (t *turn) listenOnce(activationID string, noSpeech time.Duration) bool {
 			if chunk.Chunk == nil {
 				continue
 			}
-			pcm := chunk.Chunk.PCM
-			if chunk.Chunk.Discontinuity {
+			discontinuity := chunk.Chunk.Discontinuity
+			if discontinuity {
 				if time.Since(lastGap) > 500*time.Millisecond {
 					lastGap = time.Now()
 					t.session.log.Printf("opencapsula: microphone gap dropped=%d",
@@ -592,7 +652,10 @@ func (t *turn) listenOnce(activationID string, noSpeech time.Duration) bool {
 					pre.reset()
 				}
 			}
-			t.session.a.ring.Observe(pcmLevel(pcm))
+			pcm := adaptChunk(chunk.Chunk.PCM, discontinuity)
+			if len(pcm) > 0 {
+				t.session.a.ring.Observe(pcmLevel(pcm))
+			}
 			feed := speech.FeedLive
 			if t.activation != nil && t.activation.activation.MonotonicTimeNS != 0 &&
 				chunk.Chunk.MonotonicTimeNS != 0 &&
@@ -612,30 +675,35 @@ func (t *turn) listenOnce(activationID string, noSpeech time.Duration) bool {
 				pre.limit = 0
 			}
 			if feed != speech.FeedLive && release == nil {
-				pre.add(pcm)
+				if len(pcm) > 0 {
+					pre.add(pcm)
+				}
 				continue
 			}
 			if release != nil {
-				if !sendCaptured(pcm) {
+				if len(pcm) > 0 && !sendCaptured(pcm) {
 					return false
 				}
 			} else if !t.hasStarted() {
 				if endpointer.ConfirmedSpeech() || events.Ended {
-					if !captureActive() || !t.startServerTurn(micCtx) || !pre.flush(t) || !sendCaptured(pcm) {
+					if !captureActive() || !t.startServerTurn(micCtx) || !pre.flush(t) {
+						return false
+					}
+					if len(pcm) > 0 && !sendCaptured(pcm) {
 						return false
 					}
 					speechDeadline = nil
 					utteranceDeadline = time.After(20 * time.Second)
-				} else {
+				} else if len(pcm) > 0 {
 					pre.add(pcm)
 				}
 			} else {
-				if !sendCaptured(pcm) {
+				if len(pcm) > 0 && !sendCaptured(pcm) {
 					return false
 				}
 			}
 			if t.hasStarted() && release == nil && !t.ready.ServerVAD && events.Ended {
-				if !captureActive() || !t.send(micCtx, protocol.TypeTurnEnd) {
+				if !captureActive() || !flushCapture() || !t.send(micCtx, protocol.TypeTurnEnd) {
 					return false
 				}
 				t.markEnded()
@@ -960,20 +1028,6 @@ func (t *turn) markCompleted() {
 	}
 	t.completed = true
 	t.mu.Unlock()
-}
-
-func validateInputFormat(format capsulad.AudioFormat) error {
-	if format.SampleFormat != capsulad.SampleFormatUnspecified &&
-		format.SampleFormat != capsulad.SampleFormatPCM16LE {
-		return fmt.Errorf("microphone format %s is not PCM16; OpenCapsule sends LINEAR16", format.SampleFormat)
-	}
-	if format.SampleRateHz != 0 && format.SampleRateHz != inputRate {
-		return fmt.Errorf("microphone format is %d Hz; OpenCapsule sends %d Hz", format.SampleRateHz, inputRate)
-	}
-	if format.Channels != 0 && format.Channels != inputChannels {
-		return fmt.Errorf("microphone format has %d channels; OpenCapsule sends mono", format.Channels)
-	}
-	return nil
 }
 
 // preroll keeps a bounded tail of pre-onset audio. Frames are not copied: the
