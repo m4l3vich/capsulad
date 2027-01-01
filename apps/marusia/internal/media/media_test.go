@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"capsulad/sdk/codec"
 	"capsulad/sdk/opus"
 )
 
@@ -247,8 +248,8 @@ func TestStreamingAAC(t *testing.T) {
 		t.Fatal(err)
 	}
 	var output []byte
-	err = decodeAAC(bytes.NewReader(data), func(p []byte) error { output = append(output, p...); return nil })
-	if err != nil && strings.Contains(err.Error(), "requires runtime libavcodec") {
+	err = codec.DecodeAAC(bytes.NewReader(data), codecResampler, func(p []byte) error { output = append(output, p...); return nil })
+	if errors.Is(err, codec.ErrAACUnavailable) {
 		t.Skip(err)
 	}
 	if err != nil || len(output) == 0 {
@@ -283,7 +284,7 @@ func TestHLSStreamsAACWithoutLeakingAuth(t *testing.T) {
 		output = append(output, p...)
 		return nil
 	})
-	if err != nil && strings.Contains(err.Error(), "requires runtime libavcodec") {
+	if errors.Is(err, codec.ErrAACUnavailable) {
 		t.Skip(err)
 	}
 	if err != nil || len(output) == 0 || transport.segmentAuth != "" {
@@ -306,7 +307,7 @@ func TestPreloadReusedForPlayback(t *testing.T) {
 		output = append(output, p...)
 		return nil
 	})
-	if err != nil && strings.Contains(err.Error(), "requires runtime libavcodec") {
+	if errors.Is(err, codec.ErrAACUnavailable) {
 		t.Skip(err)
 	}
 	if err != nil || len(output) == 0 || transport.calls != 1 {
@@ -343,8 +344,8 @@ func TestMPEGTSStreamAAC(t *testing.T) {
 		pes = pes[n:]
 	}
 	var pcm []byte
-	err = decodeAAC(&tsAACReader{src: bytes.NewReader(stream)}, func(p []byte) error { pcm = append(pcm, p...); return nil })
-	if err != nil && strings.Contains(err.Error(), "requires runtime libavcodec") {
+	err = codec.DecodeAAC(&tsAACReader{src: bytes.NewReader(stream)}, codecResampler, func(p []byte) error { pcm = append(pcm, p...); return nil })
+	if errors.Is(err, codec.ErrAACUnavailable) {
 		t.Skip(err)
 	}
 	if err != nil || len(pcm) == 0 {
@@ -378,7 +379,7 @@ MQyxaKEWFCSEoSWXX7nGT1KFIWChIiSA/a0=`
 	reader := &countingReader{r: bytes.NewReader(data), max: 64}
 	var streamed []byte
 	firstRead := -1
-	err = streamFLAC(reader, func(p []byte) error {
+	err = codec.StreamFLAC(reader, MaxBody, codecResampler, func(p []byte) error {
 		if firstRead < 0 {
 			firstRead = reader.n
 		}
@@ -388,7 +389,7 @@ MQyxaKEWFCSEoSWXX7nGT1KFIWChIiSA/a0=`
 	if err != nil || len(streamed) != 2560 {
 		t.Fatalf("streamed FLAC output %d bytes: %v", len(streamed), err)
 	}
-	if flacAvailable && (firstRead < 0 || firstRead >= len(data)) {
+	if codec.FLACStreamingAvailable() && (firstRead < 0 || firstRead >= len(data)) {
 		t.Fatalf("FLAC first output after %d/%d encoded bytes", firstRead, len(data))
 	}
 }

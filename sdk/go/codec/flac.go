@@ -1,4 +1,4 @@
-package media
+package codec
 
 /*
 #cgo linux LDFLAGS: -ldl
@@ -50,6 +50,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"math"
 	"runtime/cgo"
 	"sync"
 	"unsafe"
@@ -94,17 +95,24 @@ func goFLACRead(handle C.uintptr_t, data *C.uchar, count *C.size_t) C.int {
 	return 2
 }
 
-func streamFLAC(src io.Reader, emit func([]byte) error) error {
+func FLACStreamingAvailable() bool {
 	flacLoad.Do(func() { flacAvailable = C.cap_flac_load() == 0 })
-	if !flacAvailable {
-		data, err := io.ReadAll(io.LimitReader(src, MaxBody+1))
+	return flacAvailable
+}
+
+func StreamFLAC(src io.Reader, maxBody int64, newResampler ResamplerFactory, emit func([]byte) error) error {
+	if src == nil || maxBody <= 0 || maxBody == math.MaxInt64 || newResampler == nil || emit == nil {
+		return errors.New("codec: invalid FLAC arguments")
+	}
+	if !FLACStreamingAvailable() {
+		data, err := io.ReadAll(io.LimitReader(src, maxBody+1))
 		if err != nil {
 			return err
 		}
-		if len(data) > MaxBody {
+		if int64(len(data)) > maxBody {
 			return errors.New("media: FLAC body exceeds limit without libFLAC")
 		}
-		pcm, err := decodeFLAC(data)
+		pcm, err := DecodeFLAC(data, newResampler)
 		if err != nil {
 			return err
 		}
@@ -121,7 +129,7 @@ func streamFLAC(src io.Reader, emit func([]byte) error) error {
 		return errors.New("media: FLAC decoder unavailable")
 	}
 	defer C.cap_flac_close(stream)
-	var resampler *MonoResampler
+	var resampler Resampler
 	for {
 		state := int(C.cap_flac_next(stream))
 		if input.err != nil {
@@ -144,7 +152,7 @@ func streamFLAC(src io.Reader, emit func([]byte) error) error {
 		}
 		if resampler == nil {
 			var err error
-			resampler, err = NewMonoResampler(int(stream.rate), 1)
+			resampler, err = newResampler(int(stream.rate), 1)
 			if err != nil {
 				return err
 			}

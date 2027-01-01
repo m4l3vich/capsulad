@@ -1,4 +1,4 @@
-package media
+package codec
 
 /*
 #cgo linux LDFLAGS: -ldl
@@ -41,7 +41,10 @@ import (
 var sndLoad sync.Once
 var sndUnavailable bool
 
-func decodeFLAC(data []byte) ([]byte, error) {
+func DecodeFLAC(data []byte, newResampler ResamplerFactory) ([]byte, error) {
+	if newResampler == nil {
+		return nil, errors.New("codec: invalid FLAC arguments")
+	}
 	sndLoad.Do(func() { sndUnavailable = C.load_sndfile() != 0 })
 	if sndUnavailable {
 		return nil, errors.New("media: FLAC requires runtime libsndfile")
@@ -67,7 +70,7 @@ func decodeFLAC(data []byte) ([]byte, error) {
 	if info.channels < 1 || info.channels > 32 || info.samplerate < 8000 || info.samplerate > 192000 || info.frames < 0 || int64(info.frames) > int64(128<<20)/(int64(info.channels)*2) {
 		return nil, errors.New("media: invalid FLAC format or duration")
 	}
-	r, err := NewMonoResampler(int(info.samplerate), int(info.channels))
+	r, err := newResampler(int(info.samplerate), int(info.channels))
 	if err != nil {
 		return nil, err
 	}

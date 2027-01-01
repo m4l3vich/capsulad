@@ -15,6 +15,7 @@ import (
 
 	"capsulad/apps/marusia/internal/redact"
 	"capsulad/sdk/capsulad"
+	"capsulad/sdk/codec"
 	mp3 "github.com/hajimehoshi/go-mp3"
 )
 
@@ -335,7 +336,7 @@ func (f *Fetch) decodeStream(ctx context.Context, s *mediaStream, auth string, e
 		return streamWAV(br, emit)
 	}
 	if string(prefix) == "fLaC" {
-		return streamFLAC(br, emit)
+		return codec.StreamFLAC(br, MaxBody, codecResampler, emit)
 	}
 	if ct == "audio/l16" {
 		rate := intParam(params["rate"], 8000)
@@ -381,10 +382,10 @@ func (f *Fetch) decodeStream(ctx context.Context, s *mediaStream, auth string, e
 		}
 	}
 	if len(prefix) >= 1 && prefix[0] == 0x47 {
-		return decodeAAC(&tsAACReader{src: br}, emit)
+		return codec.DecodeAAC(&tsAACReader{src: br}, codecResampler, emit)
 	}
 	if len(prefix) >= 2 && prefix[0] == 0xff && prefix[1]&0xf6 == 0xf0 {
-		return decodeAAC(br, emit)
+		return codec.DecodeAAC(br, codecResampler, emit)
 	}
 	if (len(prefix) >= 3 && string(prefix[:3]) == "ID3") || (len(prefix) >= 2 && prefix[0] == 0xff && prefix[1]&0xe0 == 0xe0) || ct == "audio/mpeg" || ct == "audio/mp3" {
 		if len(prefix) >= 3 && string(prefix[:3]) == "ID3" {

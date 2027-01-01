@@ -17,6 +17,7 @@ import (
 
 	"capsulad/apps/marusia/internal/redact"
 	"capsulad/sdk/capsulad"
+	"capsulad/sdk/codec"
 )
 
 const (
@@ -366,7 +367,7 @@ func DecodeToPlayback(data []byte) ([]byte, error) {
 		return decodeOggOpus(data)
 	}
 	if len(data) >= 4 && string(data[:4]) == "fLaC" {
-		return decodeFLAC(data)
+		return codec.DecodeFLAC(data, codecResampler)
 	}
 	pcm, format, err := DecodeWAV(data)
 	if err != nil {

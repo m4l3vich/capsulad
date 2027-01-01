@@ -147,6 +147,31 @@ Bring-up instruments:
 - `cmd/ledmap` walks all 30 channels over adb, asks which digit and segment lit, writes
   `ledmap.json` and prints the table; it resumes if interrupted.
 
+## Offline codec-library inventory
+
+Run `python3 tools/inventory_codecs.py /path/to/extracted/rootfs` on the host. It
+scans `lib`, `usr/lib` and `usr/local/lib`, reports matching library names, symlink
+targets, ELF class/machine, SONAME and direct `DT_NEEDED` entries, and Alpine APK
+package versions where the installed database names the file. It does not execute
+firmware or follow library symlinks. The list is limited to the tool's named codec
+families and those directories; no match is not proof that a decoder is unavailable
+elsewhere. Versions in filenames below are library ABI versions, not necessarily
+upstream release numbers.
+
+| Offline evidence | Libraries observed | Limits |
+|---|---|---|
+| Amlogic Mini stock, factory-reset pre-jailbreak dump, `system_b.bin`, UBI rootfs | AArch64 glibc: `libavcodec.so.58.54.100`, `libavformat.so.58.29.100`, `libavutil.so.56.31.100`, `libavfilter.so.7.57.100`, `libavdevice.so.58.8.100`, `libswresample.so.3.5.100`, `libopus.so.0.8.0`, `libFLAC.so.8.3.0`, `libogg.so.0.8.4`, `libsndfile.so.1.0.28` | Offline extracted slot B, not a live-device observation. Slot A extraction failed on missing/corrupt LEB 254, so slot A is not inventoried. |
+| Amlogic Mini Alpine, supplied `alpine3.24.1_rootfs.ubi` | AArch64 musl: `libopus.so.0.11.1` (APK `opus` 1.6.1-r0), `libmpg123.so.0.49.4` (`mpg123-libs` 1.33.5-r0), `libfdk-aac.so.2.0.2` (`fdk-aac` 2.0.2-r4) | No FFmpeg, FLAC, Ogg or Vorbis shared library matched the scan. Installed packages can differ on a deployed system. |
+| Rockchip Mini and Fat stock | Local `vabin/*/voice-agent` ELF `DT_NEEDED` names include `libopus.so.0`, `libFLAC.so.12`, `libavcodec.so.58`, `libavformat.so.58`, `libavutil.so.56`, `libavfilter.so.7`, `libswresample.so.3`. | Binary dependency evidence only: extracted Rockchip rootfs was not located, so actual library files, full versions and availability are unverified. |
+
+Both UBI images were extracted offline with `ubireader_extract_files` into temporary
+directories. Amlogic slot B's `libavcodec.so.58` directly needs `libavutil.so.56`
+and `libopus.so.0`; its `libavformat.so.58` also needs OpenSSL 1.1 libraries.
+Matching SONAMEs across targets are candidates for a version-specific runtime adapter,
+not proof of ABI compatibility, enabled decoders, sandbox visibility, successful loading
+or playback. Musl and glibc binaries are not interchangeable. No firmware or codec
+library was executed and no device was accessed.
+
 ## Audio
 
 `/etc/pulse/device.pa` configures a system PulseAudio instance:

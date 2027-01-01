@@ -248,9 +248,10 @@ Playback (`play_url` and `tts` bodies):
 | Encrypted HLS, fMP4 HLS, MP4 AAC | not supported |
 
 MP3 uses `go-mp3`. Ogg Opus requires runtime `libopus`; AAC ADTS and HLS
-MPEG-TS AAC require runtime `libavcodec`. HLS MP3 is supported. FLAC streams
-through `libFLAC`. Without it, the `libsndfile` fallback buffers up to 10 MiB.
-Library availability on the target images has not been verified.
+MPEG-TS AAC use the shared SDK decoder with `libavcodec` or `libfdk-aac.so.2`.
+HLS MP3 is supported. FLAC streams through `libFLAC`. Without it, the `libsndfile`
+fallback buffers up to 10 MiB. See the [firmware inventory](../../docs/HARDWARE.md#offline-codec-library-inventory)
+for the observed versions and limits of the offline evidence.
 
 Upload:
 

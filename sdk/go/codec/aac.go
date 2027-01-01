@@ -1,4 +1,4 @@
-package media
+package codec
 
 /*
 #cgo linux LDFLAGS: -ldl
@@ -49,33 +49,39 @@ import (
 )
 
 var avLoad sync.Once
+
+// ErrAACUnavailable reports that neither firmware AAC decoder can be loaded.
+var ErrAACUnavailable = errors.New("media: AAC requires runtime libavcodec or libfdk-aac.so.2")
 var avUnavailable bool
 
-func decodeAAC(input io.Reader, emit func([]byte) error) error {
+func DecodeAAC(input io.Reader, newResampler ResamplerFactory, emit func([]byte) error) error {
+	if input == nil || newResampler == nil || emit == nil {
+		return errors.New("codec: invalid AAC arguments")
+	}
 	avLoad.Do(func() { avUnavailable = C.load_avcodec() != 0 })
 	if avUnavailable {
-		return errors.New("media: AAC requires runtime libavcodec")
+		return decodeFDK(input, newResampler, emit)
 	}
 	d := C.aac_open()
 	if d == nil {
-		return errors.New("media: AAC decoder unavailable")
+		return decodeFDK(input, newResampler, emit)
 	}
 	defer C.aac_close(d)
 	rates := [...]int{96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350}
-	var resampler *MonoResampler
+	var resampler Resampler
 	rate, channels := 0, 0
-	header := make([]byte, 7)
+	var frame [8191]byte // 13-bit ADTS frame_length, including header
+	var samples []C.short
+	var raw []byte
 	for {
-		_, err := io.ReadFull(input, header)
+		packet, err := readADTS(input, frame[:])
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
 			return err
 		}
-		if header[0] != 0xff || header[1]&0xf6 != 0xf0 {
-			return errors.New("media: invalid ADTS header")
-		}
+		header := packet[:7]
 		rateIndex := int((header[2] >> 2) & 15)
 		ch := int(header[2]&1)<<2 | int(header[3]>>6)
 		if ch == 7 {
@@ -87,21 +93,12 @@ func decodeAAC(input io.Reader, emit func([]byte) error) error {
 		hz := rates[rateIndex]
 		if resampler == nil {
 			rate, channels = hz, ch
-			resampler, err = NewMonoResampler(rate, channels)
+			resampler, err = newResampler(rate, channels)
 			if err != nil {
 				return err
 			}
 		} else if hz != rate || ch != channels {
 			return errors.New("media: AAC format changed")
-		}
-		size := int(header[3]&3)<<11 | int(header[4])<<3 | int(header[5]>>5)
-		if size < 7 || size > 8191 {
-			return errors.New("media: invalid ADTS frame length")
-		}
-		packet := make([]byte, size)
-		copy(packet, header)
-		if _, err = io.ReadFull(input, packet[7:]); err != nil {
-			return err
 		}
 		if C.aac_send(d, (*C.uint8_t)(unsafe.Pointer(&packet[0])), C.int(len(packet))) < 0 {
 			return errors.New("media: AAC packet decode failed")
@@ -118,11 +115,16 @@ func decodeAAC(input io.Reader, emit func([]byte) error) error {
 			if n < 1 || n > 8192 {
 				return errors.New("media: invalid AAC sample count")
 			}
-			samples := make([]C.short, n*channels)
+			count := n * channels
+			if cap(samples) < count {
+				samples = make([]C.short, count)
+				raw = make([]byte, count*2)
+			}
+			samples = samples[:count]
+			raw = raw[:count*2]
 			if C.aac_copy(d, &samples[0], C.int(channels)) < 0 {
 				return errors.New("media: unsupported AAC sample format")
 			}
-			raw := make([]byte, len(samples)*2)
 			for i, v := range samples {
 				binary.LittleEndian.PutUint16(raw[i*2:], uint16(v))
 			}

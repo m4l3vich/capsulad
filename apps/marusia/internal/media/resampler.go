@@ -1,6 +1,7 @@
 package media
 
 import (
+	"capsulad/sdk/codec"
 	"encoding/binary"
 	"errors"
 	"math"
@@ -106,4 +107,8 @@ func (r *MonoResampler) Flush() []byte {
 	}
 	r.Reset()
 	return out
+}
+
+func codecResampler(rate, channels int) (codec.Resampler, error) {
+	return NewMonoResampler(rate, channels)
 }

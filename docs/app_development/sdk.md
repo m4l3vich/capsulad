@@ -17,6 +17,25 @@ pre-release) and is frozen within that major version. The stream, UDP, listener 
 points are part of the ABI 1.0 table; a binding built against an earlier revision keeps working
 with its shorter table.
 
+## Optional Go firmware decoders
+
+`capsulad/sdk/codec` provides `DecodeAAC` for ADTS AAC, `StreamFLAC` for
+streaming FLAC and `DecodeFLAC` for bounded in-memory FLAC. Supply a
+`ResamplerFactory` that converts interleaved signed 16-bit little-endian PCM
+at the supplied rate and channel count into the playback format, and an emit
+callback for streamed output. Callback and reader errors terminate decoding.
+`StreamFLAC` takes a maximum encoded body size used by its buffered fallback;
+the streaming libFLAC path does not impose that limit. Callers must bound their
+own input and output and cancel their reader as appropriate.
+
+AAC uses `libavcodec` or, when that decoder cannot open, `libfdk-aac.so.2`
+as shipped on Mini Alpine. FLAC uses `libFLAC` or `libsndfile`. All load at runtime;
+missing libraries fail only the affected format. `FLACStreamingAvailable` reports
+whether libFLAC loaded; otherwise FLAC uses bounded libsndfile buffering. The
+decoder package opens no network connections: obtain bytes through the shared SDK transport.
+These APIs do not demux MP4 or fMP4, and library availability and compatibility
+on each firmware image still require device verification.
+
 ## The native SDK model
 
 ### One library, dynamically loaded
