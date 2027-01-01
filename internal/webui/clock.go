@@ -75,7 +75,7 @@ func clockView(state *clockv1.ClockState) *webv1.ClockView {
 			AlarmId: a.GetAlarmId(), Label: label, Schedule: a.GetSchedule(),
 			Enabled: a.GetEnabled(), Timezone: a.GetTimezone(), EffectiveTimezone: a.GetEffectiveTimezone(),
 			NextTriggerUnixMs: int64(a.GetNextTriggerUnixMs()), NextTriggerRfc3339: a.GetNextTriggerRfc3339(),
-			LastTriggeredUnixMs: int64(a.GetLastTriggeredUnixMs()),
+			LastTriggeredUnixMs: int64(a.GetLastTriggeredUnixMs()), OwnerAppId: a.GetOwnerAppId(),
 		})
 	}
 	for _, a := range state.GetActiveAlerts() {

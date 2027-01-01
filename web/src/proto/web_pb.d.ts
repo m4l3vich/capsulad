@@ -140,6 +140,7 @@ export interface AlarmView {
   nextTriggerRfc3339?: string;
   lastTriggeredUnixMs?: number;
   schedule?: string;
+  ownerAppId?: string;
 }
 export declare const AlarmView: {
   readonly type: string;

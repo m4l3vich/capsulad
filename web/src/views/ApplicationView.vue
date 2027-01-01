@@ -743,6 +743,17 @@ function documentationLines(text) {
         </div>
       </details>
 
+      <section v-if="props.appId === 'capsulad.clock' && data.clock?.alarms?.some(a => a.ownerAppId)" class="flex flex-col gap-2">
+        <h3 class="text-sm font-semibold">{{ $t('application.managedAlarms') }}</h3>
+        <p class="text-xs text-base-content/60">{{ $t('application.managedAlarmsHint') }}</p>
+        <div v-for="alarm in data.clock.alarms.filter(a => a.ownerAppId)" :key="alarm.alarmId"
+          class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-base-300 p-2.5">
+          <span class="text-sm font-medium">{{ alarm.label }}</span>
+          <span class="text-xs text-base-content/60">{{ alarm.nextTriggerRfc3339 || $t('application.alarmFired') }}</span>
+          <span class="badge badge-ghost badge-sm">{{ alarm.ownerAppId }}</span>
+        </div>
+      </section>
+
       <!-- Settings: the app's own document when declared, else its schema. -->
       <section v-if="hasSettingsDocument || schemaSettings.length">
         <h3 v-if="!hasSettingsDocument" class="text-sm font-semibold">{{ $t('application.settings') }}</h3>

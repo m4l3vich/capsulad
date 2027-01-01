@@ -508,6 +508,7 @@ message AlarmView {
   int64 last_triggered_unix_ms = 11;
   // The five-field dcron schedule stored in the app's `alarms` setting.
   string schedule = 12;
+  string owner_app_id = 13;
 }
 
 message ActiveAlertView {
