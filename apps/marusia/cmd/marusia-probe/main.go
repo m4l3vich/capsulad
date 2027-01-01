@@ -48,11 +48,11 @@ import (
 	"strings"
 	"time"
 
-	"capsulad/apps/marusia/internal/media"
 	"capsulad/apps/marusia/internal/redact"
 	"capsulad/apps/marusia/internal/vkclient"
 	"capsulad/apps/marusia/internal/vkproto/clientpb"
 	"capsulad/sdk/capsulad"
+	"capsulad/sdk/media"
 )
 
 func env(key, fallback string) string {

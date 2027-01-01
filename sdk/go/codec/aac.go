@@ -88,7 +88,7 @@ func DecodeAAC(input io.Reader, newResampler ResamplerFactory, emit func([]byte)
 			ch = 8
 		}
 		if rateIndex >= len(rates) || ch < 1 || ch > 8 {
-			return errors.New("media: unsupported AAC format")
+			return unsupported("unsupported AAC format")
 		}
 		hz := rates[rateIndex]
 		if resampler == nil {
@@ -98,10 +98,10 @@ func DecodeAAC(input io.Reader, newResampler ResamplerFactory, emit func([]byte)
 				return err
 			}
 		} else if hz != rate || ch != channels {
-			return errors.New("media: AAC format changed")
+			return unsupported("AAC format changed")
 		}
 		if C.aac_send(d, (*C.uint8_t)(unsafe.Pointer(&packet[0])), C.int(len(packet))) < 0 {
-			return errors.New("media: AAC packet decode failed")
+			return unsupported("AAC packet decode failed")
 		}
 		for {
 			rc := int(C.aac_receive(d))
@@ -109,11 +109,11 @@ func DecodeAAC(input io.Reader, newResampler ResamplerFactory, emit func([]byte)
 				break
 			}
 			if rc < 0 {
-				return errors.New("media: AAC frame decode failed")
+				return unsupported("AAC frame decode failed")
 			}
 			n := int(C.aac_samples(d))
 			if n < 1 || n > 8192 {
-				return errors.New("media: invalid AAC sample count")
+				return unsupported("invalid AAC sample count")
 			}
 			count := n * channels
 			if cap(samples) < count {
@@ -123,7 +123,7 @@ func DecodeAAC(input io.Reader, newResampler ResamplerFactory, emit func([]byte)
 			samples = samples[:count]
 			raw = raw[:count*2]
 			if C.aac_copy(d, &samples[0], C.int(channels)) < 0 {
-				return errors.New("media: unsupported AAC sample format")
+				return unsupported("unsupported AAC sample format")
 			}
 			for i, v := range samples {
 				binary.LittleEndian.PutUint16(raw[i*2:], uint16(v))
@@ -137,7 +137,7 @@ func DecodeAAC(input io.Reader, newResampler ResamplerFactory, emit func([]byte)
 		}
 	}
 	if resampler == nil {
-		return errors.New("media: empty AAC stream")
+		return unsupported("empty AAC stream")
 	}
 	if out := resampler.Flush(); len(out) > 0 {
 		return emit(out)

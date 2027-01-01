@@ -13,7 +13,6 @@ import (
 	"strings"
 	"time"
 
-	"capsulad/apps/marusia/internal/redact"
 	"capsulad/sdk/capsulad"
 	"capsulad/sdk/codec"
 	mp3 "github.com/hajimehoshi/go-mp3"
@@ -36,6 +35,7 @@ type mediaStream struct {
 	contentType string
 	url         *url.URL
 	auth        string
+	length      int64
 }
 
 func (s *mediaStream) Close() error {
@@ -153,41 +153,60 @@ func (f *Fetch) openStream(ctx context.Context, rawURL, auth string) (*mediaStre
 	if err != nil {
 		return nil, errors.New("media: invalid URL")
 	}
+	return f.openStreamParsed(ctx, initial, auth)
+}
+
+func (f *Fetch) dialTimeout(policySet bool) time.Duration {
+	if f.DialTimeout > 0 {
+		return f.DialTimeout
+	}
+	if policySet {
+		return 4 * time.Second
+	}
+	return 20 * time.Second
+}
+
+func (f *Fetch) openStreamParsed(ctx context.Context, initial *url.URL, auth string) (*mediaStream, error) {
 	u := initial
 	for redirects := 0; redirects <= 4; redirects++ {
 		if (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || u.User != nil || strings.ContainsAny(u.Host, "\r\n") || strings.ContainsAny(auth, "\r\n") {
 			return nil, errors.New("media: invalid URL or authorization")
-		}
-		if f.Transport != nil {
-			body, ct, err := f.FetchMedia(ctx, u.String(), auth)
-			if err != nil {
-				return nil, err
-			}
-			return &mediaStream{body: bytes.NewReader(body), contentType: ct, url: u, auth: auth}, nil
-		}
-		port := 80
-		if u.Scheme == "https" {
-			port = 443
-		}
-		if u.Port() != "" {
-			port, err = strconv.Atoi(u.Port())
-			if err != nil || port < 1 || port > 65535 {
-				return nil, errors.New("media: invalid port")
-			}
-		}
-		dialCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-		conn, err := capsulad.OpenTCP(dialCtx, capsulad.FromEnv(), u.Hostname(), uint16(port), capsulad.TCPOptions{TLS: u.Scheme == "https", Roots: "system", ServerName: u.Hostname()})
-		cancel()
-		if err != nil {
-			return nil, fetchError(u.String(), err)
 		}
 		path := u.RequestURI()
 		if path == "" {
 			path = "/"
 		}
 		if strings.ContainsAny(path, "\r\n") {
-			conn.Close()
 			return nil, errors.New("media: invalid path")
+		}
+		if f.Transport != nil {
+			body, ct, length, err := f.fetchMediaTransport(ctx, u, u.String(), auth)
+			if err != nil {
+				return nil, err
+			}
+			return &mediaStream{body: bytes.NewReader(body), contentType: ct, url: u, auth: auth, length: length}, nil
+		}
+		port := 80
+		if u.Scheme == "https" {
+			port = 443
+		}
+		if u.Port() != "" {
+			var err error
+			port, err = strconv.Atoi(u.Port())
+			if err != nil || port < 1 || port > 65535 {
+				return nil, errors.New("media: invalid port")
+			}
+		}
+		opts := defaultTCPOptions(u)
+		policy := f.urlPolicySnapshot()
+		if err := applyURLPolicy(policy, u, &opts); err != nil {
+			return nil, err
+		}
+		dialCtx, cancel := context.WithTimeout(ctx, f.dialTimeout(policy != nil))
+		conn, err := capsulad.OpenTCP(dialCtx, capsulad.FromEnv(), u.Hostname(), uint16(port), opts)
+		cancel()
+		if err != nil {
+			return nil, fetchError(u.String(), err)
 		}
 		req := "GET " + path + " HTTP/1.1\r\nHost: " + u.Host + "\r\nUser-Agent: voice-agent/1\r\nAccept-Encoding: identity\r\nConnection: close\r\n"
 		if auth != "" && sameOrigin(initial, u) {
@@ -272,13 +291,14 @@ func (f *Fetch) openStream(ctx context.Context, rawURL, auth string) (*mediaStre
 		}
 		if status < 200 || status >= 300 {
 			conn.Close()
-			return nil, &HTTPStatusError{URL: redact.URL(u.String()), StatusCode: status}
+			return nil, &HTTPStatusError{URL: redactURL(u.String()), StatusCode: status}
 		}
 		if enc := headers["content-encoding"]; enc != "" && !strings.EqualFold(enc, "identity") {
 			conn.Close()
 			return nil, errors.New("media: unsupported content encoding")
 		}
 		var body io.Reader = br
+		contentLength := probeHeaderLength(headers)
 		if te := headers["transfer-encoding"]; te != "" {
 			if !strings.EqualFold(te, "chunked") || headers["content-length"] != "" {
 				conn.Close()
@@ -292,12 +312,13 @@ func (f *Fetch) openStream(ctx context.Context, rawURL, auth string) (*mediaStre
 				return nil, errors.New("media: invalid content length")
 			}
 			body = &exactStream{r: br, left: n}
+			contentLength = n
 		}
 		effectiveAuth := ""
 		if sameOrigin(initial, u) {
 			effectiveAuth = auth
 		}
-		return &mediaStream{body: body, conn: conn, contentType: headers["content-type"], url: u, auth: effectiveAuth}, nil
+		return &mediaStream{body: body, conn: conn, contentType: headers["content-type"], url: u, auth: effectiveAuth, length: contentLength}, nil
 	}
 	return nil, errors.New("media: too many redirects")
 }
@@ -320,30 +341,52 @@ func (f *Fetch) StreamMedia(ctx context.Context, rawURL, auth string, emit func(
 
 func (f *Fetch) decodeStream(ctx context.Context, s *mediaStream, auth string, emit func([]byte) error) error {
 	br := bufio.NewReaderSize(s.body, 8192)
-	prefix, err := br.Peek(4)
+	prefix, err := br.Peek(12)
 	if err != nil && len(prefix) == 0 {
+		if errors.Is(err, io.EOF) {
+			return unsupportedf("empty media body")
+		}
 		return err
 	}
 	ct, params, _ := mime.ParseMediaType(s.contentType)
-	ct = strings.ToLower(ct)
-	if string(prefix) == "#EXT" || strings.Contains(ct, "mpegurl") {
+	ct = strings.ToLower(strings.TrimSpace(ct))
+	if isHTMLPrefix(prefix) || ct == "text/html" || ct == "application/xhtml+xml" {
+		return unsupportedf("the body is HTML, which this build cannot decode")
+	}
+	if isMP4(prefix) {
+		body, err := readMP4Body(ctx, br)
+		if err != nil {
+			return err
+		}
+		return classifyDecodeError(decodeMP4(ctx, body, codecResampler, emit))
+	}
+	if isWebM(prefix) {
+		return classifyDecodeError(streamWebM(ctx, br, emit))
+	}
+	if strings.HasPrefix(string(prefix), "#EXT") || strings.Contains(ct, "mpegurl") {
+		if _, nested := s.body.(*hlsReader); nested {
+			return unsupportedf("unexpected playlist in HLS audio segment")
+		}
 		return f.streamHLS(ctx, s, br, auth, emit)
 	}
-	if string(prefix) == "OggS" {
-		return streamOggOpus(br, emit)
+	if len(prefix) >= 4 && string(prefix[:4]) == "OggS" {
+		return classifyDecodeError(streamOggOpus(br, emit))
 	}
-	if string(prefix) == "RIFF" || string(prefix) == "RF64" {
+	if len(prefix) >= 4 && (string(prefix[:4]) == "RIFF" || string(prefix[:4]) == "RF64") {
 		return streamWAV(br, emit)
 	}
-	if string(prefix) == "fLaC" {
-		return codec.StreamFLAC(br, MaxBody, codecResampler, emit)
+	if len(prefix) >= 4 && string(prefix[:4]) == "fLaC" {
+		return classifyDecodeError(codec.StreamFLAC(br, MaxBody, codecResampler, emit))
 	}
 	if ct == "audio/l16" {
 		rate := intParam(params["rate"], 8000)
 		channels := intParam(params["channels"], 1)
+		if rate < 8000 || channels < 1 || channels > 2 {
+			return unsupportedf("unsupported audio/l16 layout")
+		}
 		r, e := NewMonoResampler(rate, channels)
 		if e != nil {
-			return e
+			return unsupportedf("unsupported audio/l16 format: %v", e)
 		}
 		buf := make([]byte, 8192)
 		big := !strings.EqualFold(params["endianness"], "little-endian")
@@ -381,11 +424,11 @@ func (f *Fetch) decodeStream(ctx context.Context, s *mediaStream, auth string, e
 			}
 		}
 	}
-	if len(prefix) >= 1 && prefix[0] == 0x47 {
-		return codec.DecodeAAC(&tsAACReader{src: br}, codecResampler, emit)
+	if len(prefix) >= 4 && prefix[0] == 0x47 && prefix[1]&0x80 == 0 && prefix[3]&0x30 != 0 {
+		return classifyDecodeError(codec.DecodeAAC(&tsAACReader{src: br}, codecResampler, emit))
 	}
 	if len(prefix) >= 2 && prefix[0] == 0xff && prefix[1]&0xf6 == 0xf0 {
-		return codec.DecodeAAC(br, codecResampler, emit)
+		return classifyDecodeError(codec.DecodeAAC(br, codecResampler, emit))
 	}
 	if (len(prefix) >= 3 && string(prefix[:3]) == "ID3") || (len(prefix) >= 2 && prefix[0] == 0xff && prefix[1]&0xe0 == 0xe0) || ct == "audio/mpeg" || ct == "audio/mp3" {
 		if len(prefix) >= 3 && string(prefix[:3]) == "ID3" {
@@ -403,11 +446,11 @@ func (f *Fetch) decodeStream(ctx context.Context, s *mediaStream, auth string, e
 		}
 		dec, e := mp3.NewDecoder(br)
 		if e != nil {
-			return fmt.Errorf("media: MP3: %w", e)
+			return fmt.Errorf("%w: MP3: %w", ErrUnsupportedFormat, e)
 		}
 		r, e := NewMonoResampler(dec.SampleRate(), 2)
 		if e != nil {
-			return e
+			return unsupportedf("unsupported MP3 format: %v", e)
 		}
 		buf := make([]byte, 8192)
 		for {
@@ -432,19 +475,7 @@ func (f *Fetch) decodeStream(ctx context.Context, s *mediaStream, auth string, e
 			}
 		}
 	}
-	data, e := io.ReadAll(io.LimitReader(br, MaxBody+1))
-	if e != nil {
-		return e
-	}
-	if len(data) > MaxBody {
-		return errors.New("media: playback body exceeds limit")
-	}
-	pcm, e := DecodeMedia(data, s.contentType)
-	if e != nil {
-		return e
-	}
-	if len(pcm) == 0 {
-		return errors.New("media: no decoded samples")
-	}
-	return emit(pcm)
+	// Unknown radio streams may never reach EOF. Every supported format
+	// has already been dispatched by magic bytes or its declared PCM type.
+	return unsupportedf("unrecognized audio stream")
 }

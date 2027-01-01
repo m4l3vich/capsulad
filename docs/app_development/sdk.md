@@ -19,6 +19,9 @@ with its shorter table.
 
 ## Optional Go firmware decoders
 
+Use `errors.Is(err, codec.ErrUnsupportedFormat)` for rejected decoder inputs.
+The higher-level `media` package also classifies missing libraries as unsupported.
+
 `capsulad/sdk/codec` provides `DecodeAAC` for ADTS AAC, `StreamFLAC` for
 streaming FLAC and `DecodeFLAC` for bounded in-memory FLAC. Supply a
 `ResamplerFactory` that converts interleaved signed 16-bit little-endian PCM
@@ -33,8 +36,73 @@ as shipped on Mini Alpine. FLAC uses `libFLAC` or `libsndfile`. All load at runt
 missing libraries fail only the affected format. `FLACStreamingAvailable` reports
 whether libFLAC loaded; otherwise FLAC uses bounded libsndfile buffering. The
 decoder package opens no network connections: obtain bytes through the shared SDK transport.
-These APIs do not demux MP4 or fMP4, and library availability and compatibility
-on each firmware image still require device verification.
+The `codec` package itself accepts ADTS AAC and FLAC streams; the `media` package
+demuxes MP4/M4A AAC into ADTS frames for `DecodeAAC` and WebM/Matroska Opus
+packets for the shared Opus decoder. Fragmented (`moof`/fMP4), encrypted,
+HE-AAC/SBR, 960-sample AAC and non-AAC/Opus codecs remain unsupported.
+Library availability and compatibility on each firmware image still require
+device verification.
+
+## Go media playback package
+
+`capsulad/sdk/media` is the reusable fetch-and-decode package for media URLs
+(TTS replies, music clips and playlists). It uses the shared SDK transport for
+every request and emits 16 kHz mono s16le PCM:
+
+```go
+fetch := media.NewFetch()
+defer fetch.Close()
+err := fetch.StreamMedia(ctx, mediaURL, authHeader, func(pcm []byte) error {
+    return playback.Write(pcm)
+})
+```
+
+`NewFetch()` returns a `*Fetch` with `MaxBytes` (default `MaxBody`, 10 MiB),
+`DialTimeout` (zero uses 4 s with a URL policy and 20 s otherwise) and an
+optional `Transport` seam for in-process tests. `Fetch` downloads a raw body
+with a size cap; `FetchMedia` also sends the per-request `Authorization` header
+and returns the response `Content-Type`; `Preload` warms playback; and
+`StreamMedia(ctx, url, auth, emit)` decodes and streams PCM to `emit`. Errors
+never include a signed URL query: only scheme, host and path are reported.
+
+`Fetch.ProbeMedia(ctx, url, auth)` returns `(MediaProbe, error)`. Check
+`Seekable` before offering seek on a finite item or playlist. `Duration` is a
+`time.Duration` and may be zero when unknown. Probing uses the playback URL
+policy and authorization rules. It inspects a preload without consuming it,
+or makes a separate request with a four-second deadline, reading up to 16 KiB
+of a direct item or 1 MiB per HLS playlist. A failed probe does not establish
+that playback will fail. A successful probe does not guarantee decoder
+availability or HTTP range support. `StreamMedia` still starts at the beginning.
+
+Decoders cover RIFF/RF64 WAV (PCM 8/16/24/32-bit, float, extensible),
+`audio/l16`, Ogg Opus, MP3, FLAC, ADTS AAC, MPEG-TS AAC, non-fragmented
+MP4/M4A AAC and WebM/Matroska Opus, plus unencrypted HLS playlists (variants
+and segments). MP4/M4A support covers unencrypted AAC-LC/Main/SSR/LTP tracks
+with an `esds` AudioSpecificConfig (AAC object types 1–4, mono through 7.1);
+the demuxer needs absolute sample offsets, so streaming an MP4 body buffers up
+to `MaxBody` (10 MiB) before decoding. WebM/Matroska streaming demuxes Opus
+tracks incrementally with pre-skip, codec delay, discard padding and Xiph,
+fixed-size and EBML block lacing; encrypted or content-encoded tracks,
+non-Opus audio tracks and unsupported EBML structures are rejected.
+`media.ErrUnsupportedFormat` is an `errors.Is` sentinel for content this build
+cannot decode: HTML or markup, fragmented or encrypted MP4/M4A and
+WebM/Matroska, unsupported audio codecs or AAC profiles (for example HE-AAC and
+Vorbis), unknown or unsupported containers, encrypted, fMP4
+(initialization-map) or byte-range HLS, unsupported WAV layouts, empty bodies,
+and decoders missing at runtime. Transport failures, non-2xx HTTP statuses,
+URL policy rejections, context cancellation and emit callback errors are not
+`ErrUnsupportedFormat`.
+
+`fetch.SetURLPolicy(func(*url.URL, *capsulad.TCPOptions) error)` installs an
+opt-in URL validation hook. It runs before every HTTP request, including
+redirect hops, HLS playlists, variants and segments, and requests sent through
+`Transport`. The callback receives a read-only copy of the URL (mutations are
+discarded) and the `capsulad.TCPOptions` that will be used for a native stream
+dial, so it may set `PublicOnly`, `CAPEM`, `Roots` or `ServerName`. A non-nil
+error aborts the request before any connection is made (wrapped so
+`errors.Is(err, policyErr)` matches), and signed query strings are redacted.
+With a policy installed, automatic HTTP redirects are disabled and the stream
+path re-validates every manual redirect hop; passing `nil` clears the policy.
 
 ## The native SDK model
 

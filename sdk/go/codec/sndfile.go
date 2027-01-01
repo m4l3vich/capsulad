@@ -47,10 +47,10 @@ func DecodeFLAC(data []byte, newResampler ResamplerFactory) ([]byte, error) {
 	}
 	sndLoad.Do(func() { sndUnavailable = C.load_sndfile() != 0 })
 	if sndUnavailable {
-		return nil, errors.New("media: FLAC requires runtime libsndfile")
+		return nil, unsupported("FLAC requires runtime libsndfile")
 	}
 	if len(data) == 0 {
-		return nil, errors.New("media: empty FLAC")
+		return nil, unsupported("empty FLAC")
 	}
 	ptr := C.CBytes(data)
 	defer C.free(ptr)
@@ -64,11 +64,11 @@ func DecodeFLAC(data []byte, newResampler ResamplerFactory) ([]byte, error) {
 	var info C.SF_INFO
 	file := C.snd_open(mem, &info)
 	if file == nil {
-		return nil, errors.New("media: invalid FLAC")
+		return nil, unsupported("invalid FLAC")
 	}
 	defer C.snd_close(file)
 	if info.channels < 1 || info.channels > 32 || info.samplerate < 8000 || info.samplerate > 192000 || info.frames < 0 || int64(info.frames) > int64(128<<20)/(int64(info.channels)*2) {
-		return nil, errors.New("media: invalid FLAC format or duration")
+		return nil, unsupported("invalid FLAC format or duration")
 	}
 	r, err := newResampler(int(info.samplerate), int(info.channels))
 	if err != nil {
@@ -80,7 +80,7 @@ func DecodeFLAC(data []byte, newResampler ResamplerFactory) ([]byte, error) {
 	for {
 		n := int(C.snd_read(file, &samples[0], 4096))
 		if n < 0 {
-			return nil, errors.New("media: FLAC decode failed")
+			return nil, unsupported("FLAC decode failed")
 		}
 		if n == 0 {
 			break
@@ -90,7 +90,7 @@ func DecodeFLAC(data []byte, newResampler ResamplerFactory) ([]byte, error) {
 		}
 		out = append(out, r.Process(raw[:n*int(info.channels)*2])...)
 		if len(out) > 128<<20 {
-			return nil, errors.New("media: FLAC output exceeds limit")
+			return nil, unsupported("FLAC output exceeds limit")
 		}
 	}
 	out = append(out, r.Flush()...)

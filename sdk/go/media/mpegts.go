@@ -1,7 +1,6 @@
 package media
 
 import (
-	"errors"
 	"io"
 )
 
@@ -21,7 +20,7 @@ func (r *tsAACReader) Read(out []byte) (int, error) {
 			return 0, err
 		}
 		if packet[0] != 0x47 || packet[1]&0x80 != 0 {
-			return 0, errors.New("media: invalid MPEG-TS packet")
+			return 0, unsupportedf("invalid MPEG-TS packet")
 		}
 		pid := int(packet[1]&31)<<8 | int(packet[2])
 		start := packet[1]&0x40 != 0
@@ -33,7 +32,7 @@ func (r *tsAACReader) Read(out []byte) (int, error) {
 		if mode == 3 {
 			off += 1 + int(packet[4])
 			if off > 188 {
-				return 0, errors.New("media: invalid MPEG-TS adaptation")
+				return 0, unsupportedf("invalid MPEG-TS adaptation")
 			}
 		}
 		if off == 188 {
@@ -44,7 +43,7 @@ func (r *tsAACReader) Read(out []byte) (int, error) {
 			if start {
 				pointer := int(payload[0])
 				if pointer+1 > len(payload) {
-					return 0, errors.New("media: invalid MPEG-TS section")
+					return 0, unsupportedf("invalid MPEG-TS section")
 				}
 				payload = payload[1+pointer:]
 				r.section = nil
@@ -59,7 +58,7 @@ func (r *tsAACReader) Read(out []byte) (int, error) {
 			}
 			length := 3 + (int(r.section[1]&15)<<8 | int(r.section[2]))
 			if length > 4096 {
-				return 0, errors.New("media: MPEG-TS section too large")
+				return 0, unsupportedf("MPEG-TS section too large")
 			}
 			if len(r.section) < length {
 				continue
@@ -100,7 +99,7 @@ func (r *tsAACReader) Read(out []byte) (int, error) {
 				continue
 			}
 			if r.pes[0] != 0 || r.pes[1] != 0 || r.pes[2] != 1 {
-				return 0, errors.New("media: invalid AAC PES")
+				return 0, unsupportedf("invalid AAC PES")
 			}
 			header := 9 + int(r.pes[8])
 			if len(r.pes) < header {

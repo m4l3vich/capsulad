@@ -110,7 +110,7 @@ func StreamFLAC(src io.Reader, maxBody int64, newResampler ResamplerFactory, emi
 			return err
 		}
 		if int64(len(data)) > maxBody {
-			return errors.New("media: FLAC body exceeds limit without libFLAC")
+			return unsupported("FLAC body exceeds limit without libFLAC")
 		}
 		pcm, err := DecodeFLAC(data, newResampler)
 		if err != nil {
@@ -126,7 +126,7 @@ func StreamFLAC(src io.Reader, maxBody int64, newResampler ResamplerFactory, emi
 	defer h.Delete()
 	stream := C.cap_flac_open(C.uintptr_t(h))
 	if stream == nil {
-		return errors.New("media: FLAC decoder unavailable")
+		return unsupported("FLAC decoder unavailable")
 	}
 	defer C.cap_flac_close(stream)
 	var resampler Resampler
@@ -136,11 +136,11 @@ func StreamFLAC(src io.Reader, maxBody int64, newResampler ResamplerFactory, emi
 			return input.err
 		}
 		if state < 0 {
-			return errors.New("media: invalid FLAC stream")
+			return unsupported("invalid FLAC stream")
 		}
 		if state == 0 {
 			if resampler == nil {
-				return errors.New("media: empty FLAC stream")
+				return unsupported("empty FLAC stream")
 			}
 			if out := resampler.Flush(); len(out) > 0 {
 				return emit(out)

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"net/url"
 	"strconv"
 	"strings"
@@ -20,6 +21,7 @@ type hlsPlaylist struct {
 	variant  *url.URL
 	end      bool
 	delay    time.Duration
+	duration time.Duration
 }
 
 func parseHLS(base *url.URL, data []byte) (hlsPlaylist, error) {
@@ -27,10 +29,14 @@ func parseHLS(base *url.URL, data []byte) (hlsPlaylist, error) {
 	p.delay = 3 * time.Second
 	scanner := bufio.NewScanner(strings.NewReader(string(data)))
 	scanner.Buffer(make([]byte, 4096), 65536)
+	if isHTMLPrefix(data) {
+		return p, unsupportedf("the body is HTML, not an HLS playlist")
+	}
 	if !scanner.Scan() || strings.TrimSpace(scanner.Text()) != "#EXTM3U" {
-		return p, errors.New("media: invalid HLS playlist")
+		return p, unsupportedf("invalid HLS playlist")
 	}
 	var seq int64
+	var seconds float64
 	variant := false
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -57,13 +63,23 @@ func parseHLS(base *url.URL, data []byte) (hlsPlaylist, error) {
 			continue
 		}
 		if strings.HasPrefix(line, "#EXT-X-KEY:") && !strings.Contains(line, "METHOD=NONE") {
-			return p, errors.New("media: encrypted HLS is unsupported")
+			return p, unsupportedf("encrypted HLS is unsupported")
 		}
 		if strings.HasPrefix(line, "#EXT-X-MAP:") || strings.HasPrefix(line, "#EXT-X-BYTERANGE:") {
-			return p, errors.New("media: HLS initialization maps and byte ranges are unsupported")
+			return p, unsupportedf("fMP4 HLS initialization maps and byte ranges are unsupported")
 		}
 		if line == "#EXT-X-ENDLIST" {
 			p.end = true
+			continue
+		}
+		if strings.HasPrefix(line, "#EXTINF:") {
+			value := strings.TrimPrefix(line, "#EXTINF:")
+			if comma := strings.IndexByte(value, ','); comma >= 0 {
+				value = value[:comma]
+			}
+			if n, err := strconv.ParseFloat(strings.TrimSpace(value), 64); err == nil && n > 0 && !math.IsNaN(n) && !math.IsInf(n, 0) {
+				seconds += n
+			}
 			continue
 		}
 		if strings.HasPrefix(line, "#") {
@@ -81,7 +97,7 @@ func parseHLS(base *url.URL, data []byte) (hlsPlaylist, error) {
 			continue
 		}
 		if len(p.segments) >= 10000 {
-			return p, errors.New("media: HLS playlist too large")
+			return p, unsupportedf("HLS playlist too large")
 		}
 		p.segments = append(p.segments, hlsSegment{u, seq})
 		seq++
@@ -89,6 +105,7 @@ func parseHLS(base *url.URL, data []byte) (hlsPlaylist, error) {
 	if err := scanner.Err(); err != nil {
 		return p, err
 	}
+	p.duration = time.Duration(math.Round(seconds*1000)) * time.Millisecond
 	return p, nil
 }
 
@@ -159,7 +176,7 @@ func (r *hlsReader) Read(b []byte) (int, error) {
 			return 0, err
 		}
 		if len(body) > 1<<20 {
-			return 0, errors.New("media: HLS playlist too large")
+			return 0, unsupportedf("HLS playlist too large")
 		}
 		p, err := parseHLS(r.playlist, body)
 		if err != nil {
@@ -189,7 +206,7 @@ func (f *Fetch) streamHLS(ctx context.Context, s *mediaStream, body io.Reader, a
 			return err
 		}
 		if len(data) > 1<<20 {
-			return errors.New("media: HLS playlist too large")
+			return unsupportedf("HLS playlist too large")
 		}
 		p, err := parseHLS(current, data)
 		if err != nil {
@@ -217,5 +234,5 @@ func (f *Fetch) streamHLS(ctx context.Context, s *mediaStream, body io.Reader, a
 		fake := &mediaStream{body: r, url: current}
 		return f.decodeStream(ctx, fake, "", emit)
 	}
-	return errors.New("media: HLS playlist nesting too deep")
+	return unsupportedf("HLS playlist nesting too deep")
 }

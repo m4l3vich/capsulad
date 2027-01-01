@@ -62,7 +62,7 @@ func (f *Fetch) takePreload(rawURL, auth string) *mediaStream {
 	for i, p := range f.preloads {
 		if p.url == rawURL && p.auth == auth {
 			f.removePreload(i)
-			return &mediaStream{body: bytes.NewReader(p.body), contentType: p.contentType, url: p.finalURL, auth: p.finalAuth}
+			return &mediaStream{body: bytes.NewReader(p.body), contentType: p.contentType, url: p.finalURL, auth: p.finalAuth, length: int64(len(p.body))}
 		}
 	}
 	return nil

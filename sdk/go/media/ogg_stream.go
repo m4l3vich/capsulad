@@ -2,7 +2,6 @@ package media
 
 import (
 	"encoding/binary"
-	"errors"
 	"io"
 
 	"capsulad/sdk/opus"
@@ -49,28 +48,28 @@ func streamOggOpus(src io.Reader, emit func([]byte) error) error {
 		var header [27]byte
 		if _, err := io.ReadFull(src, header[:]); err != nil {
 			if err == io.EOF {
-				return errors.New("media: missing Ogg end page")
+				return unsupportedf("missing Ogg end page")
 			}
 			return err
 		}
 		if string(header[:4]) != "OggS" || header[4] != 0 {
-			return errors.New("media: invalid Ogg page")
+			return unsupportedf("invalid Ogg page")
 		}
 		flags := header[5]
 		currentSerial := binary.LittleEndian.Uint32(header[14:])
 		currentSeq := binary.LittleEndian.Uint32(header[18:])
 		if !started {
 			if flags&2 == 0 || currentSeq != 0 {
-				return errors.New("media: missing Ogg beginning")
+				return unsupportedf("missing Ogg beginning")
 			}
 			serial = currentSerial
 			started = true
 		} else if currentSerial != serial || currentSeq != sequence {
-			return errors.New("media: discontinuous Ogg stream")
+			return unsupportedf("discontinuous Ogg stream")
 		}
 		sequence = currentSeq + 1
 		if (flags&1 != 0) != (len(packet) > 0) {
-			return errors.New("media: invalid Ogg continuation")
+			return unsupportedf("invalid Ogg continuation")
 		}
 		laces := make([]byte, int(header[26]))
 		if _, err := io.ReadFull(src, laces); err != nil {
@@ -83,7 +82,7 @@ func streamOggOpus(src io.Reader, emit func([]byte) error) error {
 			}
 			packet = append(packet, part...)
 			if len(packet) > 1<<20 {
-				return errors.New("media: oversized Ogg packet")
+				return unsupportedf("oversized Ogg packet")
 			}
 			if l == 255 {
 				continue
@@ -91,11 +90,11 @@ func streamOggOpus(src io.Reader, emit func([]byte) error) error {
 			switch index {
 			case 0:
 				if len(packet) < 19 || string(packet[:8]) != "OpusHead" || packet[8] != 1 || packet[18] != 0 {
-					return errors.New("media: unsupported Opus header")
+					return unsupportedf("unsupported Opus header")
 				}
 				channels = int(packet[9])
 				if channels < 1 || channels > 2 {
-					return errors.New("media: unsupported Opus channels")
+					return unsupportedf("unsupported Opus channels")
 				}
 				preSkip = int64(binary.LittleEndian.Uint16(packet[10:]))
 				var err error
@@ -109,7 +108,7 @@ func streamOggOpus(src io.Reader, emit func([]byte) error) error {
 				}
 			case 1:
 				if len(packet) < 8 || string(packet[:8]) != "OpusTags" {
-					return errors.New("media: missing Opus tags")
+					return unsupportedf("missing Opus tags")
 				}
 			default:
 				if err := flushHeld(-1); err != nil {
@@ -129,7 +128,7 @@ func streamOggOpus(src io.Reader, emit func([]byte) error) error {
 		if flags&4 != 0 {
 			granule := binary.LittleEndian.Uint64(header[6:])
 			if len(packet) != 0 || index < 2 || granule > uint64(decoded) || granule < uint64(preSkip) || int64(granule) < heldStart {
-				return errors.New("media: invalid Ogg end page")
+				return unsupportedf("invalid Ogg end page")
 			}
 			if err := flushHeld(int64(granule)); err != nil {
 				return err

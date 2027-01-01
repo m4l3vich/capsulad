@@ -41,7 +41,6 @@ static int decode_adts(void *decoder, unsigned char *data, unsigned size,
 import "C"
 
 import (
-	"errors"
 	"io"
 	"sync"
 	"unsafe"
@@ -55,7 +54,7 @@ func decodeFDK(input io.Reader, factory ResamplerFactory, emit func([]byte) erro
 	}
 	d := C.open_adts()
 	if d == nil {
-		return errors.New("media: cannot open FDK AAC decoder")
+		return unsupported("cannot open FDK AAC decoder")
 	}
 	defer C.close_adts(d)
 	var frame [8191]byte
@@ -72,7 +71,7 @@ func decodeFDK(input io.Reader, factory ResamplerFactory, emit func([]byte) erro
 			return err
 		}
 		if C.decode_adts(d, (*C.uchar)(&packet[0]), C.uint(len(packet)), &pcm[0], C.int(len(pcm)), &info) != 0 {
-			return errors.New("media: FDK AAC frame decode failed")
+			return unsupported("FDK AAC frame decode failed")
 		}
 		// Use the decoded layout: spectral band replication can double the rate.
 		if resampler == nil {
@@ -82,7 +81,7 @@ func decodeFDK(input io.Reader, factory ResamplerFactory, emit func([]byte) erro
 				return err
 			}
 		} else if rate != int(info.rate) || channels != int(info.channels) {
-			return errors.New("media: AAC format changed")
+			return unsupported("AAC format changed")
 		}
 		// All supported targets use little-endian INT_PCM.
 		raw := unsafe.Slice((*byte)(unsafe.Pointer(&pcm[0])), 2*channels*int(info.frames))
@@ -93,7 +92,7 @@ func decodeFDK(input io.Reader, factory ResamplerFactory, emit func([]byte) erro
 		}
 	}
 	if resampler == nil {
-		return errors.New("media: empty AAC stream")
+		return unsupported("empty AAC stream")
 	}
 	if out := resampler.Flush(); len(out) > 0 {
 		return emit(out)
