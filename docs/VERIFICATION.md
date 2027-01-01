@@ -636,6 +636,32 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
   for `first_time`, local seconds after midnight for `alarm_time`, and Sunday as day 0.
   This is protocol evidence, not a successful live session. Check socket reconnect,
   lazy playlists, cue timing, installed codec libraries and actual playback on each image.
+- A live RK3308 Mini on stock Buildroot with capsulad running and the stock
+  agent stopped accepted seven authenticated HTTPS settings reads. The
+  `general`, `night_mode`, `stereo` and `safe_mode` results contained settings;
+  `alarms`, `alarm_music` and `night_light` returned empty arrays. This proves
+  the routes and envelopes, not the contents of nonempty collections. The
+  [Mini inventory](HARDWARE.md#offline-codec-library-inventory) records actual
+  library filenames. The speech service accepted `AuthReady` and WAVE phrase
+  initialization. Initial uploads timed out and an Ogg Opus trial returned
+  `InvalidArgument`. Seven prebuffered synthetic WAVE phrases completed.
+  Requests for stopwatch, whisper, Bluetooth enable and disconnect, and a
+  rainbow returned `text`, `tts` and sometimes `listen`. A separate request
+  for Bluetooth pairing timed out during upload.
+  No microphone input, command execution or acoustic playback was tested.
+- Cadence URL playback has host fixtures for decoded PCM, rejected media, replacement,
+  pause, resume, stop, finite seeks, overlays and link loss. A native loopback
+  test checks destination filtering. Host decodes of generated mono and stereo
+  M4A AAC and WebM Opus tones produced PCM. OpenCapsula tests cover streaming
+  capture conversion and reply resampling, including drain versus abort.
+  These checks do not establish dashboard interoperability, codec availability on the
+  target, or audible playback. On a speaker, check a direct audio URL, refuse a web page
+  while it plays, toggle with the circle key and disconnect the link during playback.
+- Daemon host tests cover a night window across midnight, release of the
+  assistant's brightness override, alarm ownership and silent alerts. Marusia
+  tests cover settings response validation, stale profiles, third-party player
+  metadata, phrase progress and LED frames. They do not measure light output
+  or establish live synchronization of a populated vendor alarm table.
 - Host coverage for local assistant Bluetooth commands uses a simulated adapter. Check
   actual pairing visibility, disconnect without bond loss and BLE continuity on each board.
   Marusia alarm tests use a scripted vendor response and local lease checks. Live ringtone
