@@ -191,7 +191,7 @@ impl Service<Uri> for Connector {
         let name = self.name.clone();
         let timeout = self.timeout;
         Box::pin(async move {
-            let stream = tls::connect(&origin.host, origin.port, tls, Some(&name), timeout)
+            let stream = tls::connect(&origin.host, origin.port, tls, Some(&name), timeout, false)
                 .await
                 .map_err(|err| io::Error::new(io::ErrorKind::Other, err.message))?;
             Ok(hyper_util::rt::TokioIo::new(stream))

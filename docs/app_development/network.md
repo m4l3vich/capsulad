@@ -77,6 +77,7 @@ option can never silently weaken verification.
 | `ca_pem` | string | — | Extra PEM certificates appended to the trusted set; an empty string is ignored. |
 | `server_name` | string | the host | SNI and the name verified in the certificate; must not be empty. |
 | `nodelay` | bool | `true` | Set `TCP_NODELAY`. |
+| `public_only` | bool | `false` | Check each resolved address before dialing. Skip private, loopback, link-local and other special-use ranges, including IPv4 mapped into IPv6. Use `TCPOptions.PublicOnly` in Go or `TcpOptions.public_only` in Rust. Older engines reject unknown options. |
 
 `timeout_ms` bounds DNS + TCP + TLS together; `0` selects the default of **30 s**. Failures are
 `TRANSPORT` (DNS, connect, handshake, certificate verification), `TIMEOUT` (the deadline) and

@@ -593,6 +593,7 @@ async fn exchange(
         tls_config,
         Some(&url.host),
         client.options.connect_timeout,
+        false,
     )
     .await?;
     let mut conn = Conn {

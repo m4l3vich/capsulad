@@ -41,6 +41,8 @@ type TCPOptions struct {
 	// NoDelay controls TCP_NODELAY. Nil keeps the native default (enabled);
 	// a pointer distinguishes "leave the default" from an explicit false.
 	NoDelay *bool
+	// PublicOnly skips private and special-use addresses after DNS resolution.
+	PublicOnly bool
 }
 
 func (o TCPOptions) encode() ([]byte, error) {
@@ -60,6 +62,9 @@ func (o TCPOptions) encode() ([]byte, error) {
 	}
 	if o.ServerName != "" {
 		options["server_name"] = o.ServerName
+	}
+	if o.PublicOnly {
+		options["public_only"] = true
 	}
 	if o.NoDelay != nil {
 		options["nodelay"] = *o.NoDelay

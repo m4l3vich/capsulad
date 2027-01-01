@@ -244,6 +244,12 @@ func TestTCPLoopbackEcho(t *testing.T) {
 
 	ctx := loopbackContext(t)
 	port := server.Addr().(*net.TCPAddr).Port
+	for _, host := range []string{"127.0.0.1", "localhost", "::ffff:127.0.0.1"} {
+		if blocked, err := OpenTCP(ctx, Env{Library: path}, host, uint16(port), TCPOptions{PublicOnly: true}); err == nil {
+			blocked.Close()
+			t.Fatalf("public-only dial reached %s", host)
+		}
+	}
 	stream, err := OpenTCP(ctx, Env{Library: path}, "127.0.0.1", uint16(port), TCPOptions{})
 	if err != nil {
 		t.Fatalf("open tcp: %v", err)

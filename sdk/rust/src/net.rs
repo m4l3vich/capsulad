@@ -31,6 +31,8 @@ pub struct TcpOptions {
     /// `Some(false)` disables TCP_NODELAY; `None` keeps the native default
     /// (enabled).
     pub nodelay: Option<bool>,
+    /// Skip private and special-use addresses after DNS resolution.
+    pub public_only: bool,
 }
 
 impl TcpOptions {
@@ -59,6 +61,9 @@ impl TcpOptions {
         }
         if let Some(name) = &self.server_name {
             map.insert("server_name".into(), Value::String(name.clone()));
+        }
+        if self.public_only {
+            map.insert("public_only".into(), Value::Bool(true));
         }
         if let Some(nodelay) = self.nodelay {
             map.insert("nodelay".into(), Value::Bool(nodelay));
@@ -524,12 +529,14 @@ mod tests {
             ca_pem: Some(b"pem".to_vec()),
             server_name: Some("voice.test".into()),
             nodelay: Some(false),
+            public_only: true,
         });
         assert_eq!(value["tls"], true);
         assert_eq!(value["roots"], "pem");
         assert_eq!(value["ca_pem"], "pem");
         assert_eq!(value["server_name"], "voice.test");
         assert_eq!(value["nodelay"], false);
+        assert_eq!(value["public_only"], true);
 
         let value = encoded(&TcpOptions::default());
         assert_eq!(value, serde_json::json!({}));

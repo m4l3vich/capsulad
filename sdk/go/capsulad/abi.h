@@ -416,7 +416,8 @@ typedef int32_t (*capsulad_fn_http_cancel)(capsulad_handle http,
  *    "roots":"system"|"webpki"|"pem",
  *    "ca_pem":"...",
  *    "server_name":"...",
- *    "nodelay":true}
+ *    "nodelay":true,"public_only":false}
+ * public_only skips private and special-use addresses before connecting.
  * tls=true performs a verified TLS 1.2+ handshake with the configured roots;
  * there is no insecure mode ("pem" trusts only ca_pem, like http_open).
  * server_name overrides SNI and certificate verification (defaults to host).

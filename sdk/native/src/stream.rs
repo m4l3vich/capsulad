@@ -46,6 +46,7 @@ pub struct StreamOptions {
     pub ca_pem: Option<Vec<u8>>,
     pub server_name: Option<String>,
     pub nodelay: bool,
+    pub public_only: bool,
 }
 
 impl Default for StreamOptions {
@@ -56,6 +57,7 @@ impl Default for StreamOptions {
             ca_pem: None,
             server_name: None,
             nodelay: true,
+            public_only: false,
         }
     }
 }
@@ -119,6 +121,11 @@ impl StreamOptions {
                         ));
                     }
                     options.server_name = Some(text.to_string());
+                }
+                "public_only" => {
+                    options.public_only = value.as_bool().ok_or_else(|| {
+                        SdkError::new(INVALID_ARGUMENT, "stream public_only must be a boolean")
+                    })?
                 }
                 "nodelay" => {
                     options.nodelay = value.as_bool().ok_or_else(|| {
@@ -396,6 +403,7 @@ pub fn open(host: &str, port: u16, options_json: &[u8], timeout_ms: u32) -> SdkR
         tls_config,
         options.server_name.as_deref(),
         deadline,
+        options.public_only,
     ))?;
     if let Err(err) = set_nodelay(&stream, options.nodelay) {
         return Err(SdkError::new(TRANSPORT, format!("set TCP_NODELAY: {err}")));

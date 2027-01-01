@@ -359,7 +359,8 @@ int32_t udp_recv(capsulad_handle udp, size_t max_len, uint32_t timeout_ms,
 int32_t udp_close(capsulad_handle udp);
 ```
 
-`tcp_open` options are `tls`, `roots`, `ca_pem`, `server_name` and `nodelay`; TLS always
+`tcp_open` options are `tls`, `roots`, `ca_pem`, `server_name`, `nodelay` and
+`public_only` (filter resolved destinations before dialing; off by default). TLS always
 verifies a chain with TLS 1.2+ and there is no insecure mode. `stream_read` returns
 `END_OF_STREAM` on a clean remote close, `stream_write` may write fewer bytes than requested and
 rejects an empty buffer, and `max_len` 0 means 64 KiB with a 4 MiB cap. UDP datagrams are capped
