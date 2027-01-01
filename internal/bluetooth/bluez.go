@@ -542,6 +542,25 @@ func (b *BlueZ) PairedDevices(ctx context.Context) ([]Device, error) {
 	return out, nil
 }
 
+func (b *BlueZ) DisconnectSource(ctx context.Context) error {
+	media, err := b.Media(ctx)
+	if err != nil {
+		return err
+	}
+	if !media.Present || media.DeviceAddress == "" {
+		return ErrNoSource
+	}
+	objs, err := b.objects(ctx)
+	if err != nil {
+		return err
+	}
+	path := findDevicePath(objs, media.DeviceAddress)
+	if path == "" {
+		return ErrNoSource
+	}
+	return b.conn.Object(bluezService, path).CallWithContext(ctx, "org.bluez.Device1.Disconnect", 0).Err
+}
+
 func (b *BlueZ) Unpair(ctx context.Context, address string) error {
 	address = strings.ToUpper(strings.TrimSpace(address))
 	if address == "" {

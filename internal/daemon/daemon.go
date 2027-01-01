@@ -392,6 +392,8 @@ type Daemon struct {
 	btDiscoverable bool
 	btApplyGen     uint64
 	btApplyMu      sync.Mutex
+	btPairTimer    *time.Timer // protected by btApplyMu; never persisted
+	btPairNotice   chan struct{}
 	btRouteMu      sync.Mutex
 	btRoutes       map[string]string
 	btNative       bool
@@ -572,6 +574,7 @@ func New(parent context.Context, cfg Config) (*Daemon, error) {
 		pending:          map[string][]*invocationRecord{},
 		delivery:         map[string]runDelivery{},
 		activations:      map[string]activationGrant{},
+		btPairNotice:     make(chan struct{}, 1),
 		lastSel:          map[string]string{},
 		runSubs:          map[int]chan supervisor.Run{},
 		closing:          make(chan struct{}),
@@ -1231,7 +1234,12 @@ func (d *Daemon) shutdown() {
 		d.stopBluetoothStream()
 		d.resetBluetoothRoutes()
 		if d.bt != nil {
+			d.btApplyMu.Lock()
+			if d.btPairTimer != nil {
+				d.hideVoicePairingLocked()
+			}
 			_ = d.bt.Close()
+			d.btApplyMu.Unlock()
 		}
 		if err := d.user.FlushMasterVolume(); err != nil {
 			d.logs.Warnf("settings", "", "saving master volume at shutdown: %v", err)

@@ -590,7 +590,7 @@ func (d *Daemon) deliverActivation(act wakeword.Activation) {
 	// the app that received this activation can attach it; it is one-shot and
 	// expires with the activation's delivery window.
 	runID, _ := d.bus.ReadyApp(appID)
-	d.recordActivationGrant(act.ID, appID, runID, act.ModelID, act.AppID != "", act.ExpiresNS)
+	d.recordActivationGrant(act.ID, appID, runID, act.ModelID, act.AppID != "", act.Origin, act.ExpiresNS)
 	if err := d.bus.SendApp(appID, &frameworkv1.AppInbound{Message: &frameworkv1.AppInbound_Activation{Activation: msg}}); err != nil {
 		d.actMu.Lock()
 		delete(d.activations, act.ID)
@@ -636,13 +636,13 @@ func wakewordDeliveryTarget(boundApp, selectedApp string, ready func(string) boo
 type activationGrant struct {
 	appID, runID, modelID            string
 	expiresNS                        uint64
-	bound                            bool
+	bound, local                     bool
 	captureConsumed, speakerConsumed bool
 }
 
 // recordActivationGrant bounds the table to the live activation window so a
 // stream of undelivered turns cannot grow memory without limit.
-func (d *Daemon) recordActivationGrant(activationID, appID, runID, modelID string, bound bool, expiresNS uint64) {
+func (d *Daemon) recordActivationGrant(activationID, appID, runID, modelID string, bound bool, origin string, expiresNS uint64) {
 	if activationID == "" {
 		return
 	}
@@ -657,7 +657,7 @@ func (d *Daemon) recordActivationGrant(activationID, appID, runID, modelID strin
 			delete(d.activations, id)
 		}
 	}
-	d.activations[activationID] = activationGrant{appID: appID, runID: runID, modelID: modelID, bound: bound, expiresNS: expiresNS}
+	d.activations[activationID] = activationGrant{appID: appID, runID: runID, modelID: modelID, bound: bound, local: origin == "wakeword" || origin == "touch", expiresNS: expiresNS}
 }
 
 // activationGrantAllowed reports whether activationID was issued to appID and

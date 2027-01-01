@@ -572,7 +572,8 @@ err := client.CallJSON(ctx, "", "capsulad.framework.v1.AssistantService", "Contr
     map[string]any{"conversationId": conversation.ID(), "adjustVolume": 0.1}, &state, 0)
 ```
 
-Use exactly one of `setVolume`, `adjustVolume` or `muted`; propagate any error rather than
+Use exactly one of `setVolume`, `adjustVolume`, `muted` or `bluetooth` (for example
+`"SPEAKER_BLUETOOTH_PAIR"` after a local wake word or touch). Propagate any error rather than
 reporting a command as successful. See [AssistantService](services.md#assistantservice) for
 authorization and range rules.
 

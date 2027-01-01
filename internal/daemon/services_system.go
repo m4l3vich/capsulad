@@ -198,6 +198,8 @@ func (s *systemService) SetBluetoothDiscoverable(ctx context.Context, req *frame
 	// "profile unavailable", and the source does not retry just because the
 	// endpoint appears afterwards. Turning discoverability off is always
 	// allowed and never powers the adapter.
+	s.d.btApplyMu.Lock()
+	defer s.d.btApplyMu.Unlock()
 	if req.Discoverable {
 		if err := s.d.ensureBluetoothAdvertisement(); err != nil {
 			return nil, status.Error(codes.FailedPrecondition, "audio profile advertisement: "+err.Error())
@@ -206,6 +208,7 @@ func (s *systemService) SetBluetoothDiscoverable(ctx context.Context, req *frame
 	if err := s.d.bt.SetDiscoverable(ctx, req.Discoverable); err != nil {
 		return nil, status.Error(codes.FailedPrecondition, err.Error())
 	}
+	s.d.stopPairTimerLocked()
 	fields := []string{"bluetooth_discoverable"}
 	mutate := func(v *settings.UserSettings) { v.BluetoothDiscoverable = req.Discoverable }
 	if req.Discoverable {
@@ -239,6 +242,8 @@ func (s *systemService) SetBluetoothIncomingConnections(ctx context.Context, req
 	// source before the A2DP sink profile it needs is advertised, or the link
 	// is dropped with "profile unavailable" after it bonds. Turning incoming
 	// off is always allowed.
+	s.d.btApplyMu.Lock()
+	defer s.d.btApplyMu.Unlock()
 	if req.IncomingConnections {
 		if err := s.d.ensureBluetoothAdvertisement(); err != nil {
 			return nil, status.Error(codes.FailedPrecondition, "audio profile advertisement: "+err.Error())
@@ -253,6 +258,7 @@ func (s *systemService) SetBluetoothIncomingConnections(ctx context.Context, req
 	}
 	if !req.IncomingConnections {
 		fields = append(fields, "bluetooth_discoverable")
+		s.d.stopPairTimerLocked()
 		mutate = func(v *settings.UserSettings) {
 			v.BluetoothIncomingConnections = false
 			v.BluetoothDiscoverable = false

@@ -333,7 +333,7 @@ for best-effort failure feedback. It is not an additional activation cue.
 | `WatchAudioState` | Readable. Streams an initial snapshot followed by coalesced updates of the same fields. |
 | `SetMasterVolume` | Administrator, plus the installed AirPlay 2 receiver's authenticated READY run. Every other supervised app gets `PERMISSION_DENIED`. |
 | `SetMicrophoneMuted` | Administrator only; a supervised app gets `PERMISSION_DENIED`. |
-| `AssistantService.ControlSpeaker` | The authenticated READY run that owns an opted-in live activation conversation; speaker volume only. |
+| `AssistantService.ControlSpeaker` | The authenticated READY run that owns an opted-in live activation conversation; speaker volume and, for local activations only, Bluetooth speaker controls. Never microphone mute. |
 
 `wakeword_enabled` is the global wakeword setting, independent of effective
 microphone mute.

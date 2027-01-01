@@ -475,6 +475,8 @@ type Manager interface {
 	SetAdapterName(ctx context.Context, name string) error
 	EnsurePowered(ctx context.Context) error
 	PairedDevices(ctx context.Context) ([]Device, error)
+	// DisconnectSource drops the selected audio link without removing its bond.
+	DisconnectSource(ctx context.Context) error
 	Unpair(ctx context.Context, address string) error
 	Media(ctx context.Context) (MediaState, error)
 	// SetTransportVolume writes the AVRCP transport volume. The daemon uses it as
@@ -878,9 +880,27 @@ func (m *Memory) SimulateVolume(volume uint16) {
 	m.broadcast(event)
 }
 
+func (m *Memory) DisconnectSource(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	if !m.media.Present {
+		m.mu.Unlock()
+		return ErrNoSource
+	}
+	m.disconnectLocked(m.media.DeviceAddress)
+	return nil
+}
+
 // SimulateDisconnect marks a device disconnected and clears media presence.
 func (m *Memory) SimulateDisconnect(address string) {
 	m.mu.Lock()
+	m.disconnectLocked(address)
+}
+
+// Releases m.mu before notifying watchers.
+func (m *Memory) disconnectLocked(address string) {
 	for i := range m.devices {
 		if m.devices[i].Address == address {
 			m.devices[i].Connected = false

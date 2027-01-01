@@ -219,7 +219,7 @@ func (d *Daemon) applySettings(snap settings.UserSnapshot) {
 	}
 	timezoneChanged := prev != nil && prev.Timezone != v.Timezone
 	d.applyEffectiveMicMute()
-	d.applyBluetoothSettings(v)
+	d.applyBluetoothSettings(d.user.Get().Values)
 	d.forgetBluetoothGain()
 	// This snapshot may be older than a direct key/Bluetooth/AirPlay change
 	// already committed; apply the durable master, not this queued field.

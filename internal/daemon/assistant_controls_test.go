@@ -6,6 +6,7 @@ import (
 	"time"
 
 	frameworkv1 "capsulad/gen/go/capsulad/framework/v1"
+	"capsulad/internal/bluetooth"
 	"capsulad/internal/settings"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -48,12 +49,94 @@ func TestAssistantSpeakerControlAuthorizationAndVolume(t *testing.T) {
 	if err := svc.BeginConversation(&frameworkv1.BeginConversationRequest{ActivationId: "forged", SpeakerControl: true}, stream); status.Code(err) != codes.PermissionDenied {
 		t.Fatalf("forged activation: %v", err)
 	}
-	d.recordActivationGrant("activation", airPlayReceiverAppID, runID, "speaker-test", true, d.clock.NowNS()+uint64(time.Minute))
+	btCommand := func(id string, action frameworkv1.SpeakerBluetooth) error {
+		_, err := svc.ControlSpeaker(ctx, &frameworkv1.ControlSpeakerRequest{ConversationId: id, Command: &frameworkv1.ControlSpeakerRequest_Bluetooth{Bluetooth: action}})
+		return err
+	}
+	const (
+		pair       = frameworkv1.SpeakerBluetooth_SPEAKER_BLUETOOTH_PAIR
+		disconnect = frameworkv1.SpeakerBluetooth_SPEAKER_BLUETOOTH_DISCONNECT
+		enable     = frameworkv1.SpeakerBluetooth_SPEAKER_BLUETOOTH_ON
+		disable    = frameworkv1.SpeakerBluetooth_SPEAKER_BLUETOOTH_OFF
+	)
+	for _, origin := range []string{"api", "touch"} {
+		d.recordActivationGrant(origin, airPlayReceiverAppID, runID, "speaker-test", true, origin, d.clock.NowNS()+uint64(time.Minute))
+		temp, end := context.WithCancel(ctx)
+		s := &speakerConversationStream{ctx: temp, started: make(chan string, 1)}
+		finished := make(chan error, 1)
+		go func() {
+			finished <- svc.BeginConversation(&frameworkv1.BeginConversationRequest{ActivationId: origin, SpeakerControl: true}, s)
+		}()
+		id := <-s.started
+		err := btCommand(id, disable)
+		end()
+		<-finished
+		if origin == "api" && status.Code(err) != codes.PermissionDenied || origin == "touch" && err != nil {
+			t.Fatalf("%s Bluetooth action: %v", origin, err)
+		}
+		if err := btCommand(id, pair); status.Code(err) != codes.PermissionDenied {
+			t.Fatalf("closed conversation paired: %v", err)
+		}
+	}
+	d.recordActivationGrant("activation", airPlayReceiverAppID, runID, "speaker-test", true, "wakeword", d.clock.NowNS()+uint64(time.Minute))
 	done := make(chan error, 1)
 	go func() {
 		done <- svc.BeginConversation(&frameworkv1.BeginConversationRequest{ActivationId: "activation", SpeakerControl: true}, stream)
 	}()
 	conversation := <-stream.started
+	mem := d.bt.(*bluetooth.Memory)
+	checkBT := func(incoming, pairing bool) {
+		t.Helper()
+		got, err := mem.Status(ctx)
+		saved := d.user.Get().Values
+		if err != nil || !got.Powered || got.IncomingConnections != incoming || got.Discoverable != pairing ||
+			saved.BluetoothIncomingConnections != incoming || saved.BluetoothDiscoverable {
+			t.Fatalf("want incoming=%v pairing=%v, got %+v err=%v saved=%v/%v", incoming, pairing, got, err, saved.BluetoothIncomingConnections, saved.BluetoothDiscoverable)
+		}
+	}
+	checkBT(false, false)
+	command := func(action frameworkv1.SpeakerBluetooth) {
+		t.Helper()
+		if err := btCommand(conversation, action); err != nil {
+			t.Fatalf("%v: %v", action, err)
+		}
+	}
+	command(enable)
+	checkBT(true, false)
+	command(pair)
+	checkBT(true, true)
+	timer := func() *time.Timer {
+		d.btApplyMu.Lock()
+		defer d.btApplyMu.Unlock()
+		return d.btPairTimer
+	}
+	first := timer()
+	command(pair)
+	expire := func(t *time.Timer) {
+		d.btApplyMu.Lock()
+		defer d.btApplyMu.Unlock()
+		d.expireVoicePairingLocked(t)
+	}
+	expire(first)
+	checkBT(true, true)
+	dev := bluetooth.Device{Address: "11:22:33:44:55:66", Name: "phone"}
+	if err := mem.SimulateIncomingConnection(dev, bluetooth.MediaState{}); err != nil {
+		t.Fatal(err)
+	}
+	expire(timer())
+	checkBT(true, false)
+	command(disconnect)
+	peers, err := mem.PairedDevices(ctx)
+	if err != nil || len(peers) != 1 || peers[0].Connected || !peers[0].Paired {
+		t.Fatalf("disconnect lost bond: %v %v", peers, err)
+	}
+	checkBT(true, false)
+	mem.SimulateConnect(dev, bluetooth.MediaState{})
+	command(disable)
+	checkBT(false, false)
+	if media, err := mem.Media(ctx); err != nil || media.Present {
+		t.Fatalf("speaker mode off left track: %v %v", media, err)
+	}
 	set := func(id string, v float32) (*frameworkv1.AudioState, error) {
 		return svc.ControlSpeaker(ctx, &frameworkv1.ControlSpeakerRequest{ConversationId: id, Command: &frameworkv1.ControlSpeakerRequest_SetVolume{SetVolume: v}})
 	}
@@ -156,6 +239,9 @@ func TestAssistantSpeakerControlAuthorizationAndVolume(t *testing.T) {
 	}
 	if _, err := set(conversation, .3); status.Code(err) != codes.PermissionDenied {
 		t.Fatalf("changed binding: %v", err)
+	}
+	if err := btCommand(conversation, pair); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("unbound assistant paired: %v", err)
 	}
 	if _, err := svc.SetAssistantLights(ctx, switchRing); status.Code(err) != codes.PermissionDenied {
 		t.Fatalf("unbound switch: %v", err)

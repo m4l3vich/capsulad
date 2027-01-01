@@ -259,7 +259,7 @@ Details, including the five panel keys and gesture names, are in
 |---|---|---|---|
 | `ListWakewordModels` | unary | any local caller | Installed wakeword models. |
 | `BeginConversation` | unary request → server stream `ConversationEvent` | any local caller | Marks a conversation lifetime for audio ducking. |
-| `ControlSpeaker` | unary `AudioState` | authenticated READY activation-owning assistant conversation | Set, adjust or mute speaker volume. |
+| `ControlSpeaker` | unary `AudioState` | authenticated READY activation-owning assistant conversation | Set, adjust or mute speaker volume. Local activation also permits Bluetooth speaker controls. |
 | `PlayAssistantError` | unary `PlayAssistantErrorResponse{}` | READY selected or bound assistant | Send `PlayAssistantErrorRequest{}` once for a failed activation or reply, never on cancellation. |
 | `GetAssistantLights` | unary `AssistantLights` | any local caller | `GetAssistantLightsRequest{}` returns the ring and segment baseline switches (`lights`, `clock`) and configured `clock_brightness` (0–1). Absent outputs report off. |
 | `WatchAssistantLights` | stream `AssistantLights` | any local caller | Same request; initial state, then coalesced changes. |
@@ -279,8 +279,18 @@ or `{"conversationId":"…","muted":true}` (one command only). Set accepts finit
 adjust accepts finite [-1,1] and clamps the result to [0,1]. The response is `AudioState`.
 Mute sets master volume to zero; unmute restores the last nonzero volume only while no other
 master-volume write has superseded the mute. A zero master level means muted. The run, peer,
-conversation lifetime and current selected/bound routing are checked at commit. Commands
-cannot control the microphone or Bluetooth pairing.
+conversation lifetime and current selected/bound routing are checked at commit. No command
+controls the microphone.
+
+For local touch or wakeword activations only, the command can instead be
+`{"conversationId":"…","bluetooth":"SPEAKER_BLUETOOTH_PAIR"}`. API activations do not qualify.
+
+- `SPEAKER_BLUETOOTH_ON` enables incoming audio connections.
+- `SPEAKER_BLUETOOTH_PAIR` also opens discoverability for two minutes. Repeating it
+  restarts the window. It does not persist discoverability or shorten an administrator's setting.
+- `SPEAKER_BLUETOOTH_OFF` disables incoming connections and discoverability and disconnects
+  the current source. The radio remains powered for BLE.
+- `SPEAKER_BLUETOOTH_DISCONNECT` drops only the current source, keeping its bond and policy.
 
 `WakewordModelInfo` = `{model_id, display_name, language, engine_id, available, metrics[],
 threshold, enabled, app_id, detail}`. `metrics` is the gate certificate recorded when that model was

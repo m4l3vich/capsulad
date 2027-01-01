@@ -332,8 +332,10 @@ READY run when opting in to a conversation. Commands require that live conversat
 current run and the current selected assistant or matching wakeword binding. Closing the stream,
 changing routing or replacing the run revokes access. Pre-roll consumption is independent and
 neither an ordinary ducking conversation nor a caller-chosen activation authorizes a command.
-The only permitted effects are persisted speaker volume set, adjustment and mute; Bluetooth
-pairing, microphone and device settings remain outside this grant.
+The grant covers speaker volume, including output mute. Bluetooth speaker mode, pairing
+and source disconnect additionally require a local touch or wakeword activation. An API
+activation or push alone cannot authorize them. The grant never includes microphone
+control, forgetting bonds, changing the adapter name or general settings access.
 
 `ApplicationConfigurationService.Describe` is readable because it exposes manifest metadata only.
 `Get`, `Update` and `TriggerAction` are app-scoped: an app may address itself, an administrator may

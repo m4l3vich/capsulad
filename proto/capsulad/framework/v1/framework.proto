@@ -835,12 +835,21 @@ message BeginConversationRequest {
   // conversation before opening capture; the capture grant remains separate.
   bool speaker_control = 2;
 }
+// Requires a local wake word or physical activation. Never removes a bond.
+enum SpeakerBluetooth {
+  SPEAKER_BLUETOOTH_UNSPECIFIED = 0;
+  SPEAKER_BLUETOOTH_ON = 1;
+  SPEAKER_BLUETOOTH_OFF = 2;
+  SPEAKER_BLUETOOTH_PAIR = 3;
+  SPEAKER_BLUETOOTH_DISCONNECT = 4;
+}
 message ControlSpeakerRequest {
   string conversation_id = 1;
   oneof command {
     float set_volume = 2;
     float adjust_volume = 3;
     bool muted = 4;
+    SpeakerBluetooth bluetooth = 5;
   }
 }
 message ConversationStarted { string conversation_id = 1; }

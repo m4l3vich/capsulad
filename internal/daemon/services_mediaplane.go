@@ -970,7 +970,7 @@ type assistantService struct {
 
 type speakerConversation struct {
 	appID, runID, modelID string
-	bound                 bool
+	bound, local          bool
 	ctx                   context.Context
 }
 
@@ -1111,11 +1111,48 @@ func (s *assistantService) PlayAssistantError(ctx context.Context, _ *frameworkv
 	return &frameworkv1.PlayAssistantErrorResponse{}, nil
 }
 
+func (d *Daemon) authorizeSpeaker(ctx context.Context, id string, values settings.UserSettings, localOnly bool) error {
+	if err := ctx.Err(); err != nil {
+		return status.FromContextError(err).Err()
+	}
+	appID, runID, ready := d.readySpeakerCaller(ctx)
+	d.actMu.Lock()
+	conv, exists := d.speakerConversations[id]
+	d.actMu.Unlock()
+	if !ready || !exists || conv.appID != appID || conv.runID != runID || conv.ctx.Err() != nil {
+		return status.Error(codes.PermissionDenied, "speaker control requires the owning live assistant conversation")
+	}
+	if localOnly && !conv.local {
+		return status.Error(codes.PermissionDenied, "Bluetooth requires a local wake word or touch activation")
+	}
+	if conv.bound {
+		for _, b := range values.Wakewords {
+			if b.ModelID == conv.modelID && b.Enabled && b.AppID == appID {
+				return nil
+			}
+		}
+		return status.Error(codes.PermissionDenied, "assistant wakeword binding changed")
+	}
+	selected := d.router.Current("role.voice_assistant").SelectedAppID
+	if selected == "" {
+		selected = values.DefaultAssistantAppID
+	}
+	if selected != appID {
+		return status.Error(codes.PermissionDenied, "assistant selection changed")
+	}
+	return nil
+}
+
 func (s *assistantService) ControlSpeaker(ctx context.Context, req *frameworkv1.ControlSpeakerRequest) (*frameworkv1.AudioState, error) {
 	if req == nil || req.ConversationId == "" {
 		return nil, status.Error(codes.InvalidArgument, "conversation_id is required")
 	}
 	switch c := req.Command.(type) {
+	case *frameworkv1.ControlSpeakerRequest_Bluetooth:
+		if err := s.d.controlBluetooth(ctx, req.ConversationId, c.Bluetooth); err != nil {
+			return nil, err
+		}
+		return s.d.audioState(), nil
 	case *frameworkv1.ControlSpeakerRequest_SetVolume:
 		if math.IsNaN(float64(c.SetVolume)) || math.IsInf(float64(c.SetVolume), 0) || c.SetVolume < 0 || c.SetVolume > 1 {
 			return nil, status.Error(codes.InvalidArgument, "volume must be finite and in [0,1]")
@@ -1134,35 +1171,8 @@ func (s *assistantService) ControlSpeaker(ctx context.Context, req *frameworkv1.
 	var previous float64
 	var remember bool
 	snap, volumeRevision, err := d.user.TransformMasterVolume(func(values settings.UserSettings, revision uint64) (float64, error) {
-		if err := ctx.Err(); err != nil {
-			return 0, status.FromContextError(err).Err()
-		}
-		appID, runID, ready := d.readySpeakerCaller(ctx)
-		d.actMu.Lock()
-		conv, exists := d.speakerConversations[req.ConversationId]
-		d.actMu.Unlock()
-		if !ready || !exists || conv.appID != appID || conv.runID != runID || conv.ctx.Err() != nil {
-			return 0, status.Error(codes.PermissionDenied, "speaker control requires the owning live assistant conversation")
-		}
-		if conv.bound {
-			matched := false
-			for _, b := range values.Wakewords {
-				if b.ModelID == conv.modelID && b.Enabled && b.AppID == appID {
-					matched = true
-					break
-				}
-			}
-			if !matched {
-				return 0, status.Error(codes.PermissionDenied, "assistant wakeword binding changed")
-			}
-		} else {
-			selected := d.router.Current("role.voice_assistant").SelectedAppID
-			if selected == "" {
-				selected = values.DefaultAssistantAppID
-			}
-			if selected != appID {
-				return 0, status.Error(codes.PermissionDenied, "assistant selection changed")
-			}
+		if err := d.authorizeSpeaker(ctx, req.ConversationId, values, false); err != nil {
+			return 0, err
 		}
 		v := values.MasterVolume
 		switch c := req.Command.(type) {
@@ -1507,7 +1517,7 @@ func (s *assistantService) BeginConversation(req *frameworkv1.BeginConversationR
 		if d.speakerConversations == nil {
 			d.speakerConversations = make(map[string]speakerConversation)
 		}
-		d.speakerConversations[conversationID] = speakerConversation{appID: appID, runID: runID, modelID: grant.modelID, bound: grant.bound, ctx: stream.Context()}
+		d.speakerConversations[conversationID] = speakerConversation{appID: appID, runID: runID, modelID: grant.modelID, bound: grant.bound, local: grant.local, ctx: stream.Context()}
 		d.actMu.Unlock()
 		defer func() {
 			d.actMu.Lock()
