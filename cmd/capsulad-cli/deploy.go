@@ -5,8 +5,6 @@ import (
 	"capsulad/internal/platformslug"
 	"compress/gzip"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -61,11 +59,8 @@ var (
 	feederArgvMarker       = "capsulad-watchdog-feeder"
 	legacyFeederArgvMarker = "__capsulad_watchdog_feeder"
 
-	daemonBinaryName    = "capsulad"
-	cliBinaryName       = "capsulad-cli"
-	migrationDirName          = "migration"
-	migrationScriptName       = "migrate.sh"
-	appliedMigrationsFileName = "migrations.applied"
+	daemonBinaryName = "capsulad"
+	cliBinaryName    = "capsulad-cli"
 
 	// extractionRatio estimates the unpacked size of a bundle archive as a
 	// multiple of its compressed size. Deploy bundles are Go binaries, which
@@ -91,10 +86,6 @@ var bundleLimits = artifact.Limits{
 	MaxTotalBytes: int64(deployProfile.BundleMaxTotalBytes),
 	MaxEntries:    deployProfile.BundleMaxEntries,
 }
-
-// migrationTimeout bounds a bundle's custom migration script so a hung script
-// cannot leave the daemon stopped indefinitely.
-var migrationTimeout = 5 * time.Minute
 
 // deployProfiles maps a -platform selection to its deployment contract. The
 // bundle format is identical on every target; only the boot service, the hook
@@ -238,19 +229,20 @@ type deployment struct {
 	preAccept      func() error
 	staging        string
 
-	daemonSrc     string
-	cliSrc        string
-	daemonStaged  string
-	cliStaged     string
-	libSrc        string
-	migrationSrc  string
-	migrationFrom string
-	migrationTo   string
-	bootSrc       string
-	dispatcherSrc string
-	dispatcher    *activation
-	freshService  bool
-	legacy        *legacyMigration
+	daemonSrc           string
+	cliSrc              string
+	daemonStaged        string
+	cliStaged           string
+	libSrc              string
+	migrations          []migrationStep
+	migrationDispatcher string
+	migrationFrom       string
+	migrationTo         string
+	bootSrc             string
+	dispatcherSrc       string
+	dispatcher          *activation
+	freshService        bool
+	legacy              *legacyMigration
 
 	packages    []*artifact.Package
 	libFiles    int
@@ -309,8 +301,8 @@ func runDeployWithCheck(args []string, dataDir, socket string, preflight func(st
 	migrate := fs.Bool("migrate-capsdemo", false, "migrate a reviewed stock /data/capsdemo installation and restore its original S99btctl.sh")
 	discardArchive := fs.Bool("discard-staged-archive", false, "remove a disposable input archive after extraction to free staging memory")
 	rearmStartupCue := fs.Bool("rearm-startup-cue", false, "clear the one-shot startup cue marker after activation; restore it if deployment rolls back")
-	migrationFrom := fs.String("migration-from-version", "", "version the migration script is upgrading from (exported as CAPSULAD_FROM_VERSION)")
-	migrationTo := fs.String("migration-to-version", "", "version the migration script is upgrading to (exported as CAPSULAD_TO_VERSION)")
+	migrationFrom := fs.String("migration-from-version", "", "version migrations are upgrading from (exported as CAPSULAD_FROM_VERSION)")
+	migrationTo := fs.String("migration-to-version", "", "version migrations are upgrading to (exported as CAPSULAD_TO_VERSION)")
 	fs.Usage = func() {
 		dataPartition := "the data partition"
 		if deployProfile.DataPartitionMiB > 0 {
@@ -324,8 +316,10 @@ PATH is a bundle directory or a .tar.gz containing:
                         by BUNDLE_CLI=0; installed as <data-dir>/capsulad-cli, 0755)
   lib/                  shared native runtime and headers (replaces managed files)
   apps/*.tar.gz         application packages (installed or atomically updated)
-  migration/migrate.sh  optional POSIX-shell data migration; runs once with the
-                        daemon stopped, after files are installed and before restart
+  migration/            optional ordered POSIX-shell data migrations (*.sh or
+                        <name>/migrate.sh); unapplied steps run once in name
+                        order with the daemon stopped, after files are installed
+                        and before restart
   boot/%s       boot hook (installed as -init-script when present)
 
 Only those top-level entries are meaningful; anything else is reported and
@@ -573,8 +567,8 @@ func (d *deployment) prepare() error {
 			return err
 		}
 	}
-	if d.migrationSrc != "" {
-		if err := validateShellScriptAt(d.migrationSrc, "migration script"); err != nil {
+	if len(d.migrations) > 0 || d.migrationDispatcher != "" {
+		if err := validateMigrationSteps(d.migrations, d.migrationDispatcher); err != nil {
 			return err
 		}
 	}
@@ -592,11 +586,11 @@ func (d *deployment) prepare() error {
 		d.needRestart = false
 	case "auto":
 		// The daemon opens the registry once at startup; new binaries, a new
-		// native runtime or new packages are only active after a restart.
-		d.needRestart = d.daemonSrc != "" || d.libSrc != "" || len(d.packages) > 0
+		// native runtime, new packages or pending migrations need a restart.
+		d.needRestart = d.daemonSrc != "" || d.libSrc != "" || len(d.packages) > 0 || len(d.migrations) > 0
 	}
-	if d.migrationSrc != "" && !d.needRestart {
-		return fmt.Errorf("bundle migration script %s requires a daemon restart so it runs with the daemon stopped", d.migrationSrc)
+	if len(d.migrations) > 0 && !d.needRestart {
+		return fmt.Errorf("bundle migrations require a daemon restart so they run with the daemon stopped")
 	}
 	if d.needRestart {
 		if err := requireBootService(d.initScript); err != nil && !(d.platform != "mini-amlogic-alpine" && d.bootSrc != "" && errors.Is(err, fs.ErrNotExist)) {
@@ -897,40 +891,12 @@ func (d *deployment) scanBundle() error {
 				return err
 			}
 		case migrationDirName:
-			if !info.IsDir() {
-				return fmt.Errorf("bundle entry %q must be a directory", p)
-			}
-			script := filepath.Join(p, migrationScriptName)
-			scriptInfo, err := os.Lstat(script)
-			if errors.Is(err, fs.ErrNotExist) {
-				return fmt.Errorf("bundle migration directory %q has no %s", p, migrationScriptName)
-			}
+			steps, dispatcher, err := scanMigrationDir(p)
 			if err != nil {
 				return err
 			}
-			if scriptInfo.Mode()&os.ModeSymlink != 0 {
-				return fmt.Errorf("bundle migration script %q: symlinks are not supported; copy the script into the bundle instead", script)
-			}
-			if !scriptInfo.Mode().IsRegular() {
-				return fmt.Errorf("bundle migration script %q must be a regular file", script)
-			}
-			d.migrationSrc = script
-			migrationEntries, err := os.ReadDir(p)
-			if err != nil {
-				return err
-			}
-			for _, entry := range migrationEntries {
-				if isAppleDouble(entry.Name()) {
-					continue
-				}
-				entryPath := filepath.Join(p, entry.Name())
-				if entry.Type()&os.ModeSymlink != 0 {
-					return fmt.Errorf("bundle migration entry %q: symlinks are not supported; copy the target into the bundle instead", entryPath)
-				}
-				if entry.Name() != migrationScriptName {
-					fmt.Fprintf(os.Stderr, "deploy: ignoring unknown migration entry %q\n", entryPath)
-				}
-			}
+			d.migrations = steps
+			d.migrationDispatcher = dispatcher
 		case "apps":
 			if !info.IsDir() {
 				return fmt.Errorf("bundle entry %q must be a directory", p)
@@ -1092,12 +1058,17 @@ func (d *deployment) printPlan(w io.Writer) {
 	if d.libSrc != "" {
 		fmt.Fprintf(w, "lib: %d files -> %s\n", d.libFiles, filepath.Join(d.dataDir, "lib"))
 	}
-	if d.migrationSrc != "" {
+	if len(d.migrations) > 0 {
 		versions := ""
 		if d.migrationFrom != "" || d.migrationTo != "" {
 			versions = fmt.Sprintf(" [%s -> %s]", d.migrationFrom, d.migrationTo)
 		}
-		fmt.Fprintf(w, "migration: %s%s (runs with the daemon stopped, after files are installed and before restart)\n", d.migrationSrc, versions)
+		names := make([]string, len(d.migrations))
+		for i, step := range d.migrations {
+			names[i] = step.name
+		}
+		fmt.Fprintf(w, "migrations (%d): %s%s (run with the daemon stopped, after files are installed and before restart)\n",
+			len(d.migrations), strings.Join(names, ", "), versions)
 	}
 	if d.rearmStartupCue {
 		fmt.Fprintln(w, "startup cue: rearm once after activation (restored on rollback)")
@@ -1447,203 +1418,10 @@ func (d *deployment) apply() error {
 	return nil
 }
 
-// runMigration executes the bundle's optional custom migration script once,
-// with the daemon stopped and after packages, runtime files and binaries are
-// installed. It runs through /bin/sh so an archive extracted without an
-// execute bit still works. The bundle's migration directory is hashed with
-// SHA-256 and compared against <data-dir>/migrations.applied: a migration whose
-// exact hash already succeeded on this data directory is skipped automatically,
-// and a newly completed migration records its hash atomically only after exit 0.
-// The script sees the deployment's own data directory, platform, versions and
-// migration hash, never a CAPSULAD_* value inherited from the operator.
+// runMigration executes the bundle's ordered data migrations while the daemon
+// is stopped and after packages, runtime files and binaries are installed.
 func (d *deployment) runMigration() error {
-	if d.migrationSrc == "" {
-		return nil
-	}
-	if err := os.MkdirAll(d.dataDir, 0o750); err != nil {
-		return fmt.Errorf("create data directory for migration: %w", err)
-	}
-	// A directory bundle may have been named relatively; cmd.Dir changes the
-	// child's working directory, so resolve the script against the current one.
-	script, err := filepath.Abs(d.migrationSrc)
-	if err != nil {
-		return fmt.Errorf("resolve migration script %s: %w", d.migrationSrc, err)
-	}
-	hash, err := migrationDirSHA256(filepath.Dir(script))
-	if err != nil {
-		return fmt.Errorf("hash migration %s: %w", d.migrationSrc, err)
-	}
-	appliedPath := filepath.Join(d.dataDir, appliedMigrationsFileName)
-	applied, err := readAppliedMigrations(appliedPath)
-	if err != nil {
-		return fmt.Errorf("read applied migrations %s: %w", appliedPath, err)
-	}
-	if applied[hash] {
-		fmt.Printf("migration script %s already applied (%s); skipping\n", d.migrationSrc, hash[:12])
-		return nil
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), migrationTimeout)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, "/bin/sh", script)
-	cmd.Dir = d.dataDir
-	cmd.Env = migrationEnv(d.dataDir, d.platform, d.migrationFrom, d.migrationTo, hash)
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	if err := cmd.Run(); err != nil {
-		if ctx.Err() == context.DeadlineExceeded {
-			return fmt.Errorf("migration script %s timed out after %s", d.migrationSrc, migrationTimeout)
-		}
-		return fmt.Errorf("migration script %s failed: %w", d.migrationSrc, err)
-	}
-	if err := recordAppliedMigration(appliedPath, hash); err != nil {
-		return fmt.Errorf("record applied migration %s: %w", appliedPath, err)
-	}
-	fmt.Printf("migration script %s completed (%s)\n", d.migrationSrc, hash[:12])
-	return nil
-}
-
-// migrationDirSHA256 computes a deterministic SHA-256 digest over every regular
-// non-AppleDouble file in dir, ordered by slash-normalized relative path, so
-// modifying migrate.sh or any helper file beside it produces a new digest.
-func migrationDirSHA256(dir string) (string, error) {
-	var rels []string
-	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if path == dir {
-			return nil
-		}
-		if isAppleDouble(entry.Name()) {
-			if entry.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if entry.Type()&os.ModeSymlink != 0 {
-			return fmt.Errorf("symlink %s is not supported", path)
-		}
-		if entry.IsDir() {
-			return nil
-		}
-		if !entry.Type().IsRegular() {
-			return fmt.Errorf("%s is not a regular file", path)
-		}
-		rel, err := filepath.Rel(dir, path)
-		if err != nil {
-			return err
-		}
-		rels = append(rels, filepath.ToSlash(rel))
-		return nil
-	})
-	if err != nil {
-		return "", err
-	}
-	sort.Strings(rels)
-	h := sha256.New()
-	for _, rel := range rels {
-		raw, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(rel)))
-		if err != nil {
-			return "", err
-		}
-		fmt.Fprintf(h, "%s\x00%d\x00", rel, len(raw))
-		_, _ = h.Write(raw)
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
-}
-
-func readAppliedMigrations(path string) (map[string]bool, error) {
-	raw, err := os.ReadFile(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return map[string]bool{}, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	out := map[string]bool{}
-	for _, line := range strings.Split(string(raw), "\n") {
-		entry := strings.TrimSpace(line)
-		if entry == "" || strings.HasPrefix(entry, "#") {
-			continue
-		}
-		out[entry] = true
-	}
-	return out, nil
-}
-
-func recordAppliedMigration(path, hash string) error {
-	existing, err := os.ReadFile(path)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return err
-	}
-	var b strings.Builder
-	seen := false
-	for _, line := range strings.Split(string(existing), "\n") {
-		entry := strings.TrimSpace(line)
-		if entry == "" {
-			continue
-		}
-		if entry == hash {
-			seen = true
-		}
-		b.WriteString(entry)
-		b.WriteByte('\n')
-	}
-	if !seen {
-		b.WriteString(hash)
-		b.WriteByte('\n')
-	}
-	tmp := path + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
-	if err != nil {
-		return err
-	}
-	if _, err := f.WriteString(b.String()); err != nil {
-		f.Close()
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
-}
-
-// migrationEnv inherits the operator's environment but replaces the identity
-// values this deployment defines, so a stale shell setting cannot redirect the
-// script to another installation.
-func migrationEnv(dataDir, platform, fromVersion, toVersion, migrationHash string) []string {
-	env := os.Environ()
-	kept := env[:0]
-	for _, kv := range env {
-		if strings.HasPrefix(kv, "CAPSULAD_DATA_DIR=") || strings.HasPrefix(kv, "CAPSULAD_PLATFORM=") ||
-			strings.HasPrefix(kv, "CAPSULAD_FROM_VERSION=") || strings.HasPrefix(kv, "CAPSULAD_TO_VERSION=") ||
-			strings.HasPrefix(kv, "CAPSULAD_MIGRATION_SHA256=") {
-			continue
-		}
-		kept = append(kept, kv)
-	}
-	kept = append(kept, "CAPSULAD_DATA_DIR="+dataDir, "CAPSULAD_PLATFORM="+platform)
-	if fromVersion != "" {
-		kept = append(kept, "CAPSULAD_FROM_VERSION="+fromVersion)
-	}
-	if toVersion != "" {
-		kept = append(kept, "CAPSULAD_TO_VERSION="+toVersion)
-	}
-	if migrationHash != "" {
-		kept = append(kept, "CAPSULAD_MIGRATION_SHA256="+migrationHash)
-	}
-	return kept
+	return runMigrations(d.dataDir, d.platform, d.migrationFrom, d.migrationTo, d.migrations)
 }
 
 // rearmStartupCue clears <data-dir>/startup-sound.played only after activation

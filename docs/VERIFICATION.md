@@ -417,10 +417,14 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
   preselection from the installed CLI's settings snapshot, and continuing
   setup when an older CLI or a settings error prevents saving the startup-jingle preference.
   CLI deploy fixtures verify that a free-space rejection leaves the one-shot marker intact and
-  rollback restores it. They also cover a bundled `migration/migrate.sh`: it runs after the
-  verified daemon stop and after file installation, receives the deployment's
-  `CAPSULAD_DATA_DIR`/`CAPSULAD_PLATFORM` and the supplied from/to versions, and a failing
-  script restores the replaced daemon and restarts the previous stack; `-restart never` is
+  rollback restores it. They also cover ordered multi-script bundle migrations (`migration/*.sh`,
+  `migration/<name>/migrate.sh`, legacy `migration/migrate.sh`, and the generated `v1.1.0`
+  dispatcher shim delegating to `capsulad-cli migrate run`): pending migrations run in sorted
+  name order after the verified daemon stop and file installation, receive `CAPSULAD_DATA_DIR`,
+  `CAPSULAD_PLATFORM`, `CAPSULAD_MIGRATION_NAME`, `CAPSULAD_MIGRATION_SHA256` and the supplied
+  from/to versions, record each succeeded `(name, sha256)` in `<data-dir>/migrations.applied`,
+  and a failing script restores the replaced daemon and restarts the previous stack while
+  retaining earlier completed entries so retry resumes at the failed step; `-restart never` is
   refused. No migration script has been run on a speaker. The revised installer paths have
   not been retested on a speaker.
 - `make installer-artifacts PLATFORM=mini-rockchip-stock` on macOS finished the GNU core
@@ -536,13 +540,14 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
   `framework.dsp.v1`) are validated and built into an ensemble, seeded byte-identically into a fresh
   model store, advertised live and unbound, refused when the store already exists, suppressed by an
   explicit `wakewords` list or a legacy artifact, and not resurrected after partial or full deletion
-  and restart. The self-contained v1.1.0 upgrade migration script
-  (`deploy/migrations/v1.1.0-bundled-wakewords.sh`) and deploy's global SHA-256 migration hash
-  deduplication (`<data-dir>/migrations.applied`) are host-tested across fresh installs, version
+  and restart. The auto-bundled v1.1.0 upgrade migration script
+  (`deploy/migrations/0001-v1.1.0-bundled-wakewords.sh`) and deploy's per-migration SHA-256
+  ledger (`<data-dir>/migrations.applied`) are host-tested across fresh installs, version
   gating, untouched v1.1.0 `word.personal.json` replacement (byte-for-byte parity with
   `internal/wakeword/defaults/`), explicit `settings.json` binding rewrites, user-retrained
   preservation, existing target preservation, 8-word cap enforcement, unmigrated legacy `model.json`,
-  repeat-deploy skipping, updated-script re-execution and failure non-recording. These are host
+  ordered multi-script execution, repeat-deploy skipping, selective new/updated-script execution,
+  mid-sequence failure rollback and resume, and `v1.1.0` dispatcher delegation. These are host
   tests; no device run of the bundled synthetic artifacts or migration script has been recorded.
 - Live package install, replace and remove through the daemon, and the browser Apps page, are
   exercised on the simulator/host, including the running-app refusal and the stopped-daemon

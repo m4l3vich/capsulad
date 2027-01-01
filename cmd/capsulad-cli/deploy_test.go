@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -621,6 +622,16 @@ func TestDeployRejectsSymlinkedBundleEntries(t *testing.T) {
 					t.Fatal(err)
 				}
 				if err := os.Symlink(payload, filepath.Join(bundle, migrationDirName, migrationScriptName)); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "migration subdirectory helper",
+			set: func(t *testing.T, bundle string) {
+				sub := filepath.Join(bundle, migrationDirName, "0001-sub")
+				writeTestFile(t, bundle, "migration/0001-sub/migrate.sh", "#!/bin/sh\nexit 0\n", 0o755)
+				if err := os.Symlink(payload, filepath.Join(sub, "helper.dat")); err != nil {
 					t.Fatal(err)
 				}
 			},
@@ -1592,8 +1603,10 @@ func TestDeployStopsInstallsAndRestarts(t *testing.T) {
 	}
 }
 
-// A bundle migration script runs once after files are installed and with the
-// daemon still stopped; the daemon restarts only after it succeeds.
+// Ordered bundle migrations run after files are installed and with the daemon
+// still stopped; the daemon restarts only after all pending migrations succeed.
+// Both top-level *.sh scripts and <name>/migrate.sh directories run in sorted
+// name order, while a generated v1.1.0 dispatcher shim is skipped.
 func TestDeployRunsMigrationAfterInstallation(t *testing.T) {
 	sameFilesystemHook(t, false)
 	dataDir, bundle, initDir := t.TempDir(), t.TempDir(), t.TempDir()
@@ -1604,18 +1617,28 @@ func TestDeployRunsMigrationAfterInstallation(t *testing.T) {
 	initScript := filepath.Join(initDir, bootHookName)
 	writeTestFile(t, initDir, bootHookName,
 		"#!/bin/sh\necho \"$1\" >> \"$CAPSULAD_DATA_DIR/calls\"\nexit 0\n", 0o755)
-	writeTestFile(t, bundle, "migration/migrate.sh", `#!/bin/sh
+	// Generated v1.1.0 dispatcher shim must not be executed by the new deployer.
+	writeTestFile(t, bundle, "migration/migrate.sh",
+		"#!/bin/sh\n"+migrationDispatcherMarker+"\necho dispatcher-ran >> \"$CAPSULAD_DATA_DIR/calls\"\nexit 99\n", 0o755)
+	writeTestFile(t, bundle, "migration/0001-first.sh", `#!/bin/sh
 content=$(cat "$CAPSULAD_DATA_DIR/capsulad") || exit 9
 case "$content" in
 *"old daemon"*) exit 9 ;;
 *"capsulad test"*) ;;
 *) exit 9 ;;
 esac
-printf 'migration %s %s %s->%s\n' "$CAPSULAD_DATA_DIR" "$CAPSULAD_PLATFORM" "$CAPSULAD_FROM_VERSION" "$CAPSULAD_TO_VERSION" >> "$CAPSULAD_DATA_DIR/calls"
+printf 'm1 %s %s %s %s->%s\n' "$CAPSULAD_MIGRATION_NAME" "$CAPSULAD_DATA_DIR" "$CAPSULAD_PLATFORM" "$CAPSULAD_FROM_VERSION" "$CAPSULAD_TO_VERSION" >> "$CAPSULAD_DATA_DIR/calls"
+`, 0o755)
+	writeTestFile(t, bundle, "migration/0002-second/helper.txt", "companion-data", 0o644)
+	writeTestFile(t, bundle, "migration/0002-second/migrate.sh", `#!/bin/sh
+dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+helper=$(cat "$dir/helper.txt") || exit 9
+printf 'm2 %s %s\n' "$CAPSULAD_MIGRATION_NAME" "$helper" >> "$CAPSULAD_DATA_DIR/calls"
 `, 0o755)
 	stockBundleFixture(t, bundle, dataDir, initScript)
 	t.Setenv("CAPSULAD_FROM_VERSION", "stale")
 	t.Setenv("CAPSULAD_TO_VERSION", "stale")
+	t.Setenv("CAPSULAD_MIGRATION_NAME", "stale")
 
 	out, err := captureStdout(t, func() error {
 		return runDeploy([]string{bundle, "-init-script", initScript,
@@ -1624,14 +1647,14 @@ printf 'migration %s %s %s->%s\n' "$CAPSULAD_DATA_DIR" "$CAPSULAD_PLATFORM" "$CA
 	if err != nil {
 		t.Fatalf("deploy: %v\n%s", err, out)
 	}
-	if !strings.Contains(out, "migration script") || !strings.Contains(out, "completed") {
-		t.Fatalf("deploy output does not report the migration:\n%s", out)
+	if !strings.Contains(out, "migration 0001-first completed") || !strings.Contains(out, "migration 0002-second completed") {
+		t.Fatalf("deploy output does not report both migrations:\n%s", out)
 	}
 	logged, err := os.ReadFile(calls)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "stop\nmigration " + dataDir + " mini-rockchip-stock 1.0.0->1.2.0\nrestart\n"
+	want := "stop\nm1 0001-first " + dataDir + " mini-rockchip-stock 1.0.0->1.2.0\nm2 0002-second companion-data\nrestart\n"
 	if string(logged) != want {
 		t.Fatalf("calls = %q, want %q", logged, want)
 	}
@@ -1641,8 +1664,8 @@ printf 'migration %s %s %s->%s\n' "$CAPSULAD_DATA_DIR" "$CAPSULAD_PLATFORM" "$CA
 }
 
 // A directory bundle may be named relative to the operator's working
-// directory; the migration must still run after the child changes into the
-// data directory.
+// directory; migrations must still run after the child changes into the
+// data directory. Also covers legacy single-script migration/migrate.sh bundles.
 func TestDeployRunsMigrationFromRelativeBundlePath(t *testing.T) {
 	sameFilesystemHook(t, false)
 	root := t.TempDir()
@@ -1674,7 +1697,8 @@ func TestDeployRunsMigrationFromRelativeBundlePath(t *testing.T) {
 }
 
 // A failing migration restores the replaced files and restarts the previous
-// stack.
+// stack. Any earlier migration in the sequence that already succeeded stays
+// recorded so retrying skips it and resumes at the failed step.
 func TestDeployMigrationFailureRestartsPreviousStack(t *testing.T) {
 	sameFilesystemHook(t, false)
 	dataDir, bundle, initDir := t.TempDir(), t.TempDir(), t.TempDir()
@@ -1686,14 +1710,15 @@ func TestDeployMigrationFailureRestartsPreviousStack(t *testing.T) {
 	initScript := filepath.Join(initDir, bootHookName)
 	writeTestFile(t, initDir, bootHookName,
 		"#!/bin/sh\necho \"$1\" >> "+calls+"\nexit 0\n", 0o755)
-	writeTestFile(t, bundle, "migration/migrate.sh", "#!/bin/sh\necho migration-failed >&2\nexit 7\n", 0o755)
+	writeTestFile(t, bundle, "migration/0001-ok.sh", "#!/bin/sh\necho ok >> \"$CAPSULAD_DATA_DIR/runs\"\n", 0o755)
+	writeTestFile(t, bundle, "migration/0002-fail.sh", "#!/bin/sh\necho migration-failed >&2\nexit 7\n", 0o755)
 	stockBundleFixture(t, bundle, dataDir, initScript)
 
 	_, err := captureStdout(t, func() error {
 		return runDeploy([]string{bundle, "-init-script", initScript}, dataDir, "")
 	})
-	if err == nil || !strings.Contains(err.Error(), "migration script") || !strings.Contains(err.Error(), "failed") {
-		t.Fatalf("deploy error = %v, want the migration failure", err)
+	if err == nil || !strings.Contains(err.Error(), "migration script 0002-fail") || !strings.Contains(err.Error(), "failed") {
+		t.Fatalf("deploy error = %v, want the 0002-fail failure", err)
 	}
 	logged, err := os.ReadFile(calls)
 	if err != nil || string(logged) != "stop\nrestart\n" {
@@ -1702,13 +1727,32 @@ func TestDeployMigrationFailureRestartsPreviousStack(t *testing.T) {
 	if body, err := os.ReadFile(filepath.Join(dataDir, daemonBinaryName)); err != nil || string(body) != old {
 		t.Fatalf("previous daemon not left in place: %q, %v", body, err)
 	}
-	if _, err := os.Stat(filepath.Join(dataDir, appliedMigrationsFileName)); !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("failed migration recorded an applied hash: %v", err)
+	ledger, err := readAppliedMigrations(filepath.Join(dataDir, appliedMigrationsFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ledger.entries) != 1 || ledger.entries[0].Name != "0001-ok" {
+		t.Fatalf("applied ledger after partial failure = %+v, want only 0001-ok", ledger.entries)
+	}
+
+	// Fixing 0002-fail and retrying skips 0001-ok and runs only 0002-fail.
+	writeTestFile(t, bundle, "migration/0002-fail.sh", "#!/bin/sh\necho fixed >> \"$CAPSULAD_DATA_DIR/runs\"\n", 0o755)
+	out, err := captureStdout(t, func() error {
+		return runDeploy([]string{bundle, "-init-script", initScript}, dataDir, "")
+	})
+	if err != nil {
+		t.Fatalf("retry deploy: %v\n%s", err, out)
+	}
+	runs, err := os.ReadFile(filepath.Join(dataDir, "runs"))
+	if err != nil || string(runs) != "ok\nfixed\n" {
+		t.Fatalf("runs = %q, %v; want ok once then fixed once", runs, err)
 	}
 }
 
-// Re-deploying a bundle with an identical migration directory skips the script
-// by SHA-256 hash; changing the script (or a helper beside it) runs it again.
+// Each migration is tracked independently by (name, SHA-256) in
+// migrations.applied: identical bodies under different names both run,
+// re-deploying skips unchanged steps, adding a new step runs only the new step,
+// and editing an existing step re-runs only that updated step.
 func TestDeployMigrationHashDeduplication(t *testing.T) {
 	sameFilesystemHook(t, false)
 	dataDir, bundle, initDir := t.TempDir(), t.TempDir(), t.TempDir()
@@ -1719,8 +1763,9 @@ func TestDeployMigrationHashDeduplication(t *testing.T) {
 	stockBundleFixture(t, bundle, dataDir, initScript)
 
 	runs := filepath.Join(dataDir, "migration-runs")
-	writeTestFile(t, bundle, "migration/migrate.sh",
-		"#!/bin/sh\nprintf 'v1 %s\\n' \"$CAPSULAD_MIGRATION_SHA256\" >> \"$CAPSULAD_DATA_DIR/migration-runs\"\n", 0o755)
+	identicalBody := "#!/bin/sh\nprintf '%s v1 %s\\n' \"$CAPSULAD_MIGRATION_NAME\" \"$CAPSULAD_MIGRATION_SHA256\" >> \"$CAPSULAD_DATA_DIR/migration-runs\"\n"
+	writeTestFile(t, bundle, "migration/0001-alpha.sh", identicalBody, 0o755)
+	writeTestFile(t, bundle, "migration/0002-beta.sh", identicalBody, 0o755)
 
 	out1, err := captureStdout(t, func() error {
 		return runDeploy([]string{bundle, "-init-script", initScript}, dataDir, "")
@@ -1728,32 +1773,34 @@ func TestDeployMigrationHashDeduplication(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first deploy: %v\n%s", err, out1)
 	}
-	if !strings.Contains(out1, "completed") {
-		t.Fatalf("first deploy output = %s", out1)
-	}
 
-	// Second deploy with identical migration: skipped via migrations.applied.
+	// Second deploy with identical migrations: both skipped via migrations.applied.
 	out2, err := captureStdout(t, func() error {
 		return runDeploy([]string{bundle, "-init-script", initScript}, dataDir, "")
 	})
 	if err != nil {
 		t.Fatalf("second deploy: %v\n%s", err, out2)
 	}
-	if !strings.Contains(out2, "already applied") {
-		t.Fatalf("second deploy did not skip identical migration:\n%s", out2)
+	if !strings.Contains(out2, "migration 0001-alpha already applied") || !strings.Contains(out2, "migration 0002-beta already applied") {
+		t.Fatalf("second deploy did not skip unchanged migrations:\n%s", out2)
 	}
 
-	// Updating the migration script changes its SHA-256 and runs it once.
-	writeTestFile(t, bundle, "migration/migrate.sh",
-		"#!/bin/sh\nprintf 'v2 %s\\n' \"$CAPSULAD_MIGRATION_SHA256\" >> \"$CAPSULAD_DATA_DIR/migration-runs\"\n", 0o755)
+	// Updating 0001-alpha and adding 0003-gamma skips 0002-beta and runs only the
+	// updated and new migrations.
+	writeTestFile(t, bundle, "migration/0001-alpha.sh",
+		"#!/bin/sh\nprintf '%s v2 %s\\n' \"$CAPSULAD_MIGRATION_NAME\" \"$CAPSULAD_MIGRATION_SHA256\" >> \"$CAPSULAD_DATA_DIR/migration-runs\"\n", 0o755)
+	writeTestFile(t, bundle, "migration/0003-gamma.sh",
+		"#!/bin/sh\nprintf '%s v1 %s\\n' \"$CAPSULAD_MIGRATION_NAME\" \"$CAPSULAD_MIGRATION_SHA256\" >> \"$CAPSULAD_DATA_DIR/migration-runs\"\n", 0o755)
 	out3, err := captureStdout(t, func() error {
 		return runDeploy([]string{bundle, "-init-script", initScript}, dataDir, "")
 	})
 	if err != nil {
 		t.Fatalf("third deploy: %v\n%s", err, out3)
 	}
-	if !strings.Contains(out3, "completed") {
-		t.Fatalf("third deploy did not run updated migration:\n%s", out3)
+	if !strings.Contains(out3, "migration 0002-beta already applied") ||
+		!strings.Contains(out3, "migration 0001-alpha completed") ||
+		!strings.Contains(out3, "migration 0003-gamma completed") {
+		t.Fatalf("third deploy output unexpected:\n%s", out3)
 	}
 
 	raw, err := os.ReadFile(runs)
@@ -1761,18 +1808,71 @@ func TestDeployMigrationHashDeduplication(t *testing.T) {
 		t.Fatal(err)
 	}
 	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
-	if len(lines) != 2 || !strings.HasPrefix(lines[0], "v1 ") || !strings.HasPrefix(lines[1], "v2 ") {
-		t.Fatalf("migration runs = %q, want v1 once then v2 once", string(raw))
+	wantPrefixes := []string{"0001-alpha v1 ", "0002-beta v1 ", "0001-alpha v2 ", "0003-gamma v1 "}
+	if len(lines) != len(wantPrefixes) {
+		t.Fatalf("migration runs = %q, want %d lines", string(raw), len(wantPrefixes))
 	}
-	if lines[0][3:] == lines[1][3:] || len(lines[0][3:]) != 64 || len(lines[1][3:]) != 64 {
-		t.Fatalf("unexpected CAPSULAD_MIGRATION_SHA256 values: %v", lines)
+	for i, pfx := range wantPrefixes {
+		if !strings.HasPrefix(lines[i], pfx) {
+			t.Fatalf("line %d = %q, want prefix %q", i, lines[i], pfx)
+		}
+		hash := strings.TrimPrefix(lines[i], pfx)
+		if len(hash) != 64 {
+			t.Fatalf("line %d hash = %q, want 64 hex chars", i, hash)
+		}
 	}
-	applied, err := readAppliedMigrations(filepath.Join(dataDir, appliedMigrationsFileName))
+	ledger, err := readAppliedMigrations(filepath.Join(dataDir, appliedMigrationsFileName))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(applied) != 2 || !applied[lines[0][3:]] || !applied[lines[1][3:]] {
-		t.Fatalf("applied ledger = %+v, want both hashes", applied)
+	if len(ledger.entries) != 4 {
+		t.Fatalf("applied ledger entries = %+v, want 4 entries", ledger.entries)
+	}
+
+	// Verify `capsulad-cli migrate status` reports the ledger in text and JSON.
+	statusText, err := captureStdout(t, func() error {
+		return runMigrate([]string{"status"}, dataDir, false)
+	})
+	if err != nil || !strings.Contains(statusText, "0003-gamma") {
+		t.Fatalf("migrate status text = %q, %v", statusText, err)
+	}
+	statusJSON, err := captureStdout(t, func() error {
+		return runMigrate([]string{"status"}, dataDir, true)
+	})
+	if err != nil {
+		t.Fatalf("migrate status json: %v", err)
+	}
+	var decoded []appliedMigration
+	if err := json.Unmarshal([]byte(statusJSON), &decoded); err != nil || len(decoded) != 4 {
+		t.Fatalf("migrate status json = %q, err=%v", statusJSON, err)
+	}
+}
+
+// `capsulad-cli migrate run DIR` executes pending migrations directly (the
+// path invoked by the generated v1.1.0 migration/migrate.sh dispatcher).
+func TestMigrateRunCommand(t *testing.T) {
+	dataDir := t.TempDir()
+	migDir := t.TempDir()
+	writeTestFile(t, migDir, "0001-one.sh",
+		"#!/bin/sh\nprintf '%s %s %s->%s\\n' \"$CAPSULAD_MIGRATION_NAME\" \"$CAPSULAD_PLATFORM\" \"$CAPSULAD_FROM_VERSION\" \"$CAPSULAD_TO_VERSION\" >> \"$CAPSULAD_DATA_DIR/log\"\n", 0o755)
+	writeTestFile(t, migDir, "0002-two.sh",
+		"#!/bin/sh\nprintf '%s\\n' \"$CAPSULAD_MIGRATION_NAME\" >> \"$CAPSULAD_DATA_DIR/log\"\n", 0o755)
+
+	if _, err := captureStdout(t, func() error {
+		return runMigrate([]string{"run", migDir, "-platform", "mini-rockchip-stock", "-from-version", "1.1.0", "-to-version", "1.2.0"}, dataDir, false)
+	}); err != nil {
+		t.Fatalf("migrate run: %v", err)
+	}
+	// Running again skips both.
+	out2, err := captureStdout(t, func() error {
+		return runMigrate([]string{"run", migDir, "-platform", "mini-rockchip-stock"}, dataDir, false)
+	})
+	if err != nil || !strings.Contains(out2, "0001-one already applied") || !strings.Contains(out2, "0002-two already applied") {
+		t.Fatalf("second migrate run = %q, %v", out2, err)
+	}
+	logged, err := os.ReadFile(filepath.Join(dataDir, "log"))
+	if err != nil || string(logged) != "0001-one mini-rockchip-stock 1.1.0->1.2.0\n0002-two\n" {
+		t.Fatalf("migrate run log = %q, %v", logged, err)
 	}
 }
 
@@ -1780,34 +1880,77 @@ func TestDeployRejectsMigrationWithoutRestart(t *testing.T) {
 	sameFilesystemHook(t, false)
 	bundle := t.TempDir()
 	writeTestFile(t, bundle, daemonBinaryName, deployFakeScript, 0o755)
-	writeTestFile(t, bundle, "migration/migrate.sh", "#!/bin/sh\nexit 0\n", 0o755)
+	writeTestFile(t, bundle, "migration/0001-init.sh", "#!/bin/sh\nexit 0\n", 0o755)
 	err := runDeploy([]string{bundle, "-restart", "never"}, t.TempDir(), "")
-	if err == nil || !strings.Contains(err.Error(), "requires a daemon restart") {
+	if err == nil || !strings.Contains(err.Error(), "require a daemon restart") {
 		t.Fatalf("deploy error = %v, want a restart requirement", err)
 	}
 }
 
-func TestDeployRejectsInvalidMigrationScript(t *testing.T) {
-	sameFilesystemHook(t, false)
-	bundle := t.TempDir()
-	writeTestFile(t, bundle, daemonBinaryName, deployFakeScript, 0o755)
-	writeTestFile(t, bundle, "migration/migrate.sh", "#!/bin/sh\nif [ -f x ]; then\n", 0o755)
-	err := runDeploy([]string{bundle, "-dry-run"}, t.TempDir(), "")
-	if err == nil || !strings.Contains(err.Error(), "migration script") || !strings.Contains(err.Error(), "not a valid POSIX shell script") {
-		t.Fatalf("deploy error = %v, want a shell validation failure", err)
+func TestDeployRejectsInvalidMigrations(t *testing.T) {
+	cases := []struct {
+		name string
+		prep func(t *testing.T, bundle string)
+		want string
+	}{
+		{
+			name: "invalid shell syntax",
+			prep: func(t *testing.T, bundle string) {
+				writeTestFile(t, bundle, "migration/0001-bad.sh", "#!/bin/sh\nif [ -f x ]; then\n", 0o755)
+			},
+			want: "not a valid POSIX shell script",
+		},
+		{
+			name: "empty migration directory",
+			prep: func(t *testing.T, bundle string) {
+				if err := os.MkdirAll(filepath.Join(bundle, migrationDirName), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			},
+			want: "has no migration scripts",
+		},
+		{
+			name: "dispatcher without scripts",
+			prep: func(t *testing.T, bundle string) {
+				writeTestFile(t, bundle, "migration/migrate.sh", "#!/bin/sh\n"+migrationDispatcherMarker+"\nexit 0\n", 0o755)
+			},
+			want: "has dispatcher migrate.sh but no migration scripts",
+		},
+		{
+			name: "legacy migrate.sh mixed with named script",
+			prep: func(t *testing.T, bundle string) {
+				writeTestFile(t, bundle, "migration/migrate.sh", "#!/bin/sh\nexit 0\n", 0o755)
+				writeTestFile(t, bundle, "migration/0001-a.sh", "#!/bin/sh\nexit 0\n", 0o755)
+			},
+			want: "mixes legacy migrate.sh with named migrations",
+		},
+		{
+			name: "duplicate file and directory id",
+			prep: func(t *testing.T, bundle string) {
+				writeTestFile(t, bundle, "migration/0001-dup.sh", "#!/bin/sh\nexit 0\n", 0o755)
+				writeTestFile(t, bundle, "migration/0001-dup/migrate.sh", "#!/bin/sh\nexit 0\n", 0o755)
+			},
+			want: "duplicates",
+		},
+		{
+			name: "subdirectory without migrate.sh",
+			prep: func(t *testing.T, bundle string) {
+				writeTestFile(t, bundle, "migration/0001-sub/helper.txt", "data", 0o644)
+			},
+			want: "has no migrate.sh",
+		},
 	}
-}
-
-func TestDeployRejectsMigrationDirectoryWithoutScript(t *testing.T) {
-	sameFilesystemHook(t, false)
-	bundle := t.TempDir()
-	writeTestFile(t, bundle, daemonBinaryName, deployFakeScript, 0o755)
-	if err := os.MkdirAll(filepath.Join(bundle, migrationDirName), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	err := runDeploy([]string{bundle, "-dry-run"}, t.TempDir(), "")
-	if err == nil || !strings.Contains(err.Error(), "has no "+migrationScriptName) {
-		t.Fatalf("deploy error = %v, want a missing migration script", err)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sameFilesystemHook(t, false)
+			bundle := t.TempDir()
+			writeTestFile(t, bundle, daemonBinaryName, deployFakeScript, 0o755)
+			tc.prep(t, bundle)
+			err := runDeploy([]string{bundle, "-dry-run"}, t.TempDir(), "")
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("deploy error = %v, want substring %q", err, tc.want)
+			}
+		})
 	}
 }
 
@@ -1824,7 +1967,7 @@ func TestDeployBoundsMigrationRuntime(t *testing.T) {
 	initScript := filepath.Join(initDir, bootHookName)
 	writeTestFile(t, initDir, bootHookName,
 		"#!/bin/sh\necho \"$1\" >> "+calls+"\nexit 0\n", 0o755)
-	writeTestFile(t, bundle, "migration/migrate.sh", "#!/bin/sh\nexec sleep 5\n", 0o755)
+	writeTestFile(t, bundle, "migration/0001-hang.sh", "#!/bin/sh\nexec sleep 5\n", 0o755)
 	stockBundleFixture(t, bundle, dataDir, initScript)
 
 	_, err := captureStdout(t, func() error {

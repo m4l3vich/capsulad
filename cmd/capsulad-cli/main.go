@@ -102,6 +102,8 @@ command:
 		exit(runPlatform(args, jsonOut))
 	case "deploy":
 		exit(runDeploy(args, dataDir, socket))
+	case "migrate":
+		exit(runMigrate(args, dataDir, jsonOut))
 	case "update":
 		exit(runUpdate(args, dataDir, socket, jsonOut))
 	case "update-worker":
@@ -145,6 +147,8 @@ Commands:
   app stop RUN_ID                request graceful stop
   app runs [ID]                  list supervised runs
   deploy PATH                    apply a deployment bundle (dir or .tar.gz)
+  migrate status                 list applied data migrations and their SHA-256 digests
+  migrate run DIR                run pending data migrations from DIR (daemon must be stopped)
   update check|apply VERSION|status  check, explicitly install, or inspect a core update
   settings show                  device settings
   settings startup-sound on|off  keep or disable the startup jingle on later boots

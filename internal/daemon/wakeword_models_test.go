@@ -1046,12 +1046,12 @@ func TestUpdateSettingsOwnedEmptyWakewordsIsExplicit(t *testing.T) {
 }
 
 // TestMigrateBundledWakewordsFromV110 exercises the self-contained POSIX shell
-// migration script (deploy/migrations/v1.1.0-bundled-wakewords.sh) across fresh
+// migration script (deploy/migrations/0001-v1.1.0-bundled-wakewords.sh) across fresh
 // installs, version gating, untouched v1.1.0 defaults, explicit per-word
 // bindings, user-retrained models, existing target artifacts, full 8-word
 // stores and unmigrated legacy model.json.
 func TestMigrateBundledWakewordsFromV110(t *testing.T) {
-	scriptPath, err := filepath.Abs(filepath.Join("..", "..", "deploy", "migrations", "v1.1.0-bundled-wakewords.sh"))
+	scriptPath, err := filepath.Abs(filepath.Join("..", "..", "deploy", "migrations", "0001-v1.1.0-bundled-wakewords.sh"))
 	if err != nil {
 		t.Fatal(err)
 	}

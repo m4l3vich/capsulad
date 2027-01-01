@@ -8,7 +8,7 @@ trap 'rm -rf "$tmp"' EXIT
 cd "$tmp"
 mkdir -p tools installer fake-bin deploy/mini-rockchip-stock \
     build/gnu/release/bin build/gnu/release/lib build/gnu/release/apps
-cp "$root/tools/release.sh" tools/
+cp "$root/tools/release.sh" "$root/tools/stage-migrations.sh" tools/
 for step in core apps installer; do
     printf "printf 'building %s\\\\n'\n" "$step" > "tools/build-$step.sh"
 done
@@ -48,12 +48,30 @@ for message in 'building core' 'building apps' 'building installer' 'staged core
     grep -Fx "$message" stderr >/dev/null
 done
 
-# Forwarding --migration-script stages migration/migrate.sh into the local bundle.
-printf '#!/bin/sh\nexit 0\n' > "$tmp/migrate.sh"
+# Forwarding --migrations-dir stages ordered migrations and the v1.1.0 dispatcher.
+mkdir -p "$tmp/custom-migrations"
+printf '#!/bin/sh\nexit 0\n' > "$tmp/custom-migrations/0001-one.sh"
+printf '#!/bin/sh\nexit 0\n' > "$tmp/custom-migrations/0002-two.sh"
 PATH="$tmp/fake-bin:$PATH" sh tools/release.sh local-installer \
     --platform mini-rockchip-stock --profile release --version 1.2.3 \
-    --migration-script "$tmp/migrate.sh" >stdout2 2>stderr2
+    --migrations-dir "$tmp/custom-migrations" >stdout2 2>stderr2
 if [ -s stdout2 ]; then
-    echo 'local-installer with migration leaked human-readable output to stdout' >&2
+    echo 'local-installer with migrations leaked human-readable output to stdout' >&2
+    exit 1
+fi
+grep -F 'migrations (2): 0001-one 0002-two' stderr2 >/dev/null
+
+# --no-migrations omits migrations even when deploy/migrations exists.
+mkdir -p deploy/migrations
+printf '#!/bin/sh\nexit 0\n' > deploy/migrations/0001-default.sh
+PATH="$tmp/fake-bin:$PATH" sh tools/release.sh local-installer \
+    --platform mini-rockchip-stock --profile release --version 1.2.3 \
+    --no-migrations >stdout3 2>stderr3
+if [ -s stdout3 ]; then
+    echo 'local-installer with --no-migrations leaked human-readable output to stdout' >&2
+    exit 1
+fi
+if grep -F '0001-default' stderr3 >/dev/null; then
+    echo 'local-installer with --no-migrations staged deploy/migrations' >&2
     exit 1
 fi

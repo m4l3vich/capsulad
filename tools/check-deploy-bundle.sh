@@ -62,17 +62,46 @@ in_tar capsulad || fail "default tarball has no daemon"
 in_tar lib/capsulad-waketrain || fail "default tarball has no on-demand trainer"
 in_tar boot/S99capsulad.sh || fail "default tarball has no service"
 in_tar boot/S99sysmon.sh || fail "default tarball has no dispatcher"
+# Default bundles automatically stage deploy/migrations/ plus the v1.1.0 dispatcher.
+in_tar migration/0001-v1.1.0-bundled-wakewords.sh ||
+	fail "default tarball is missing bundled migration 0001-v1.1.0-bundled-wakewords.sh"
+in_tar migration/migrate.sh ||
+	fail "default tarball is missing v1.1.0 migration dispatcher"
+grep -qF '# capsulad-migration-dispatcher' "$work/bundle/migration/migrate.sh" ||
+	fail "default migration/migrate.sh is missing dispatcher marker"
+
+# Setting MIGRATIONS_DIR= omits migrations completely.
+assemble MIGRATIONS_DIR= > "$work/no-migrations.log" 2>&1
 if in_tar migration/migrate.sh; then
-	fail "default tarball unexpectedly contains a migration script"
+	fail "MIGRATIONS_DIR= tarball unexpectedly contains migration/migrate.sh"
 fi
 
-# An optional custom migration script travels as migration/migrate.sh.
-printf '#!/bin/sh\nexit 0\n' > "$work/migrate.sh"
-assemble MIGRATION_SCRIPT="$work/migrate.sh" > "$work/migration.log" 2>&1
-[ -f "$work/bundle/migration/migrate.sh" ] || fail "bundle has no migration script"
-in_tar migration/migrate.sh || fail "tarball has no migration script"
-grep -qF "migration script: $work/migrate.sh" "$work/migration.log" ||
-	fail "bundle did not report the migration script"
+# A custom MIGRATIONS_DIR stages multiple ordered scripts and subdirectories.
+mkdir -p "$work/custom-migrations/0002-dir"
+printf '#!/bin/sh\nexit 0\n' > "$work/custom-migrations/0001-first.sh"
+printf '#!/bin/sh\nexit 0\n' > "$work/custom-migrations/0002-dir/migrate.sh"
+printf 'helper\n' > "$work/custom-migrations/0002-dir/data.txt"
+assemble MIGRATIONS_DIR="$work/custom-migrations" > "$work/migration.log" 2>&1
+in_tar migration/0001-first.sh || fail "tarball missing 0001-first.sh"
+in_tar migration/0002-dir/migrate.sh || fail "tarball missing 0002-dir/migrate.sh"
+in_tar migration/0002-dir/data.txt || fail "tarball missing 0002-dir/data.txt"
+in_tar migration/migrate.sh || fail "tarball missing dispatcher migrate.sh"
+grep -qF "migrations (2): 0001-first 0002-dir" "$work/migration.log" ||
+	fail "bundle did not report staged migrations: $(cat "$work/migration.log")"
+
+# Verify the generated v1.1.0 dispatcher invokes <data-dir>/capsulad-cli migrate run.
+mkdir -p "$work/v110-data"
+cat > "$work/v110-data/capsulad-cli" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$*" > "$CAPSULAD_DATA_DIR/dispatcher-args"
+EOF
+chmod 0755 "$work/v110-data/capsulad-cli"
+CAPSULAD_DATA_DIR="$work/v110-data" CAPSULAD_PLATFORM=mini-rockchip-stock \
+	CAPSULAD_FROM_VERSION=1.1.0 CAPSULAD_TO_VERSION=1.2.0 \
+	sh "$work/bundle/migration/migrate.sh"
+want_args="-data-dir $work/v110-data migrate run $work/bundle/migration -platform mini-rockchip-stock -from-version 1.1.0 -to-version 1.2.0"
+got_args=$(cat "$work/v110-data/dispatcher-args")
+[ "$got_args" = "$want_args" ] || fail "dispatcher invoked '$got_args', want '$want_args'"
 
 # Ambiguous values are rejected up front: the old mixed predicate built the CLI
 # and then omitted it.

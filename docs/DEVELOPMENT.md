@@ -533,14 +533,17 @@ capsulad                    daemon binary
 capsulad-cli                CLI binary (omitted with BUNDLE_CLI=0)
 lib/                        native runtime, metadata and headers
 apps/*.tar.gz               application packages
-migration/migrate.sh        optional custom data migration (POSIX shell)
+migration/                  ordered POSIX-shell data migrations (from deploy/migrations/)
 boot/S99capsulad.sh         stock service
 boot/S99sysmon.sh           stock rcS dispatcher
 ```
 
-`MIGRATION_SCRIPT=path/to/migrate.sh make deploy-bundle` copies that file into the bundle as
-`migration/migrate.sh`; `tools/release.sh core --migration-script path/to/migrate.sh` does the
-same for an official release bundle. Without the option the bundle has no migration entry.
+`make deploy-bundle`, `make installer-artifacts` and `tools/release.sh core` automatically stage
+ordered migrations from `deploy/migrations/` (`*.sh` scripts and/or `<name>/migrate.sh`
+directories) into `migration/`, together with a generated `migration/migrate.sh` compatibility
+dispatcher so `v1.1.0` deployers delegate to the newly installed `capsulad-cli migrate run`.
+Override the source directory with `MIGRATIONS_DIR=DIR` / `--migrations-dir DIR`, or omit
+migrations with `MIGRATIONS_DIR=` / `--no-migrations`.
 
 `lib/` carries regular files only: the real runtime library (`libcapsulad.so.1.0.0` on the
 device), `capsulad-native.json` and any host extras. `make deploy-bundle` copies regular files
@@ -577,10 +580,12 @@ manifest pins the bounded archive and its digest, and staging checks available
 space for the archive, extracted bundle and rollback reserve before stopping the
 daemon. The existing `deploy -restart always` transaction applies the archive
 and performs its normal health and rollback checks. A release bundle may carry
-`migration/migrate.sh`; the deploy transaction runs it once with the daemon
-stopped, exports the running version and the requested release as
-`CAPSULAD_FROM_VERSION`/`CAPSULAD_TO_VERSION`, and appends its output to the
-update log. Success is recorded only
+ordered migrations in `migration/`; the deploy transaction runs each unapplied
+migration in name order with the daemon stopped, exports the running version and
+the requested release as `CAPSULAD_FROM_VERSION`/`CAPSULAD_TO_VERSION` (plus
+`CAPSULAD_MIGRATION_NAME` and `CAPSULAD_MIGRATION_SHA256`), records each
+succeeded `(name, sha256)` in `<data-dir>/migrations.applied`, and appends its
+output to the update log. Success is recorded only
 after the running daemon reports the requested version. Status survives daemon
 restarts; an interrupted worker is reported as failed. Inspect
 `<data-dir>/update.log` and any retained staging directory before retrying a
@@ -691,13 +696,13 @@ app outputs alone. Flags:
 
 - `-dry-run` stages and validates the bundle and prints the plan; nothing durable changes.
 - `-init-script` selects the boot service (stock default `/etc/init.d/S99capsulad.sh`; Alpine uses `/etc/init.d/capsulad`).
-- `-restart auto` (default) restarts when the bundle carries a daemon, `lib/` or apps.
-  `always` restarts unconditionally. `never` installs without stopping or restarting the
-  daemon and without installing the boot hook; replacing the daemon binary is refused while a
+- `-restart auto` (default) restarts when the bundle carries a daemon, `lib/`, apps or
+  migrations. `always` restarts unconditionally. `never` installs without stopping or restarting
+  the daemon and without installing the boot hook; replacing the daemon binary is refused while a
   daemon still answers on the framework socket (stop it first, or use `auto`), and a daemon
   that is already stopped stays stopped until `S99capsulad.sh start` or the next boot. A
-  bundle with `migration/migrate.sh` requires a restart (`never` is refused) because the
-  script must run with the daemon stopped.
+  bundle with migrations requires a restart (`never` is refused) because the scripts must run
+  with the daemon stopped.
 - `-staging DIR` puts staging below `DIR`; the default is the operating system temporary
   directory (`/tmp/capsulad-deploy-*`). Staging inside `<data-dir>` is always rejected.
   Symlinks are resolved before the check, and staging on the data *filesystem* is allowed
@@ -706,7 +711,7 @@ app outputs alone. Flags:
   working; the 78.5 MiB device partition never qualifies, and `/tmp` is a separate tmpfs on
   the Capsula Mini anyway.
 - `-migration-from-version` and `-migration-to-version` are exported to
-  `migration/migrate.sh` as `CAPSULAD_FROM_VERSION` and `CAPSULAD_TO_VERSION`;
+  bundle migrations as `CAPSULAD_FROM_VERSION` and `CAPSULAD_TO_VERSION`;
   `update apply` fills them from the running daemon and the requested release.
   A manual deployment without them gets neither variable.
 - `-timeout` bounds the health gate (default 45 s).
@@ -730,8 +735,9 @@ The steps, in order:
 
 1. Unpack and validate the whole bundle. Top-level entries other than the six above (and
    macOS `._*` metadata) are reported and ignored; `apps/` accepts only `.tar.gz`/`.tgz`.
-   `lib/` must contain regular files only, and `migration/` must contain a regular
-   `migrate.sh` (validated with `sh -n`).
+   `lib/` must contain regular files only, and `migration/` must contain one or more valid
+   POSIX-shell migrations (`*.sh` or `<name>/migrate.sh`, or a legacy single `migrate.sh`),
+   each validated with `sh -n`.
 2. Check each incoming app's `[native_sdk]` requirement against the runtime the deployment
    would leave installed: the bundle's own `lib/`, otherwise `<data-dir>/lib`.
 3. Prove the staged daemon runs here and prints `capsulad …` from `-version`; validate the
@@ -759,12 +765,15 @@ The steps, in order:
    `/data`. A staged file inside the staging tree is deleted once it is written; a directory
    bundle is left alone unless it shares the target filesystem, where the rename consumes its
    entry — rebuild the bundle before repeating that path.
-   If the bundle carries `migration/migrate.sh`, run it once through `/bin/sh` now, with the
-   data directory as its working directory and `CAPSULAD_DATA_DIR`/`CAPSULAD_PLATFORM` in
-   its environment. The installed stack is in place and the daemon is still stopped. A
+   If the bundle carries `migration/`, run each unapplied migration in lexicographical name
+   order through `/bin/sh` now, with the data directory as its working directory and
+   `CAPSULAD_DATA_DIR`, `CAPSULAD_PLATFORM`, `CAPSULAD_MIGRATION_NAME` and
+   `CAPSULAD_MIGRATION_SHA256` in its environment. Already-applied `(name, sha256)` pairs in
+   `<data-dir>/migrations.applied` are skipped; each completed step is recorded atomically
+   before moving on. The installed stack is in place and the daemon is still stopped. A
    non-zero exit aborts the deployment, restores the replaced files and restarts the previous
-   stack; the script's own data changes are not reverted, so it must be idempotent or
-   self-recovering. The timeout is 5 minutes.
+   stack; the failed script is not recorded and its own data changes are not reverted, so
+   migrations must be idempotent or self-recovering. The timeout is 5 minutes per script.
 8. Run `<init-script> restart` with `CAPSULAD_DATA_DIR` exported, then poll
    `capsulad -health -socket <socket>` until it exits 0 (exit 2 falls back to a framework
    API probe).

@@ -83,10 +83,11 @@ INCLUDEDIR ?= build/include
 APPDIR ?= build/apps
 DEPLOYDIR ?= build/deploy-bundle
 DEPLOY_TARBALL ?= $(DEPLOYDIR).tar.gz
-# Optional custom migration script copied into the bundle as migration/migrate.sh.
-# It runs once during deployment with the daemon stopped, after files are
-# installed and before the restart.
-MIGRATION_SCRIPT ?=
+# Directory of ordered POSIX-shell data migrations staged into the bundle's
+# migration/ directory. Unapplied migrations run once in name order with the
+# daemon stopped, after files are installed and before restart. Set
+# MIGRATIONS_DIR= to omit migrations from the bundle.
+MIGRATIONS_DIR ?= deploy/migrations
 # Include the CLI in the deployment bundle. The default keeps the documented
 # adb flow, which runs `capsulad-cli` from the pushed bundle. BUNDLE_CLI=0
 # assembles a CLI-free device bundle: the CLI is not a prerequisite and is not
@@ -241,7 +242,7 @@ installer:
 
 .PHONY: installer-artifacts
 installer-artifacts:
-	@sh tools/release.sh local-installer --platform "$(PLATFORM)" --profile "$(PROFILE)" --version "$(VERSION)" $(if $(MIGRATION_SCRIPT),--migration-script "$(MIGRATION_SCRIPT)",)
+	@sh tools/release.sh local-installer --platform "$(PLATFORM)" --profile "$(PROFILE)" --version "$(VERSION)" $(if $(MIGRATIONS_DIR),--migrations-dir "$(MIGRATIONS_DIR)",--no-migrations)
 
 # Complete device core: both binaries, the shared runtime, script hosts and the trainer.
 _core: capsulad capsulad-cli native interpreter capsulad-waketrain
@@ -331,15 +332,8 @@ endif
 	@if [ -d $(INCLUDEDIR)/capsulad ]; then cp -R $(INCLUDEDIR)/capsulad $(DEPLOYDIR)/lib/include/; fi
 	cp $(BOOT_HOOK_SRC) $(DEPLOYDIR)/boot/$(BOOT_HOOK_NAME)
 	$(if $(filter-out mini-amlogic-alpine,$(DEPLOY_PLATFORM)),cp deploy/S99sysmon.sh $(DEPLOYDIR)/boot/S99sysmon.sh,true)
-	@if [ -n "$(MIGRATION_SCRIPT)" ]; then \
-		[ -f "$(MIGRATION_SCRIPT)" ] || { \
-			echo "error: MIGRATION_SCRIPT=$(MIGRATION_SCRIPT) is not a regular file" >&2; \
-			exit 1; \
-		}; \
-		mkdir -p $(DEPLOYDIR)/migration; \
-		cp "$(MIGRATION_SCRIPT)" $(DEPLOYDIR)/migration/migrate.sh; \
-		chmod 0755 $(DEPLOYDIR)/migration/migrate.sh; \
-		echo "migration script: $(MIGRATION_SCRIPT)"; \
+	@if [ -n "$(MIGRATIONS_DIR)" ]; then \
+		sh tools/stage-migrations.sh "$(MIGRATIONS_DIR)" "$(DEPLOYDIR)"; \
 	fi
 	@if [ "$(BUNDLE_NATIVE)" = "0" ]; then \
 		echo "bundle: no native runtime (BUNDLE_NATIVE=0); native app packages are unsupported on this target"; \
