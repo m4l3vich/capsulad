@@ -1,9 +1,5 @@
-// Package media fetches and decodes the TTS body a play_url or result tts
-// command points at. The vendor streams TTS as a URL, not as audio frames, and
-// its own decoder is a proprietary library; this package supports the minimum
-// a strict implementation can prove: RIFF/WAVE 16-bit PCM and raw audio/l16,
-// mono or stereo, any rate, resampled to the framework's 16 kHz mono s16le
-// playback layout.
+// Package media fetches TTS and music streams and converts them to the
+// framework's 16 kHz mono s16le playback layout.
 package media
 
 import (
@@ -53,19 +49,43 @@ type Transport interface {
 
 // Fetch retrieves one media body over HTTP(S) with bounded time, size and
 // redirect policy.
+type HTTPStatusError struct {
+	URL        string
+	StatusCode int
+}
+
+func (e *HTTPStatusError) Error() string {
+	return fmt.Sprintf("media: fetch %s: HTTP %d", e.URL, e.StatusCode)
+}
+
 type Fetch struct {
 	Transport Transport
 	// MaxBytes defaults to MaxBody.
 	MaxBytes int64
 
-	mu       sync.Mutex
-	fallback *capsulad.HTTPClient
+	mu           sync.Mutex
+	fallback     *capsulad.HTTPClient
+	preloads     []preloadedMedia
+	preloadBytes int
 }
 
 // NewFetch returns a fetcher with a 20 s connect and 30 s total deadline.
 // The native client is opened lazily on the first fetch.
 func NewFetch() *Fetch {
 	return &Fetch{MaxBytes: MaxBody}
+}
+
+func (f *Fetch) Close() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.preloads = nil
+	f.preloadBytes = 0
+	if f.fallback == nil {
+		return nil
+	}
+	err := f.fallback.Close()
+	f.fallback = nil
+	return err
 }
 
 // nativeClient returns the shared native HTTP client, opening it once.
@@ -160,7 +180,7 @@ func (f *Fetch) FetchMedia(ctx context.Context, rawURL, authHeader string) ([]by
 		contentType = headerValue(response.Header, "content-type")
 	}
 	if status < 200 || status > 299 {
-		return nil, "", fmt.Errorf("media: fetch %s: HTTP %d", redact.URL(rawURL), status)
+		return nil, "", &HTTPStatusError{URL: redact.URL(rawURL), StatusCode: status}
 	}
 	if int64(len(body)) > limit {
 		return nil, "", fmt.Errorf("media: %s exceeds the %d MiB playback limit", redact.URL(rawURL), limit>>20)
@@ -229,12 +249,10 @@ type WAVFormat struct {
 	Channels   int
 }
 
-// DecodeWAV parses a canonical or extended RIFF/WAVE file with 16-bit linear
-// PCM and returns mono s16le samples at the source rate. Unsupported encodings
-// (float, ADPCM, 8/24/32-bit, RF64) are rejected with a message naming the
-// actual encoding so the operator can act on it.
+// DecodeWAV parses RIFF or RF64 PCM and floating-point WAVE, returning mono
+// s16le samples at the source rate.
 func DecodeWAV(data []byte) ([]byte, WAVFormat, error) {
-	if len(data) < 12 || string(data[0:4]) != "RIFF" || string(data[8:12]) != "WAVE" {
+	if len(data) < 12 || (string(data[0:4]) != "RIFF" && string(data[0:4]) != "RF64") || string(data[8:12]) != "WAVE" {
 		if encoding := sniffEncoding(data); encoding != "" {
 			return nil, WAVFormat{}, fmt.Errorf("%w: the body is %s, which this build cannot decode", ErrNotWAV, encoding)
 		}
@@ -242,37 +260,42 @@ func DecodeWAV(data []byte) ([]byte, WAVFormat, error) {
 	}
 	var format WAVFormat
 	var pcm []byte
+	var formatTag uint16
+	var bits int
+	var rf64Data uint64
+	var haveDS64 bool
 	sawFmt := false
 	for offset := 12; offset+8 <= len(data); {
 		id := string(data[offset : offset+4])
-		size := int(binary.LittleEndian.Uint32(data[offset+4 : offset+8]))
+		size64 := uint64(binary.LittleEndian.Uint32(data[offset+4 : offset+8]))
 		offset += 8
+		if id == "data" && size64 == 0xffffffff && string(data[:4]) == "RF64" {
+			if !haveDS64 {
+				return nil, WAVFormat{}, fmt.Errorf("%w: missing ds64", ErrNotWAV)
+			}
+			size64 = rf64Data
+		}
+		if size64 > uint64(len(data)-offset) {
+			return nil, WAVFormat{}, fmt.Errorf("%w: chunk %q overruns the body", ErrNotWAV, id)
+		}
+		size := int(size64)
 		if size < 0 || offset+size > len(data) {
 			return nil, WAVFormat{}, fmt.Errorf("%w: chunk %q overruns the body", ErrNotWAV, id)
 		}
 		chunk := data[offset : offset+size]
 		switch id {
+		case "ds64":
+			if len(chunk) < 28 {
+				return nil, WAVFormat{}, fmt.Errorf("%w: short ds64", ErrNotWAV)
+			}
+			rf64Data = binary.LittleEndian.Uint64(chunk[8:16])
+			haveDS64 = true
 		case "fmt ":
-			if len(chunk) < 16 {
-				return nil, WAVFormat{}, fmt.Errorf("%w: short fmt chunk", ErrNotWAV)
+			var err error
+			format, formatTag, bits, err = parseWAVFormat(chunk)
+			if err != nil {
+				return nil, WAVFormat{}, err
 			}
-			formatTag := binary.LittleEndian.Uint16(chunk[0:2])
-			channels := int(binary.LittleEndian.Uint16(chunk[2:4]))
-			rate := int(binary.LittleEndian.Uint32(chunk[4:8]))
-			bits := int(binary.LittleEndian.Uint16(chunk[14:16]))
-			if formatTag != 1 {
-				return nil, WAVFormat{}, fmt.Errorf("%w: format tag %d is not linear PCM", ErrNotWAV, formatTag)
-			}
-			if bits != 16 {
-				return nil, WAVFormat{}, fmt.Errorf("%w: %d-bit samples are not supported (need 16-bit PCM)", ErrNotWAV, bits)
-			}
-			if channels < 1 || channels > 2 {
-				return nil, WAVFormat{}, fmt.Errorf("%w: %d channels are not supported (need mono or stereo)", ErrNotWAV, channels)
-			}
-			if rate < 8000 || rate > 192000 {
-				return nil, WAVFormat{}, fmt.Errorf("%w: %d Hz is outside the supported range", ErrNotWAV, rate)
-			}
-			format = WAVFormat{SampleRate: rate, Channels: channels}
 			sawFmt = true
 		case "data":
 			if !sawFmt {
@@ -291,12 +314,60 @@ func DecodeWAV(data []byte) ([]byte, WAVFormat, error) {
 	if pcm == nil {
 		return nil, WAVFormat{}, fmt.Errorf("%w: no data chunk", ErrNotWAV)
 	}
-	return downmixToMono(pcm, format.Channels), format, nil
+	out, err := convertWAVPCM(pcm, format.Channels, formatTag, bits)
+	return out, format, err
+}
+
+func convertWAVPCM(pcm []byte, channels int, formatTag uint16, bits int) ([]byte, error) {
+	width := bits / 8
+	frameBytes := width * channels
+	if len(pcm)%frameBytes != 0 {
+		return nil, fmt.Errorf("%w: incomplete sample frame", ErrNotWAV)
+	}
+	out := make([]byte, len(pcm)/frameBytes*2)
+	for frame := range len(out) / 2 {
+		var sum float64
+		for channel := range channels {
+			p := pcm[frame*frameBytes+channel*width:]
+			var value float64
+			if formatTag == 3 {
+				if bits == 32 {
+					value = float64(math.Float32frombits(binary.LittleEndian.Uint32(p))) * 32768
+				} else {
+					value = math.Float64frombits(binary.LittleEndian.Uint64(p)) * 32768
+				}
+				if math.IsNaN(value) {
+					value = 0
+				}
+			} else {
+				switch bits {
+				case 8:
+					value = float64((int(p[0]) - 128) << 8)
+				case 16:
+					value = float64(int16(binary.LittleEndian.Uint16(p)))
+				case 24:
+					v := int32(p[0]) | int32(p[1])<<8 | int32(p[2])<<16
+					value = float64((v << 8) >> 16)
+				case 32:
+					value = float64(int32(binary.LittleEndian.Uint32(p)) >> 16)
+				}
+			}
+			sum += value
+		}
+		binary.LittleEndian.PutUint16(out[frame*2:], uint16(sampleToInt16(sum/float64(channels))))
+	}
+	return out, nil
 }
 
 // DecodeToPlayback decodes a media body and converts it to the 16 kHz mono
 // s16le layout OpenPlayback accepts.
 func DecodeToPlayback(data []byte) ([]byte, error) {
+	if len(data) >= 4 && string(data[:4]) == "OggS" {
+		return decodeOggOpus(data)
+	}
+	if len(data) >= 4 && string(data[:4]) == "fLaC" {
+		return decodeFLAC(data)
+	}
 	pcm, format, err := DecodeWAV(data)
 	if err != nil {
 		return nil, err
@@ -374,6 +445,30 @@ func downmixToMono(pcm []byte, channels int) []byte {
 	return out
 }
 
+var resampleCache struct {
+	sync.Mutex
+	from, to int
+	table    *[1024][32]float64
+}
+
+func resampleTable(fromRate, toRate int, cutoff float64) *[1024][32]float64 {
+	resampleCache.Lock()
+	defer resampleCache.Unlock()
+	if resampleCache.table != nil && resampleCache.from == fromRate && resampleCache.to == toRate {
+		return resampleCache.table
+	}
+	table := new([1024][32]float64)
+	for phase := range 1024 {
+		fraction := float64(phase) / 1024
+		for tap := range 32 {
+			x := fraction - float64(tap-15)
+			table[phase][tap] = sinc(2*cutoff*x) * blackman(x/16)
+		}
+	}
+	resampleCache.from, resampleCache.to, resampleCache.table = fromRate, toRate, table
+	return table
+}
+
 // Resample converts mono s16le from fromRate to toRate with a windowed-sinc
 // low-pass. Weights are normalised per output sample, so DC and passband gain
 // stay at unity regardless of the ratio.
@@ -384,12 +479,6 @@ func Resample(pcm []byte, fromRate, toRate int) []byte {
 		copy(out, pcm)
 		return out
 	}
-	// Input as floats, once.
-	input := make([]float64, frames)
-	for i := range input {
-		input[i] = float64(int16(binary.LittleEndian.Uint16(pcm[i*2:])))
-	}
-
 	ratio := float64(toRate) / float64(fromRate)
 	outFrames := int(math.Round(float64(frames) * ratio))
 	if outFrames <= 0 {
@@ -400,26 +489,23 @@ func Resample(pcm []byte, fromRate, toRate int) []byte {
 	cutoff := 0.5 * math.Min(1, ratio) * 0.94
 	step := float64(fromRate) / float64(toRate)
 	const halfTaps = 16
+	const phases = 1024
+	table := resampleTable(fromRate, toRate, cutoff)
 
 	out := make([]byte, outFrames*2)
 	for n := range outFrames {
 		center := float64(n) * step
-		left := int(math.Ceil(center - halfTaps))
-		right := int(math.Floor(center + halfTaps))
+		base := int(center)
+		phase := int((center - float64(base)) * phases)
 		var sum, weightSum float64
-		for k := left; k <= right; k++ {
-			x := center - float64(k)
-			weight := sinc(2*cutoff*x) * blackman(x/halfTaps)
-			if weight == 0 {
-				continue
-			}
-			index := k
+		for tap, weight := range table[phase] {
+			index := base + tap - halfTaps + 1
 			if index < 0 {
 				index = 0
 			} else if index >= frames {
 				index = frames - 1
 			}
-			sum += input[index] * weight
+			sum += float64(int16(binary.LittleEndian.Uint16(pcm[index*2:]))) * weight
 			weightSum += weight
 		}
 		value := 0.0
@@ -460,11 +546,11 @@ func sampleToInt16(value float64) int16 {
 	}
 }
 
-// ToMono16k converts captured PCM to the upload layout: mono s16le at 16 kHz.
-// channels must be 1 or 2; sampleRate is the capture rate.
+// ToMono16k converts a complete PCM buffer to mono s16le at 16 kHz.
+// For consecutive capture chunks, use MonoResampler to preserve continuity.
 func ToMono16k(pcm []byte, sampleRate, channels int) []byte {
-	if channels == 2 {
-		pcm = downmixToMono(pcm, channels)
+	if channels > 1 {
+		pcm = DecodeL16(pcm, channels, false)
 	}
 	return Resample(pcm, sampleRate, PlaybackRate)
 }
