@@ -251,6 +251,21 @@ func TestStoreSessionSuperseded(t *testing.T) {
 	}
 }
 
+func TestRingtoneSelectionSurvivesConcurrentStatusWrite(t *testing.T) {
+	caller := &fakeSettingsCaller{revision: 8, staleFirst: true}
+	a := storeSessionApp(caller, "")
+	update := func(payload string) error { return a.updateAlarmRingtone(context.Background(), []byte(payload)) }
+	if err := update(`{"alarm_ringtones":[{"id":"first","music_id":"wrong"},{"id":"second"}]}`); err != nil || a.alarmRingtone() != "first" || caller.updates != 2 {
+		t.Fatalf("ringtone after stale revision: %q, %v", a.alarmRingtone(), err)
+	}
+	if err := update(`{"alarm_ringtones":[{}]}`); err == nil || a.alarmRingtone() != "first" {
+		t.Fatal("invalid entry changed selection")
+	}
+	if err := update(`{"alarm_ringtones":[]}`); err != nil || a.alarmRingtone() != "" {
+		t.Fatalf("clear: %q, %v", a.alarmRingtone(), err)
+	}
+}
+
 func TestRecordAuthStatusRetriesWithTheFreshRevision(t *testing.T) {
 	caller := &fakeSettingsCaller{revision: 8, staleFirst: true}
 	a := storeSessionApp(caller, "")

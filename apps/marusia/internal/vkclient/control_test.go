@@ -123,6 +123,41 @@ func TestSendEventStockEnvelope(t *testing.T) {
 	}
 }
 
+func TestResolveAlarmMusicStockEnvelope(t *testing.T) {
+	transport := &controlTestTransport{response: &HTTPResponse{StatusCode: 200, Body: []byte(`{"result":{"phrase_result":{"commands":[{"type":"alarm_media_url","url":"https://media.example/track?token=private"}]}}}`)}}
+	client, err := New(Config{BaseURL: "https://example.test", DeviceID: "device", Session: Session{SessionID: "session", SessionSecret: "secret"}, Transport: transport})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := client.ResolveAlarmMusic(context.Background(), "ringtone", []byte(`{"capabilities_hex":"aabb"}`))
+	if err != nil || got != "https://media.example/track?token=private" {
+		t.Fatalf("unexpected result %q: %v", got, err)
+	}
+	req := transport.request
+	u, err := url.Parse(req.URL)
+	if err != nil || u.Path != "/phrase/create/event" || u.Query().Get("event") != "get_alarm_media_url" || u.Query().Get("capabilities_hex") != "aabb" || u.Query().Get("session_id") != "session" || req.Header["Authorization"] != "Bearer secret" || !req.NoRedirects {
+		t.Fatal("incorrect alarm request")
+	}
+	var body struct {
+		ClientData struct {
+			ID string `json:"id"`
+		} `json:"client_data"`
+	}
+	if err := json.Unmarshal(req.Body, &body); err != nil || body.ClientData.ID != "ringtone" {
+		t.Fatal("incorrect alarm body")
+	}
+	transport.response.Body = []byte(`{"result":{"phrase_result":{"commands":[{"type":"play_url","url":"https://example.test"}]}}}`)
+	if _, err := client.ResolveAlarmMusic(context.Background(), "ringtone", nil); err == nil {
+		t.Fatal("accepted unrelated command")
+	}
+	for _, status := range []int{401, 403, 503} {
+		transport.response.StatusCode = status
+		if _, err := client.ResolveAlarmMusic(context.Background(), "ringtone", nil); err == nil {
+			t.Fatalf("accepted alarm HTTP %d", status)
+		}
+	}
+}
+
 func TestWatchControlUnsupportedDoesNotDisconnect(t *testing.T) {
 	socket := &controlTestSocket{frames: [][]byte{controlTestFrame(999, ""), controlTestFrame(10, `{"commands":[]}`)}}
 	client, err := New(Config{BaseURL: "https://example.test", Transport: &controlTestTransport{socket: socket}})

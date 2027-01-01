@@ -495,6 +495,7 @@ marusia: $(PACKAGER_TARGET)
 	cp -R apps/marusia/ui/. $(APPDIR)/org.capsulad.marusia/ui/
 	mkdir -p $(APPDIR)/org.capsulad.marusia/proto
 	cp apps/marusia/proto/media.protoset $(APPDIR)/org.capsulad.marusia/proto/
+	cp apps/marusia/proto/clock.protoset $(APPDIR)/org.capsulad.marusia/proto/
 	@$(MAKE) check-target-toolchain
 	@if [ "$(GOOS)" = linux ]; then sh tools/stage-manifest-abi.sh $(APPDIR)/org.capsulad.marusia/manifest.toml "$(TARGET_ABI)"; fi
 	@$(MAKE) check-target-toolchain

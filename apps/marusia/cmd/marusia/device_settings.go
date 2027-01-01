@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"capsulad/apps/marusia/internal/settings"
 	"capsulad/apps/marusia/internal/vkclient"
 )
 
@@ -192,11 +193,79 @@ func reconcileStockTimers(ctx context.Context, c settingsCall, raw []stockTimer,
 	return nil
 }
 
+func stockBluetooth(ctx context.Context, client settingsCall, active bool, conversation string, payload []byte) error {
+	if !active || conversation == "" {
+		return errors.New("Bluetooth requires an active voice turn")
+	}
+	var command struct {
+		On *bool `json:"turn_on"`
+	}
+	if json.Unmarshal(payload, &command) != nil || command.On == nil {
+		return errors.New("bluetooth_pair requires boolean turn_on")
+	}
+	action := "SPEAKER_BLUETOOTH_OFF"
+	if *command.On {
+		action = "SPEAKER_BLUETOOTH_PAIR"
+	}
+	return client.CallJSON(ctx, "", "capsulad.framework.v1.AssistantService", "ControlSpeaker",
+		map[string]any{"conversationId": conversation, "bluetooth": action}, nil, 10*time.Second)
+}
+
+func (a *app) alarmRingtone() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.values.AlarmRingtone
+}
+
+// Stock resolves the first entry's id, not music_id. Keep the opaque ID
+// separate from connection settings so changing it cannot restart /connect.
+func (a *app) updateAlarmRingtone(ctx context.Context, payload []byte) error {
+	var table struct {
+		Ringtones []struct {
+			ID string `json:"id"`
+		} `json:"alarm_ringtones"`
+	}
+	if json.Unmarshal(payload, &table) != nil || strings.TrimSpace(string(payload)) == "null" {
+		return errors.New("invalid alarm music settings")
+	}
+	var id string
+	if len(table.Ringtones) > 0 {
+		id = table.Ringtones[0].ID
+		if strings.TrimSpace(id) == "" || len(id) > 256 {
+			return errors.New("invalid alarm ringtone ID")
+		}
+	}
+	a.control.settingsMu.Lock()
+	defer a.control.settingsMu.Unlock()
+	a.mu.Lock()
+	current, revision := a.values.AlarmRingtone, a.revision
+	a.mu.Unlock()
+	if id == current {
+		return nil
+	}
+	value, _ := json.Marshal(id)
+	for attempt := 0; ; attempt++ {
+		if revision == 0 || a.env.AppID == "" {
+			return errors.New("alarm settings not initialized")
+		}
+		err := a.putTextSetting(ctx, settings.KeyAlarmRingtone, strconv.FormatUint(revision, 10), value)
+		if err == nil || attempt != 0 || !staleRevision(err) {
+			return err
+		}
+		revision, err = a.settingsRevision(ctx)
+		if err != nil {
+			return err
+		}
+	}
+}
+
 func (d *device) settingsCommand(ctx context.Context, cmd vkclient.Command) error {
 	if d == nil || d.a == nil || d.a.client == nil {
 		return errors.New("device settings unavailable")
 	}
 	switch cmd.TypeURL {
+	case "bluetooth_pair":
+		return stockBluetooth(ctx, d.a.client, d.active, d.conversationID, cmd.Payload)
 	case "timer", "set_timers_table":
 		var entries []stockTimer
 		if cmd.TypeURL == "timer" {
@@ -315,7 +384,9 @@ func (d *device) settingsCommand(ctx context.Context, cmd vkclient.Command) erro
 		}
 		_, err := d.a.client.SetAssistantLights(ctx, s.Enabled, nil)
 		return err
-	case "alarms_settings_v1", "alarm_music_settings_v1", "reminder", "reminder_cancel", "reminder_stop_ringing":
+	case "alarm_music_settings_v1":
+		return d.a.updateAlarmRingtone(ctx, cmd.Payload)
+	case "alarms_settings_v1", "reminder", "reminder_cancel", "reminder_stop_ringing":
 		return d.alarmCommand(ctx, cmd)
 	default:
 		return fmt.Errorf("unsupported stock settings command %q", cmd.TypeURL)

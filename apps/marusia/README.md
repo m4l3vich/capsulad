@@ -303,22 +303,27 @@ Seeking within a track requires a provider that advertises seek.
 
 Timer updates go to Clock. Alarm tables and `/account/settings/v1/reminders`
 snapshots replace separate groups of Marusia alarms. Weekly times follow the device
-timezone. The standard alarm chime plays offline.
+timezone. Marusia saves the first `alarm_ringtones[].id` from `alarm_music_settings_v1`,
+not a track or playback URL. When Clock rings an alarm, Marusia requests
+`get_alarm_media_url` for that ID and streams the returned `alarm_media_url`. Clock
+renews the six-second lease every three seconds. Dismissal cancels pending work.
+Missing settings, timeouts, playback failure or failed renewal leave Clock in charge
+of the offline chime. Reminders always use the chime.
 
 ## Remaining stock parity gaps
 
 | Area | Current behavior | What would close the gap |
 |---|---|---|
-| Alarm music | Clock plays its own chime. The app does not resolve stock ringtone or music IDs. | Verify how the service resolves an ID to playable audio and when it expires. Keep the offline chime when resolution fails. |
 | Lighting and night mode | Static night lights and clock brightness work. Stock ring and digit animations and scheduled night-mode profiles do not. | Map the stock payloads to framework presentations and verify interruption, dismissal and baseline restoration on each board. |
 | Stopwatch and whisper mode | No standalone command was identified in the supplied builds. | Obtain a redacted example of the service response to each request before assigning command names or fields. Fat has no stopwatch service. |
 | Playback | Marusia cannot seek inside its own streams. It can forward seek to another provider. Encrypted HLS, fMP4 HLS and MP4 AAC are unsupported. | Verify the containers and seek semantics used by the service before adding decoder dependencies. |
 | Client state | Requests report local audio, clock and Marusia or Bluetooth playback state. They do not fully report third-party players, in-flight phrase progress, paired stereo or unread notifications. | Compare redacted stock requests with the corresponding speaker state. Do not invent values for unavailable state. |
 
-**Permission boundary:** the app does not initiate Bluetooth pairing or accept remote
-microphone control. Keep pairing under local operator control and require local
-activation for listening. Changing either policy requires a separate permission
-and consent review, not just another command handler.
+**Bluetooth:** During a local voice turn, `bluetooth_pair` with `turn_on: true`
+opens pairing. `false` turns off speaker mode and disconnects the source. The framework
+also supports enabling without pairing and disconnecting without disabling. Separate
+Marusia commands for those actions have not been identified. A control push alone cannot
+authorize Bluetooth changes. Microphone mute remains a hardware control.
 
 **Live verification:** check control reconnect and acknowledgements, follow-up and
 flow-mode callbacks, playlist continuation, shuffle and repeat against an authenticated

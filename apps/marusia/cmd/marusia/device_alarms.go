@@ -32,6 +32,7 @@ type managedRing struct {
 	Days    uint32 `json:"weekdayMask,omitempty"`
 	Seconds int64  `json:"localTimeSeconds,omitempty"`
 	Label   string `json:"label"`
+	Music   string `json:"musicQuery,omitempty"`
 }
 
 func replaceStockRings(ctx context.Context, c settingsCall, prefix string, items []stockAlarm) error {
@@ -43,9 +44,10 @@ func replaceStockRings(ctx context.Context, c settingsCall, prefix string, items
 		if a.ID == "" || a.First < 0 || a.First > math.MaxInt64/1000 {
 			return errors.New("invalid alarm id or timestamp")
 		}
-		r := managedRing{ID: prefix + a.ID, At: a.First * 1000, Label: "Marusia alarm"}
+		r := managedRing{ID: prefix + a.ID, At: a.First * 1000, Label: "Marusia alarm", Music: "marusia:alarm"}
 		if prefix == reminderPrefix {
 			r.Label = "Marusia reminder"
+			r.Music = ""
 		}
 		for _, day := range a.Weekdays {
 			if day < 0 || day > 6 {

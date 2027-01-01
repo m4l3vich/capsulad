@@ -134,7 +134,9 @@ The AirPlay receiver's incoming network surface is daemon-mediated.
   without logging the serial value. The `Invalid 'x-device-sn'` rejection remains legible, directs
   operators to the `serial` setting and the framework-reported serial, and preserves the original
   gRPC status; when no source resolves, the warning names that setting. It fetches the HTTPS TTS
-  URL that endpoint returns. Nothing is sent when the app is not selected or idle. With a session
+  URL that endpoint returns. A configured run can maintain an authenticated control socket
+  between turns. At ring time it sends the selected ringtone ID to the vendor and streams
+  the returned media. It does not cache alarm tracks. With a session
   configured the app validates it without an attach; only a device without a session sends the
   provisioning attach, which carries the device serial and the configured `xtoken_id` (empty when
   unset) and whose refusal is logged. A turn with no recognised text and no command is reported as

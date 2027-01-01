@@ -203,8 +203,18 @@ feedback.
   conversation; mute sets the durable master to zero and unmute restores the preceding nonzero
   level only if no intervening volume write superseded it. At volume zero the normal microphone
   audio admission gate still applies, so a spoken unmute cannot bypass that gate; use a physical
-  volume control or the administrator UI to restore sound. Assistant Bluetooth pairing is not
-  exposed: the administrator's discoverability and incoming-connection preferences remain in force.
+  volume control or the administrator UI to restore sound. The assistant cannot mute or
+  unmute the hardware microphone on Mini or Fat.
+- Only the assistant handling a local wakeword or touch turn may enable Bluetooth speaker
+  mode, open pairing, turn speaker mode off or disconnect the phone. Pairing gives two blue
+  pulses and a `bt` indication where available. Its two-minute window outlasts the turn;
+  repeating the request restarts it. Speaker mode stays on afterward. An administrator can
+  change discoverability independently. Turning speaker mode off closes pairing and drops
+  the source without powering down BLE. Disconnect alone retains the bond and preferences.
+- Clock owns Marusia alarm timing, the ringing indication and dismissal. When an alarm
+  rings, Marusia resolves the current ringtone and streams it under a renewable lease.
+  If startup or renewal fails, Clock plays its local chime while the alert remains active.
+  Dismissal cancels resolution or playback. Reminders use the local chime.
   The assistants present named framework ring states through the normal ring
   capture. Listening remains visibly lit at zero level. RK3308 Mini stock
   optionally replays the installed listening intro once, then selects a stock
@@ -582,8 +592,8 @@ feedback.
   control characters, persisted by BlueZ as the adapter alias and advertised without a power cycle.
   The provisioning AP SSID is derived from this name only when the AP is (re)started, and uses its
   first 32 UTF-8 bytes on a rune boundary (a Wi-Fi SSID cannot carry more), so a rename while the
-  AP is up takes effect on the next raise. Apps cannot change adapter exposure or the advertised name:
-  there is no framework RPC for either.
+  AP is up takes effect on the next raise. Apps cannot rename the adapter. Only the local
+  assistant grant described above allows an app to change Bluetooth exposure.
   A source PulseAudio is actively streaming is not torn down
   to switch owners; the switch completes after it disconnects, while an idle PulseAudio module set is
   retired as soon as the native sink is armed even if a source is merely connected or paused. A

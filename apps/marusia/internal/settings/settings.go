@@ -30,6 +30,7 @@ const (
 	KeySessionSecret  = "session_secret"
 	KeySessionFile    = "session_file"
 	KeyLastAuthStatus = "last_auth_status"
+	KeyAlarmRingtone  = "alarm_ringtone_id"
 	KeyAudioFormat    = "audio_format"
 	KeyClientVersion  = "client_version"
 	KeyKeyword        = "keyword"
@@ -96,6 +97,7 @@ type Values struct {
 	SessionSecret  string
 	SessionFile    string
 	LastAuthStatus string
+	AlarmRingtone  string
 	AudioFormat    string
 	ClientVersion  string
 	Keyword        string
@@ -157,6 +159,8 @@ func Read(changed *capsulad.SettingsChanged) (Values, error) {
 			values.SessionFile = text
 		case KeyLastAuthStatus:
 			values.LastAuthStatus = text
+		case KeyAlarmRingtone:
+			values.AlarmRingtone = text
 		case KeyAudioFormat:
 			values.AudioFormat = text
 		case KeyClientVersion:

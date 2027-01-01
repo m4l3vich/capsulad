@@ -301,7 +301,7 @@ func (a *app) recordAuthStatus(ok bool, detail string) {
 		if revision == 0 {
 			return
 		}
-		callErr := a.putAuthStatus(base, strconv.FormatUint(revision, 10), valueJSON)
+		callErr := a.putTextSetting(base, settings.KeyLastAuthStatus, strconv.FormatUint(revision, 10), valueJSON)
 		if callErr == nil {
 			a.mu.Lock()
 			a.lastStatusWrite = text
@@ -322,12 +322,12 @@ func (a *app) recordAuthStatus(ok bool, detail string) {
 	log.Printf("marusia: could not record the auth status; a newer settings revision won")
 }
 
-func (a *app) putAuthStatus(base context.Context, expectedRevision string, valueJSON []byte) error {
+func (a *app) putTextSetting(base context.Context, key, expectedRevision string, valueJSON []byte) error {
 	request := map[string]any{
 		"appId":            a.env.AppID,
 		"expectedRevision": expectedRevision,
 		"changes": []any{
-			map[string]any{"key": settings.KeyLastAuthStatus, "valueJson": string(valueJSON)},
+			map[string]any{"key": key, "valueJson": string(valueJSON)},
 		},
 	}
 	callCtx, cancel := context.WithTimeout(base, 10*time.Second)
@@ -337,8 +337,11 @@ func (a *app) putAuthStatus(base context.Context, expectedRevision string, value
 		return err
 	}
 	a.mu.Lock()
-	if revision, ok := revisionOf(response["revision"]); ok && revision > a.revision {
+	if revision, ok := revisionOf(response["revision"]); ok && revision >= a.revision {
 		a.revision = revision
+		if key == settings.KeyAlarmRingtone {
+			_ = json.Unmarshal(valueJSON, &a.values.AlarmRingtone)
+		}
 	}
 	a.mu.Unlock()
 	return nil

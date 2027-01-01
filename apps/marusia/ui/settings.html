@@ -233,7 +233,7 @@
     advanced.appendChild(buildSessionPair());
     advanced.appendChild(buildCoordinates());
     (schema.settings || []).forEach(function (def) {
-      if (!def || !def.key || def.key === 'vk_access_token' || def.key === 'last_auth_status' || def.key === 'session_id' || def.key === 'session_secret' || def.key === 'latitude' || def.key === 'longitude') return;
+      if (!def || !def.key || def.key === 'vk_access_token' || def.key === 'last_auth_status' || def.key === 'alarm_ringtone_id' || def.key === 'session_id' || def.key === 'session_secret' || def.key === 'latitude' || def.key === 'longitude') return;
       advanced.appendChild(buildField(def));
     });
     advancedBuilt = true;

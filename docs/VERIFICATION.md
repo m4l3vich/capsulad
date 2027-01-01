@@ -636,6 +636,12 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
   for `first_time`, local seconds after midnight for `alarm_time`, and Sunday as day 0.
   This is protocol evidence, not a successful live session. Check socket reconnect,
   lazy playlists, cue timing, installed codec libraries and actual playback on each image.
+- Host coverage for local assistant Bluetooth commands uses a simulated adapter. Check
+  actual pairing visibility, disconnect without bond loss and BLE continuity on each board.
+  Marusia alarm tests use a scripted vendor response and local lease checks. Live ringtone
+  resolution, audible handoff to Clock and physical dismissal still need device evidence.
+  The [offline codec inventory](HARDWARE.md#offline-codec-library-inventory) records image
+  evidence separately from host FFmpeg and Alpine FDK AAC fixture decoding.
 - Focused host race tests cover false-detection context and mute/enable generation, explicit
   save and replay refusal, per-model retraining input, and activation-scoped speaker commands.
   OpenCapsula has host regressions for ordered alarm snapshots, reconnect and same-origin alarm

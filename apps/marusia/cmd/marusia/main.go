@@ -69,6 +69,7 @@ func main() {
 	if err := a.serveMusic(); err != nil {
 		log.Printf("marusia: media service: %v", err)
 	}
+	a.serveAlarm()
 	client.SetHandlers(capsulad.Handlers{
 		Ready: func() {
 			log.Printf("marusia: ready; %s", a.summary())
@@ -131,6 +132,7 @@ type app struct {
 	fetch          *media.Fetch
 	control        deviceControl
 	music          musicPlayer
+	alarm          alarmPlayer
 	async          sync.WaitGroup
 	stopping       bool
 	protocolMu     sync.Mutex
@@ -449,17 +451,6 @@ func (a *app) releaseInput(released *capsulad.InputReleased) {
 }
 
 func (a *app) applySettings(changed *capsulad.SettingsChanged) {
-	if changed != nil && changed.Revision != 0 {
-		a.mu.Lock()
-		current := a.revision
-		stale := changed.Revision < current
-		a.mu.Unlock()
-		if stale {
-			log.Printf("marusia: settings revision=%d ignored; current revision is %d",
-				changed.Revision, current)
-			return
-		}
-	}
 	values, err := settings.Read(changed)
 	if err != nil {
 		log.Printf("marusia: settings rejected: %v", err)
@@ -474,6 +465,10 @@ func (a *app) applySettings(changed *capsulad.SettingsChanged) {
 		log.Printf("marusia: %s", warning)
 	}
 	a.mu.Lock()
+	if changed != nil && changed.Revision != 0 && changed.Revision < a.revision {
+		a.mu.Unlock()
+		return
+	}
 	configChanged := !reflect.DeepEqual(a.cfg, config)
 	a.values = values
 	a.cfg = config
