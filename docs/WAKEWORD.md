@@ -131,7 +131,15 @@ error rather than reinterpreted.
   the whole `wakeword` directory) is the deliberate reset that seeds again. A bundled artifact
   without `input_audio` provenance keeps the unverified-threshold rule above; its bytes and
   calibration are never relabelled. Synthetic training gates certify only the synthetic and corpus
-  splits, not live-microphone recall or daily false-alarm rate on a physical speaker.
+  splits, not live-microphone recall or daily false-alarm rate on a physical speaker. Upgrades from
+  v1.1.0 use the self-contained POSIX-shell migration script
+  `deploy/migrations/v1.1.0-bundled-wakewords.sh` while the daemon is stopped: it replaces an
+  untouched v1.1.0 bundled `word.personal.json` (verified by exact digest) with `word.marusya.json`,
+  preserves user-retrained models and existing `word.marusya.json`/`word.krysa.json` files, adds
+  `word.krysa.json` when absent and within the eight-word cap, updates any explicit `wakewords`
+  list in `settings.json` without changing the legacy `null` state, and relies on deploy's global
+  SHA-256 ledger (`<data-dir>/migrations.applied`) so re-deploying the same bundle never resurrects
+  a deleted wakeword.
 
 ## Numerical and device evidence
 

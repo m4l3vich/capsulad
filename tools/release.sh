@@ -116,7 +116,11 @@ local-installer)
     dir=build/installer-artifacts
     mkdir -p "$ROOT/$dir"
     out=$(mktemp -d "$ROOT/$dir/$PLATFORM.XXXXXX")
-    sh "$ROOT/tools/release.sh" core --libc "$LIBC" --platform "$PLATFORM" --out "$out" --profile "$PROFILE" --version "$VERSION"
+    if [ -n "$MIGRATION_SCRIPT" ]; then
+        sh "$ROOT/tools/release.sh" core --libc "$LIBC" --platform "$PLATFORM" --out "$out" --profile "$PROFILE" --version "$VERSION" --migration-script "$MIGRATION_SCRIPT"
+    else
+        sh "$ROOT/tools/release.sh" core --libc "$LIBC" --platform "$PLATFORM" --out "$out" --profile "$PROFILE" --version "$VERSION"
+    fi
     sh "$ROOT/tools/release.sh" apps --libc "$LIBC" --platform "$PLATFORM" --out "$out" --profile "$PROFILE" --version "$VERSION" --core "$VERSION"
     printf 'Run from the repository root:\n  %s -artifacts %s\n' "$installer" "${out#"$ROOT/"}"
     ;;

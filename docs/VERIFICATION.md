@@ -536,8 +536,14 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
   `framework.dsp.v1`) are validated and built into an ensemble, seeded byte-identically into a fresh
   model store, advertised live and unbound, refused when the store already exists, suppressed by an
   explicit `wakewords` list or a legacy artifact, and not resurrected after partial or full deletion
-  and restart. These are host tests; no device run of the bundled synthetic artifacts has been
-  recorded.
+  and restart. The self-contained v1.1.0 upgrade migration script
+  (`deploy/migrations/v1.1.0-bundled-wakewords.sh`) and deploy's global SHA-256 migration hash
+  deduplication (`<data-dir>/migrations.applied`) are host-tested across fresh installs, version
+  gating, untouched v1.1.0 `word.personal.json` replacement (byte-for-byte parity with
+  `internal/wakeword/defaults/`), explicit `settings.json` binding rewrites, user-retrained
+  preservation, existing target preservation, 8-word cap enforcement, unmigrated legacy `model.json`,
+  repeat-deploy skipping, updated-script re-execution and failure non-recording. These are host
+  tests; no device run of the bundled synthetic artifacts or migration script has been recorded.
 - Live package install, replace and remove through the daemon, and the browser Apps page, are
   exercised on the simulator/host, including the running-app refusal and the stopped-daemon
   on-disk fallback. Device installation is recorded above with its own proof level.

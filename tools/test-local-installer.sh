@@ -47,3 +47,13 @@ for message in 'building core' 'building apps' 'building installer' 'staged core
     "  ./build/installer/darwin-arm64/capsulad-installer -artifacts $1"; do
     grep -Fx "$message" stderr >/dev/null
 done
+
+# Forwarding --migration-script stages migration/migrate.sh into the local bundle.
+printf '#!/bin/sh\nexit 0\n' > "$tmp/migrate.sh"
+PATH="$tmp/fake-bin:$PATH" sh tools/release.sh local-installer \
+    --platform mini-rockchip-stock --profile release --version 1.2.3 \
+    --migration-script "$tmp/migrate.sh" >stdout2 2>stderr2
+if [ -s stdout2 ]; then
+    echo 'local-installer with migration leaked human-readable output to stdout' >&2
+    exit 1
+fi

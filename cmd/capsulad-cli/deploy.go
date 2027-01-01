@@ -5,6 +5,8 @@ import (
 	"capsulad/internal/platformslug"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -61,8 +63,9 @@ var (
 
 	daemonBinaryName    = "capsulad"
 	cliBinaryName       = "capsulad-cli"
-	migrationDirName    = "migration"
-	migrationScriptName = "migrate.sh"
+	migrationDirName          = "migration"
+	migrationScriptName       = "migrate.sh"
+	appliedMigrationsFileName = "migrations.applied"
 
 	// extractionRatio estimates the unpacked size of a bundle archive as a
 	// multiple of its compressed size. Deploy bundles are Go binaries, which
@@ -1447,9 +1450,12 @@ func (d *deployment) apply() error {
 // runMigration executes the bundle's optional custom migration script once,
 // with the daemon stopped and after packages, runtime files and binaries are
 // installed. It runs through /bin/sh so an archive extracted without an
-// execute bit still works. The script sees the deployment's own data
-// directory, platform and versions, never a CAPSULAD_* value inherited from
-// the operator.
+// execute bit still works. The bundle's migration directory is hashed with
+// SHA-256 and compared against <data-dir>/migrations.applied: a migration whose
+// exact hash already succeeded on this data directory is skipped automatically,
+// and a newly completed migration records its hash atomically only after exit 0.
+// The script sees the deployment's own data directory, platform, versions and
+// migration hash, never a CAPSULAD_* value inherited from the operator.
 func (d *deployment) runMigration() error {
 	if d.migrationSrc == "" {
 		return nil
@@ -1463,11 +1469,24 @@ func (d *deployment) runMigration() error {
 	if err != nil {
 		return fmt.Errorf("resolve migration script %s: %w", d.migrationSrc, err)
 	}
+	hash, err := migrationDirSHA256(filepath.Dir(script))
+	if err != nil {
+		return fmt.Errorf("hash migration %s: %w", d.migrationSrc, err)
+	}
+	appliedPath := filepath.Join(d.dataDir, appliedMigrationsFileName)
+	applied, err := readAppliedMigrations(appliedPath)
+	if err != nil {
+		return fmt.Errorf("read applied migrations %s: %w", appliedPath, err)
+	}
+	if applied[hash] {
+		fmt.Printf("migration script %s already applied (%s); skipping\n", d.migrationSrc, hash[:12])
+		return nil
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), migrationTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "/bin/sh", script)
 	cmd.Dir = d.dataDir
-	cmd.Env = migrationEnv(d.dataDir, d.platform, d.migrationFrom, d.migrationTo)
+	cmd.Env = migrationEnv(d.dataDir, d.platform, d.migrationFrom, d.migrationTo, hash)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {
@@ -1476,19 +1495,140 @@ func (d *deployment) runMigration() error {
 		}
 		return fmt.Errorf("migration script %s failed: %w", d.migrationSrc, err)
 	}
-	fmt.Printf("migration script %s completed\n", d.migrationSrc)
+	if err := recordAppliedMigration(appliedPath, hash); err != nil {
+		return fmt.Errorf("record applied migration %s: %w", appliedPath, err)
+	}
+	fmt.Printf("migration script %s completed (%s)\n", d.migrationSrc, hash[:12])
+	return nil
+}
+
+// migrationDirSHA256 computes a deterministic SHA-256 digest over every regular
+// non-AppleDouble file in dir, ordered by slash-normalized relative path, so
+// modifying migrate.sh or any helper file beside it produces a new digest.
+func migrationDirSHA256(dir string) (string, error) {
+	var rels []string
+	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if path == dir {
+			return nil
+		}
+		if isAppleDouble(entry.Name()) {
+			if entry.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if entry.Type()&os.ModeSymlink != 0 {
+			return fmt.Errorf("symlink %s is not supported", path)
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		if !entry.Type().IsRegular() {
+			return fmt.Errorf("%s is not a regular file", path)
+		}
+		rel, err := filepath.Rel(dir, path)
+		if err != nil {
+			return err
+		}
+		rels = append(rels, filepath.ToSlash(rel))
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	sort.Strings(rels)
+	h := sha256.New()
+	for _, rel := range rels {
+		raw, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(rel)))
+		if err != nil {
+			return "", err
+		}
+		fmt.Fprintf(h, "%s\x00%d\x00", rel, len(raw))
+		_, _ = h.Write(raw)
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func readAppliedMigrations(path string) (map[string]bool, error) {
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return map[string]bool{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]bool{}
+	for _, line := range strings.Split(string(raw), "\n") {
+		entry := strings.TrimSpace(line)
+		if entry == "" || strings.HasPrefix(entry, "#") {
+			continue
+		}
+		out[entry] = true
+	}
+	return out, nil
+}
+
+func recordAppliedMigration(path, hash string) error {
+	existing, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	var b strings.Builder
+	seen := false
+	for _, line := range strings.Split(string(existing), "\n") {
+		entry := strings.TrimSpace(line)
+		if entry == "" {
+			continue
+		}
+		if entry == hash {
+			seen = true
+		}
+		b.WriteString(entry)
+		b.WriteByte('\n')
+	}
+	if !seen {
+		b.WriteString(hash)
+		b.WriteByte('\n')
+	}
+	tmp := path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := f.WriteString(b.String()); err != nil {
+		f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
 	return nil
 }
 
 // migrationEnv inherits the operator's environment but replaces the identity
 // values this deployment defines, so a stale shell setting cannot redirect the
 // script to another installation.
-func migrationEnv(dataDir, platform, fromVersion, toVersion string) []string {
+func migrationEnv(dataDir, platform, fromVersion, toVersion, migrationHash string) []string {
 	env := os.Environ()
 	kept := env[:0]
 	for _, kv := range env {
 		if strings.HasPrefix(kv, "CAPSULAD_DATA_DIR=") || strings.HasPrefix(kv, "CAPSULAD_PLATFORM=") ||
-			strings.HasPrefix(kv, "CAPSULAD_FROM_VERSION=") || strings.HasPrefix(kv, "CAPSULAD_TO_VERSION=") {
+			strings.HasPrefix(kv, "CAPSULAD_FROM_VERSION=") || strings.HasPrefix(kv, "CAPSULAD_TO_VERSION=") ||
+			strings.HasPrefix(kv, "CAPSULAD_MIGRATION_SHA256=") {
 			continue
 		}
 		kept = append(kept, kv)
@@ -1499,6 +1639,9 @@ func migrationEnv(dataDir, platform, fromVersion, toVersion string) []string {
 	}
 	if toVersion != "" {
 		kept = append(kept, "CAPSULAD_TO_VERSION="+toVersion)
+	}
+	if migrationHash != "" {
+		kept = append(kept, "CAPSULAD_MIGRATION_SHA256="+migrationHash)
 	}
 	return kept
 }

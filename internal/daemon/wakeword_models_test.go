@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -1042,4 +1043,247 @@ func TestUpdateSettingsOwnedEmptyWakewordsIsExplicit(t *testing.T) {
 	if got := reopened.Get().Values.Wakewords; got == nil {
 		t.Fatal("a clone turned the explicit empty list into the legacy state")
 	}
+}
+
+// TestMigrateBundledWakewordsFromV110 exercises the self-contained POSIX shell
+// migration script (deploy/migrations/v1.1.0-bundled-wakewords.sh) across fresh
+// installs, version gating, untouched v1.1.0 defaults, explicit per-word
+// bindings, user-retrained models, existing target artifacts, full 8-word
+// stores and unmigrated legacy model.json.
+func TestMigrateBundledWakewordsFromV110(t *testing.T) {
+	scriptPath, err := filepath.Abs(filepath.Join("..", "..", "deploy", "migrations", "v1.1.0-bundled-wakewords.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(scriptPath); err != nil {
+		t.Fatalf("migration script missing at %s: %v", scriptPath, err)
+	}
+	oldPersonal, err := exec.Command("git", "show", "v1.1.0:internal/wakeword/defaults/word.personal.json").Output()
+	if err != nil {
+		t.Skipf("v1.1.0 tag not reachable via git: %v", err)
+	}
+	artifacts, err := wakeword.BundledArtifacts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundledByID := map[string][]byte{}
+	for _, a := range artifacts {
+		bundledByID[a.ID] = a.Raw
+	}
+	marusyaRaw, okM := bundledByID["word.marusya"]
+	krysaRaw, okK := bundledByID["word.krysa"]
+	if !okM || !okK {
+		t.Fatal("bundled word.marusya and word.krysa are required")
+	}
+
+	customPersonal, err := json.Marshal(wakeword.NewClassifier("word.personal", "Маруся", "ru", 999))
+	if err != nil {
+		t.Fatal(err)
+	}
+	customMarusya, err := json.Marshal(wakeword.NewClassifier("word.marusya", "Custom Marusya", "ru", 777))
+	if err != nil {
+		t.Fatal(err)
+	}
+	customKrysa, err := json.Marshal(wakeword.NewClassifier("word.krysa", "Custom Krysa", "ru", 888))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runScript := func(t *testing.T, dir, fromVersion string) string {
+		t.Helper()
+		cmd := exec.Command("/bin/sh", scriptPath)
+		cmd.Dir = dir
+		env := append(os.Environ(), "CAPSULAD_DATA_DIR="+dir)
+		if fromVersion != "" {
+			env = append(env, "CAPSULAD_FROM_VERSION="+fromVersion)
+		}
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("migration script failed: %v\n%s", err, out)
+		}
+		return string(out)
+	}
+	writeModelFile := func(t *testing.T, dir, id string, raw []byte) {
+		t.Helper()
+		store := wakeword.NewModelStore(filepath.Join(dir, "wakeword", "models"))
+		if err := store.Write(id, raw); err != nil {
+			t.Fatal(err)
+		}
+	}
+	readModelFile := func(t *testing.T, dir, id string) ([]byte, bool) {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(dir, "wakeword", "models", id+".json"))
+		if os.IsNotExist(err) {
+			return nil, false
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw, true
+	}
+
+	t.Run("fresh install leaves models dir for first-boot seeding", func(t *testing.T) {
+		dir := t.TempDir()
+		out := runScript(t, dir, "")
+		if !strings.Contains(out, "fresh install") {
+			t.Fatalf("unexpected output: %s", out)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "wakeword", "models")); !os.IsNotExist(err) {
+			t.Fatalf("migration created models/ on fresh install: %v", err)
+		}
+		d := newWakewordTestDaemonAt(t, dir)
+		d.startWakewordEngine()
+		modelByID(t, d, "word.marusya")
+		modelByID(t, d, "word.krysa")
+	})
+
+	t.Run("version >= 1.2.0 skips without modifying store", func(t *testing.T) {
+		dir := t.TempDir()
+		writeModelFile(t, dir, "word.personal", oldPersonal)
+		out := runScript(t, dir, "1.2.0")
+		if !strings.Contains(out, "skipping") {
+			t.Fatalf("expected skip message, got: %s", out)
+		}
+		if _, exists := readModelFile(t, dir, "word.personal"); !exists {
+			t.Fatal("skipped run modified word.personal.json")
+		}
+		if _, exists := readModelFile(t, dir, "word.krysa"); exists {
+			t.Fatal("skipped run installed word.krysa.json")
+		}
+	})
+
+	t.Run("v1.1.0 default replaces word.personal with word.marusya and adds word.krysa byte-for-byte", func(t *testing.T) {
+		dir := t.TempDir()
+		writeModelFile(t, dir, "word.personal", oldPersonal)
+		settingsPath := filepath.Join(dir, "settings.json")
+		user, err := settings.OpenUser(settingsPath, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := user.Update(0, settings.UserSettings{WakewordEnabled: true}, []string{"wakeword_enabled"}); err != nil {
+			t.Fatal(err)
+		}
+
+		runScript(t, dir, "1.1.0")
+		if _, exists := readModelFile(t, dir, "word.personal"); exists {
+			t.Fatal("old bundled word.personal.json was not removed")
+		}
+		if got, ok := readModelFile(t, dir, "word.marusya"); !ok || string(got) != string(marusyaRaw) {
+			t.Fatal("word.marusya.json does not match internal/wakeword/defaults/word.marusya.json byte-for-byte")
+		}
+		if got, ok := readModelFile(t, dir, "word.krysa"); !ok || string(got) != string(krysaRaw) {
+			t.Fatal("word.krysa.json does not match internal/wakeword/defaults/word.krysa.json byte-for-byte")
+		}
+		reopened, err := settings.OpenUser(settingsPath, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if reopened.Get().Values.Wakewords != nil {
+			t.Fatalf("legacy nil wakewords list was rewritten: %+v", reopened.Get().Values.Wakewords)
+		}
+	})
+
+	t.Run("explicit wakewords binding migrates word.personal to word.marusya and adds disabled word.krysa", func(t *testing.T) {
+		dir := t.TempDir()
+		writeModelFile(t, dir, "word.personal", oldPersonal)
+		settingsPath := filepath.Join(dir, "settings.json")
+		user, err := settings.OpenUser(settingsPath, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := user.Update(0, settings.UserSettings{
+			Wakewords: []settings.WakewordBinding{
+				{ModelID: "word.personal", AppID: "org.capsulad.marusia", Enabled: true},
+			},
+		}, []string{"wakewords"}); err != nil {
+			t.Fatal(err)
+		}
+
+		runScript(t, dir, "1.1.0")
+		reopened, err := settings.OpenUser(settingsPath, nil, nil)
+		if err != nil {
+			t.Fatalf("settings.json invalid after migration: %v", err)
+		}
+		got := reopened.Get().Values.Wakewords
+		if len(got) != 2 ||
+			got[0] != (settings.WakewordBinding{ModelID: "word.marusya", AppID: "org.capsulad.marusia", Enabled: true}) ||
+			got[1] != (settings.WakewordBinding{ModelID: "word.krysa", AppID: "", Enabled: false}) {
+			t.Fatalf("migrated wakewords = %+v", got)
+		}
+	})
+
+	t.Run("user-retrained word.personal is preserved and word.krysa is added", func(t *testing.T) {
+		dir := t.TempDir()
+		writeModelFile(t, dir, "word.personal", customPersonal)
+
+		runScript(t, dir, "1.1.0")
+		if got, ok := readModelFile(t, dir, "word.personal"); !ok || string(got) != string(customPersonal) {
+			t.Fatal("user-retrained word.personal.json was modified")
+		}
+		if _, exists := readModelFile(t, dir, "word.marusya"); exists {
+			t.Fatal("word.marusya.json should not be installed when custom word.personal was kept")
+		}
+		if got, ok := readModelFile(t, dir, "word.krysa"); !ok || string(got) != string(krysaRaw) {
+			t.Fatal("bundled word.krysa.json was not added")
+		}
+	})
+
+	t.Run("existing word.marusya and word.krysa are never overwritten", func(t *testing.T) {
+		dir := t.TempDir()
+		writeModelFile(t, dir, "word.personal", oldPersonal)
+		writeModelFile(t, dir, "word.marusya", customMarusya)
+		writeModelFile(t, dir, "word.krysa", customKrysa)
+
+		runScript(t, dir, "1.1.0")
+		if _, exists := readModelFile(t, dir, "word.personal"); exists {
+			t.Fatal("old bundled word.personal.json was not removed")
+		}
+		if got, ok := readModelFile(t, dir, "word.marusya"); !ok || string(got) != string(customMarusya) {
+			t.Fatal("existing word.marusya.json was overwritten")
+		}
+		if got, ok := readModelFile(t, dir, "word.krysa"); !ok || string(got) != string(customKrysa) {
+			t.Fatal("existing word.krysa.json was overwritten")
+		}
+	})
+
+	t.Run("full 8-word store skips adding word.krysa", func(t *testing.T) {
+		dir := t.TempDir()
+		for i := range settings.MaxWakewordBindings {
+			id := fmt.Sprintf("word.slot%d", i)
+			raw, err := json.Marshal(wakeword.NewClassifier(id, id, "ru", uint64(i+1)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeModelFile(t, dir, id, raw)
+		}
+		out := runScript(t, dir, "1.1.0")
+		if !strings.Contains(out, "skipped word.krysa") {
+			t.Fatalf("expected cap skip message, got: %s", out)
+		}
+		if _, exists := readModelFile(t, dir, "word.krysa"); exists {
+			t.Fatal("word.krysa.json was added beyond the 8-word cap")
+		}
+	})
+
+	t.Run("unmigrated legacy model.json matching v1.1.0 is replaced with both bundled words", func(t *testing.T) {
+		dir := t.TempDir()
+		legacy := filepath.Join(dir, "wakeword", "model.json")
+		if err := os.MkdirAll(filepath.Dir(legacy), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(legacy, oldPersonal, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		runScript(t, dir, "1.1.0")
+		if _, err := os.Stat(legacy); !os.IsNotExist(err) {
+			t.Fatalf("legacy model.json still present: %v", err)
+		}
+		if got, ok := readModelFile(t, dir, "word.marusya"); !ok || string(got) != string(marusyaRaw) {
+			t.Fatal("bundled word.marusya.json missing after legacy migration")
+		}
+		if got, ok := readModelFile(t, dir, "word.krysa"); !ok || string(got) != string(krysaRaw) {
+			t.Fatal("bundled word.krysa.json missing after legacy migration")
+		}
+	})
 }

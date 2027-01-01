@@ -253,12 +253,17 @@ space on the 78.5 MiB partition that already holds the daemon.
 
 `migration/migrate.sh` is validated with `sh -n` before the daemon is stopped and executed
 through `/bin/sh` as root once the installed stack is in place, with the daemon still stopped.
-Its working directory is the data directory and it receives `CAPSULAD_DATA_DIR` and
-`CAPSULAD_PLATFORM`; `CAPSULAD_FROM_VERSION` and `CAPSULAD_TO_VERSION` are added when the
-caller supplies them. `update apply` supplies the running version and the requested release
-automatically; a manual `deploy` can pass `-migration-from-version` and
-`-migration-to-version`. Helper files beside it stay accessible through `$0`. It has a 5-minute
-timeout and its output goes to the deployment log (and
+Before running it, the deployer computes a deterministic SHA-256 digest over the bundle's
+`migration/` directory (every regular file ordered by relative path, ignoring AppleDouble `._*`
+entries) and compares it against `<data-dir>/migrations.applied`. A migration whose exact digest
+is already recorded is skipped automatically; a successful exit 0 atomically appends the digest
+to `<data-dir>/migrations.applied`, while a failure leaves the ledger unchanged so retrying the
+deployment runs it again. Its working directory is the data directory and it receives
+`CAPSULAD_DATA_DIR`, `CAPSULAD_PLATFORM` and `CAPSULAD_MIGRATION_SHA256`; `CAPSULAD_FROM_VERSION`
+and `CAPSULAD_TO_VERSION` are added when the caller supplies them. `update apply` supplies the
+running version and the requested release automatically; a manual `deploy` can pass
+`-migration-from-version` and `-migration-to-version`. Helper files beside it stay accessible
+through `$0`. It has a 5-minute timeout and its output goes to the deployment log (and
 therefore to `<data-dir>/update.log` during an official update). A non-zero exit aborts the
 deployment, restores the replaced files and restarts the previous stack, but data the script
 already changed is not rolled back: write migrations to be idempotent or self-recovering. A
