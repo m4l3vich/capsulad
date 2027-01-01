@@ -542,6 +542,10 @@ var mcpToolCatalogue = []mcpTool{
 		objectSchema(map[string]any{"path": strProp("store-relative asset path")}, "path"), mcpDeleteAsset),
 }
 
+func init() {
+	mcpToolCatalogue = append(mcpToolCatalogue, mcpControlTools()...)
+}
+
 // --- read handlers ---------------------------------------------------------
 
 func mcpGetStatus(ctx context.Context, s *Server, _ *mcpSession, _ json.RawMessage) (*mcpToolResult, *mcpError) {

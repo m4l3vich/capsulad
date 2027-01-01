@@ -74,7 +74,7 @@ func TestMCPAssistantAdvertisesOnlyItsToolVariants(t *testing.T) {
 		names = append(names, name)
 		schemas[name] = tool["inputSchema"].(map[string]any)["properties"].(map[string]any)
 	}
-	want := []string{"get_status", "get_certificate", "get_state", "update_settings", "launch_app", "stop_run", "media_command", "clock_command"}
+	want := []string{"get_status", "get_certificate", "get_state", "update_settings", "launch_app", "stop_run", "media_command", "clock_command", "ring_get_settings", "ring_update_settings", "list_sensors", "read_sensor", "dismiss"}
 	if !slices.Equal(names, want) {
 		t.Fatalf("assistant tools = %v, want %v", names, want)
 	}
@@ -165,23 +165,23 @@ func TestMCPAssistantRejectsPrivilegedCalls(t *testing.T) {
 		"delete_asset":        assetPath,
 		"begin_upload":        map[string]any{"kind": "asset", "path": "denied.wav"},
 		"upload_chunk":        map[string]any{"upload_id": staged, "content_base64": "dGVzdA=="},
-		"complete_upload":    map[string]any{"upload_id": staged},
-		"abort_upload":       map[string]any{"upload_id": staged},
-		"install_app":        map[string]any{"content_base64": "dGVzdA=="},
-		"remove_app":         map[string]any{"app_id": "org.example.player"},
-		"list_api_keys":      map[string]any{},
-		"create_api_key":     map[string]any{"name": "privileged", "scopes": []string{"operator"}},
-		"revoke_api_key":     map[string]any{"name": "operator"},
-		"trigger_action":     map[string]any{"app_id": "org.example.player", "action_id": "enroll"},
+		"complete_upload":     map[string]any{"upload_id": staged},
+		"abort_upload":        map[string]any{"upload_id": staged},
+		"install_app":         map[string]any{"content_base64": "dGVzdA=="},
+		"remove_app":          map[string]any{"app_id": "org.example.player"},
+		"list_api_keys":       map[string]any{},
+		"create_api_key":      map[string]any{"name": "privileged", "scopes": []string{"operator"}},
+		"revoke_api_key":      map[string]any{"name": "operator"},
+		"trigger_action":      map[string]any{"app_id": "org.example.player", "action_id": "enroll"},
 		"update_app_settings": map[string]any{"app_id": "org.example.player", "expected_revision": 2, "changes": []map[string]any{{"key": "effect", "value_json": `"pulse"`}}},
-		"wifi_command":       map[string]any{"scan": map[string]any{}},
-		"bluetooth_command":  map[string]any{"set_discoverable": map[string]any{"discoverable": true}},
-		"record_sample":      map[string]any{"label": "word", "duration_ms": 1000},
-		"delete_sample":      map[string]any{"sample_id": "s1"},
-		"train_wakeword":     map[string]any{"display_name": "wake up"},
-		"cancel_training":    map[string]any{"training_id": "run"},
-		"delete_wakeword":    map[string]any{"model_id": "m1"},
-		"dismiss_detection":  map[string]any{"detection_id": "d1"},
+		"wifi_command":        map[string]any{"scan": map[string]any{}},
+		"bluetooth_command":   map[string]any{"set_discoverable": map[string]any{"discoverable": true}},
+		"record_sample":       map[string]any{"label": "word", "duration_ms": 1000},
+		"delete_sample":       map[string]any{"sample_id": "s1"},
+		"train_wakeword":      map[string]any{"display_name": "wake up"},
+		"cancel_training":     map[string]any{"training_id": "run"},
+		"delete_wakeword":     map[string]any{"model_id": "m1"},
+		"dismiss_detection":   map[string]any{"detection_id": "d1"},
 	} {
 		requireMCPCode(t, env, key, session, name, args, mcpCodeForbidden)
 	}
@@ -189,6 +189,25 @@ func TestMCPAssistantRejectsPrivilegedCalls(t *testing.T) {
 		requireMCPCode(t, env, key, session, "launch_app", map[string]any{"app_id": "org.example.player", "arguments": value}, mcpCodeForbidden)
 	}
 	requireMCPCode(t, env, key, session, "clock_command", map[string]any{"app_id": "org.example.player", "stopwatch_start": map[string]any{}}, mcpCodeForbidden)
+	statusKey, _, err := env.store.CreateAPIKey("probe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	statusSession := mcpInitialize(t, env, statusKey)
+	for _, name := range []string{"ring_get_settings", "ring_update_settings", "list_sensors", "read_sensor", "dismiss"} {
+		requireMCPCode(t, env, statusKey, statusSession, name, map[string]any{}, mcpCodeForbidden)
+	}
+	for _, args := range []map[string]any{
+		{"expected_revision": 1, "values": map[string]any{"brightness": 0.5}, "update_fields": []string{}},
+		{"expected_revision": 1, "values": map[string]any{"brightness": 0.5}, "update_fields": []string{"effect"}},
+		{"expected_revision": 1, "values": map[string]any{"brightness": nil}, "update_fields": []string{"brightness"}},
+		{"expected_revision": 1, "values": map[string]any{"brightness": 0.5, "effect": "pulse"}, "update_fields": []string{"brightness"}},
+		{"expected_revision": 1, "values": map[string]any{"brightness": 0.5}, "update_fields": []string{"unknown"}},
+	} {
+		requireMCPCode(t, env, key, session, "ring_update_settings", args, mcpCodeInvalidParams)
+	}
+	requireMCPCode(t, env, key, session, "dismiss", map[string]any{"app_id": "org.example.player"}, mcpCodeInvalidParams)
+	requireMCPCode(t, env, key, session, "read_sensor", map[string]any{"sensor_id": "", "method": "watch"}, mcpCodeInvalidParams)
 	requireMCPCode(t, env, key, session, "media_command", map[string]any{"kind": "MEDIA_PROVIDER_KIND_FRAMEWORK_BLUETOOTH_MEDIA", "player_id": "bluetooth", "action": "MEDIA_ACTION_UNSPECIFIED"}, mcpCodeForbidden)
 
 	headers := map[string]string{"Authorization": "Bearer " + key}
@@ -221,7 +240,7 @@ func TestMCPAssistantRejectsPrivilegedCalls(t *testing.T) {
 	}
 	requireToolResult(t, env, operator, operatorSession, "abort_upload", map[string]any{"upload_id": staged})
 	keys := requireToolResult(t, env, operator, operatorSession, "list_api_keys", map[string]any{})["keys"].([]any)
-	if len(keys) != 2 {
+	if len(keys) != 3 {
 		t.Fatalf("denied calls changed keys: %v", keys)
 	}
 	for _, raw := range keys {
