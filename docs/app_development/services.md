@@ -261,14 +261,25 @@ Details, including the five panel keys and gesture names, are in
 | `BeginConversation` | unary request → server stream `ConversationEvent` | any local caller | Marks a conversation lifetime for audio ducking. |
 | `ControlSpeaker` | unary `AudioState` | authenticated READY activation-owning assistant conversation | Set, adjust or mute speaker volume. Local activation also permits Bluetooth speaker controls. |
 | `PlayAssistantError` | unary `PlayAssistantErrorResponse{}` | READY selected or bound assistant | Send `PlayAssistantErrorRequest{}` once for a failed activation or reply, never on cancellation. |
-| `GetAssistantLights` | unary `AssistantLights` | any local caller | `GetAssistantLightsRequest{}` returns the ring and segment baseline switches (`lights`, `clock`) and configured `clock_brightness` (0–1). Absent outputs report off. |
+| `GetAssistantLights` | unary `AssistantLights` | any local caller | `GetAssistantLightsRequest{}` returns the baseline switches (`lights`, `clock`), configured `clock_brightness` (0–1) and `clock_automatic`. It excludes temporary night overrides. Absent outputs report off. |
 | `WatchAssistantLights` | stream `AssistantLights` | any local caller | Same request; initial state, then coalesced changes. |
-| `SetAssistantLights` | unary `AssistantLights` | READY selected or bound assistant | Supply at least one optional `lights`, `clock`, `clock_brightness` in `SetAssistantLightsRequest`. Omitted values, providers and automatic brightness mode are preserved. Numeric clock brightness requires a segment display. Does not suppress alerts or microphone feedback. |
+| `SetAssistantLights` | unary `AssistantLights` | READY selected or bound assistant | Supply at least one of `lights`, `clock`, `clock_brightness`, `clock_automatic`, `clock_night`. Omitted values and providers are preserved. Brightness and night profiles require a segment display. A numeric brightness alone does not disable automatic mode. |
 | `RecordWakewordSample` | unary | administrator | Record a training take. |
 | `ListWakewordSamples` | unary | administrator | List takes. |
 | `DeleteWakewordSample` | unary | administrator | Delete a take. |
 | `TrainWakewordClassifier` | server stream `TrainWakewordEvent` | administrator | On-device training with quality gates, for a new word or one existing word in place. |
 | `DeleteWakewordClassifier` | unary | administrator | Remove one trained word's artifact and settings entry. Recordings are kept. |
+
+`SetAssistantLights` accepts `{"clockAutomatic":true}` to follow the ambient
+sensor or `{"clockAutomatic":false,"clockBrightness":0.4}` to save a constant.
+For a temporary brightness, send `{"clockNight":{"enabled":true,"brightness":0.15}}`.
+To schedule it instead, send `{"clockNight":{"startSeconds":79200,"stopSeconds":25200,"brightness":0.15}}`.
+Supply both times in device-local seconds since midnight (0–86399). The start is
+inclusive, the stop exclusive, and different times can span midnight. A schedule
+takes precedence over `enabled`. Omit `brightness` inside `clockNight` for
+automatic night brightness. A new profile replaces the prior profile. Send
+`{"clockNight":{"enabled":false}}` to release your run's profile. The profile
+does not switch the clock on, change the saved settings or outlive the run.
 
 `BeginConversation` normally remains a ducking marker only. To request speaker control, send
 `{"activationId":"…","speakerControl":true}` before capture and keep its stream open.

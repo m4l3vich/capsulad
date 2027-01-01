@@ -422,6 +422,7 @@ func (d *Daemon) onRunExit(run supervisor.Run) {
 // identity is passed in because the supervisor has already removed the run
 // record by the time the exit callback runs.
 func (d *Daemon) cleanupRun(runID, appID string) {
+	d.releaseClockNight(runID)
 	d.pres.RemoveRun(runID)
 	d.router.RemoveRun(runID)
 	d.removeRunPublications(runID)

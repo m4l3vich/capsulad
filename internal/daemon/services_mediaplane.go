@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -1017,6 +1018,7 @@ func (s *assistantService) lights(v settings.UserSettings) *frameworkv1.Assistan
 		case frameworkv1.ResourceKind_RESOURCE_SEGMENT_DISPLAY:
 			state.Clock = !v.ClockBaselineOff
 			state.ClockBrightness = float32(v.DisplayBrightness[info.ResourceId])
+			state.ClockAutomatic = v.BrightnessMode[info.ResourceId] == settings.BrightnessAuto
 		}
 	}
 	return state
@@ -1050,11 +1052,18 @@ func (s *assistantService) WatchAssistantLights(_ *frameworkv1.GetAssistantLight
 }
 
 func (s *assistantService) SetAssistantLights(ctx context.Context, req *frameworkv1.SetAssistantLightsRequest) (*frameworkv1.AssistantLights, error) {
-	if req.Lights == nil && req.Clock == nil && req.ClockBrightness == nil {
+	if req.Lights == nil && req.Clock == nil && req.ClockBrightness == nil && req.ClockAutomatic == nil && req.ClockNight == nil {
 		return nil, status.Error(codes.InvalidArgument, "a light setting is required")
 	}
 	if b := req.GetClockBrightness(); math.IsNaN(float64(b)) || b < 0 || b > 1 {
 		return nil, status.Error(codes.InvalidArgument, "clock brightness must be finite and in [0,1]")
+	}
+	if n := req.ClockNight; n != nil {
+		if b := n.GetBrightness(); math.IsNaN(float64(b)) || b < 0 || b > 1 ||
+			(n.StartSeconds == nil) != (n.StopSeconds == nil) || n.GetStartSeconds() >= 86400 || n.GetStopSeconds() >= 86400 ||
+			(n.StartSeconds != nil && n.GetStartSeconds() == n.GetStopSeconds()) {
+			return nil, status.Error(codes.InvalidArgument, "invalid clock night profile")
+		}
 	}
 	for range 3 {
 		snap := s.d.user.Get()
@@ -1072,8 +1081,8 @@ func (s *assistantService) SetAssistantLights(ctx context.Context, req *framewor
 		if v.RingBaselineOff != snap.Values.RingBaselineOff || v.ClockBaselineOff != snap.Values.ClockBaselineOff {
 			fields = append(fields, "assistant_lights")
 		}
-		if req.ClockBrightness != nil {
-			id := ""
+		id := ""
+		if req.ClockBrightness != nil || req.ClockAutomatic != nil || req.ClockNight != nil {
 			for _, r := range s.d.resources {
 				if r.Kind == frameworkv1.ResourceKind_RESOURCE_SEGMENT_DISPLAY {
 					id = r.ResourceId
@@ -1083,24 +1092,61 @@ func (s *assistantService) SetAssistantLights(ctx context.Context, req *framewor
 			if id == "" {
 				return nil, status.Error(codes.Unimplemented, "no segment display")
 			}
-			if old, ok := v.DisplayBrightness[id]; !ok || float32(old) != *req.ClockBrightness {
+			if old, ok := v.DisplayBrightness[id]; req.ClockBrightness != nil && (!ok || float32(old) != *req.ClockBrightness) {
 				v.DisplayBrightness[id] = float64(*req.ClockBrightness)
 				fields = append(fields, "display_brightness")
 			}
-		}
-		if len(fields) == 0 {
-			return s.lights(v), nil
+			if req.ClockAutomatic != nil && (v.BrightnessMode[id] == settings.BrightnessAuto) != *req.ClockAutomatic {
+				mode := settings.BrightnessConst
+				if *req.ClockAutomatic {
+					mode = settings.BrightnessAuto
+				}
+				v.BrightnessMode[id] = mode
+				fields = append(fields, "brightness_mode")
+			}
 		}
 		if err := ctx.Err(); err != nil {
 			return nil, status.FromContextError(err).Err()
 		}
-		if _, err := s.d.user.Update(snap.Revision, v, fields); err == nil {
-			return s.lights(v), nil
-		} else if s.d.user.Get().Revision == snap.Revision {
-			return nil, status.Error(codes.Internal, err.Error())
+		if len(fields) > 0 {
+			if _, err := s.d.user.Update(snap.Revision, v, fields); err != nil {
+				if s.d.user.Get().Revision != snap.Revision {
+					continue
+				}
+				return nil, status.Error(codes.Internal, err.Error())
+			}
 		}
+		if n := req.ClockNight; n != nil {
+			if err := s.setClockNight(ctx, id, n, v.Timezone); err != nil {
+				return nil, err
+			}
+		}
+		return s.lights(v), nil
 	}
 	return nil, status.Error(codes.Aborted, "settings changed while switching lights")
+}
+
+func (s *assistantService) setClockNight(ctx context.Context, id string, n *frameworkv1.AssistantClockNight, zone string) error {
+	d := s.d
+	app, run, ok := d.readySpeakerCaller(ctx)
+	if !ok {
+		return status.Error(codes.PermissionDenied, "assistant disconnected")
+	}
+	if n.StartSeconds == nil && !n.Enabled {
+		d.releaseClockNight(run)
+		return nil
+	}
+	next := clockNight{app: app, run: run, resource: id, start: int(n.GetStartSeconds()), stop: int(n.GetStopSeconds()), automatic: n.Brightness == nil, level: float64(n.GetBrightness())}
+	next.update(time.Now(), zone)
+	d.autoMu.Lock()
+	d.night = next
+	d.autoMu.Unlock()
+	if err := s.requireAssistant(ctx); err != nil {
+		d.releaseClockNight(run)
+		return err
+	}
+	d.wakeOutput(id)
+	return nil
 }
 
 func (s *assistantService) PlayAssistantError(ctx context.Context, _ *frameworkv1.PlayAssistantErrorRequest) (*frameworkv1.PlayAssistantErrorResponse, error) {

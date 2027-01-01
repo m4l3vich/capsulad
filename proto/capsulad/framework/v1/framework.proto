@@ -667,11 +667,22 @@ message AssistantLights {
   bool clock = 2;
   // Configured segment brightness, independent of automatic sensor changes.
   float clock_brightness = 3;
+  bool clock_automatic = 4;
+}
+// Run-owned segment brightness, independent of the saved daytime settings.
+// A schedule uses device-local seconds since midnight, inclusive start, exclusive stop.
+message AssistantClockNight {
+  bool enabled = 1; // Unscheduled state. False with no schedule releases the profile.
+  optional uint32 start_seconds = 2;
+  optional uint32 stop_seconds = 3;
+  optional float brightness = 4; // [0,1]; omission selects automatic brightness.
 }
 message SetAssistantLightsRequest {
   optional bool lights = 1;
   optional bool clock = 2;
   optional float clock_brightness = 3; // [0,1]; preserves automatic mode.
+  optional bool clock_automatic = 4;
+  AssistantClockNight clock_night = 5;
 }
 
 message WakewordSample {

@@ -108,6 +108,46 @@ func (d *Daemon) resetAutoLevels(prev, next *settings.UserSettings) {
 	}
 }
 
+// The temporary profile belongs to one assistant run. The ordinary brightness
+// sampler already follows wall clock changes, so no additional timer is needed.
+type clockNight struct {
+	run, app, resource string
+	zone               string
+	loc                *time.Location
+	start, stop        int
+	automatic, active  bool
+	level              float64
+}
+
+func (n *clockNight) update(now time.Time, zone string) bool {
+	if n.run == "" {
+		return false
+	}
+	if n.loc == nil || n.zone != zone {
+		n.loc, n.zone = loadLocationOrDefault(zone), zone
+	}
+	h, m, s := now.In(n.loc).Clock()
+	t := h*3600 + m*60 + s
+	was := n.active
+	if n.start < n.stop {
+		n.active = t >= n.start && t < n.stop
+	} else {
+		n.active = t >= n.start || t < n.stop
+	}
+	return was != n.active
+}
+
+func (d *Daemon) releaseClockNight(run string) {
+	d.autoMu.Lock()
+	if run == "" || d.night.run != run {
+		d.autoMu.Unlock()
+		return
+	}
+	d.night = clockNight{}
+	d.autoMu.Unlock()
+	d.wakeOutput("")
+}
+
 // effectiveBrightness resolves the brightness for one resource: the constant
 // setting, or the latest sensor-derived level when the user chose "auto". The
 // bool reports whether a value exists at all, so callers can keep their own
@@ -115,11 +155,20 @@ func (d *Daemon) resetAutoLevels(prev, next *settings.UserSettings) {
 func (d *Daemon) effectiveBrightness(resourceID string) (float64, bool) {
 	curve := d.profile().Brightness
 	values := d.user.Get().Values
-	if values.BrightnessMode[resourceID] == settings.BrightnessAuto {
-		d.autoMu.Lock()
-		lvl, ok := d.autoLvl[resourceID]
-		d.autoMu.Unlock()
-		if ok {
+	d.autoMu.Lock()
+	automatic := values.BrightnessMode[resourceID] == settings.BrightnessAuto
+	if d.night.active && resourceID == d.night.resource {
+		if !d.night.automatic {
+			level := d.night.level
+			d.autoMu.Unlock()
+			return level, true
+		}
+		automatic = true
+	}
+	lvl, known := d.autoLvl[resourceID]
+	d.autoMu.Unlock()
+	if automatic {
+		if known {
 			return clampAutoBrightness(curve, lvl), true
 		}
 		// No valid sample yet: an enabled automatic display still must not
@@ -196,6 +245,13 @@ type autoBrightnessState struct {
 func (d *Daemon) autoBrightnessStep(st *autoBrightnessState, curve profile.Brightness, sensors backend.Sensors, haveSensor bool, now time.Time) bool {
 	values := d.user.Get().Values
 	hold := false
+	d.autoMu.Lock()
+	changed := d.night.update(now, values.Timezone)
+	night := d.night
+	d.autoMu.Unlock()
+	automatic := func(id string) bool {
+		return values.BrightnessMode[id] == settings.BrightnessAuto || (night.active && night.automatic && night.resource == id)
+	}
 	if now.Sub(st.lastSample) >= curve.PollInterval {
 		st.lastSample = now
 		if haveSensor {
@@ -213,7 +269,7 @@ func (d *Daemon) autoBrightnessStep(st *autoBrightnessState, curve profile.Brigh
 					if info.Kind != frameworkv1.ResourceKind_RESOURCE_SEGMENT_DISPLAY && info.Kind != frameworkv1.ResourceKind_RESOURCE_LED_RING {
 						continue
 					}
-					if values.BrightnessMode[info.ResourceId] != settings.BrightnessAuto {
+					if !automatic(info.ResourceId) {
 						continue
 					}
 					prev, known := st.targets[info.ResourceId]
@@ -231,10 +287,10 @@ func (d *Daemon) autoBrightnessStep(st *autoBrightnessState, curve profile.Brigh
 			st.warned = true
 		}
 	}
-	animating, changed := false, false
+	animating := false
 	d.autoMu.Lock()
 	for id, target := range st.targets {
-		if values.BrightnessMode[id] != settings.BrightnessAuto {
+		if !automatic(id) {
 			continue
 		}
 		current, ok := d.autoLvl[id]

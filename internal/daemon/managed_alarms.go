@@ -31,6 +31,7 @@ type managedAlarm struct {
 	Label   string  `json:"label"`
 	Music   string  `json:"music,omitempty"`
 	Gain    float32 `json:"gain,omitempty"`
+	Silent  bool    `json:"silent,omitempty"`
 	Fired   bool    `json:"fired,omitempty"`
 	Days    uint32  `json:"days,omitempty"`
 	Seconds uint32  `json:"seconds,omitempty"`
@@ -164,7 +165,7 @@ func (c *builtinClock) commitManaged(ctx context.Context, owner, prefix string, 
 			r.TriggerUnixMs > uint64(now)+maxTimerMS || math.IsNaN(float64(r.Gain)) || r.Gain < 0 || r.Gain > 1 {
 			return status.Error(codes.InvalidArgument, "invalid managed alarm occurrence")
 		}
-		m := managedAlarm{Owner: owner, ID: r.AlarmId, At: int64(r.TriggerUnixMs), Label: r.Label, Music: r.MusicQuery, Gain: r.Gain, Days: r.WeekdayMask, Seconds: r.LocalTimeSeconds}
+		m := managedAlarm{Owner: owner, ID: r.AlarmId, At: int64(r.TriggerUnixMs), Label: r.Label, Music: r.MusicQuery, Gain: r.Gain, Silent: r.Silent, Days: r.WeekdayMask, Seconds: r.LocalTimeSeconds}
 		if m.Days != 0 {
 			if m.At <= now {
 				m.scheduleAfter(local)

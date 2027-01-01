@@ -231,6 +231,7 @@ type Daemon struct {
 	user       *settings.UserStore
 	autoMu     sync.Mutex
 	autoLvl    map[string]float64
+	night      clockNight
 	autoWake   chan struct{} // wakes autoBrightnessLoop on a brightness-mode change
 	appCfg     *settings.AppStore
 	reg        *registry.Registry

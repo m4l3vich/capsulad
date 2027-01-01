@@ -623,7 +623,7 @@ if !authorized {
 | `WatchAudioState(ctx, onState)` | synchronously watch audio state until cancellation or error; calls `onState func(capsulad.AudioState)` with the initial state, then coalesced updates; `WakewordEnabled` is global |
 | `PlayAssistantError(ctx)` | play the standard error cue for the READY selected/bound assistant |
 | `AssistantLights(ctx)`, `WatchAssistantLights(ctx, onState)` | read or follow baseline switches and the configured segment brightness |
-| `SetAssistantLights(ctx, lights, clock *bool)` | switch either baseline as a READY selected or bound assistant. `nil` keeps that switch unchanged. Use `CallJSON` for `clockBrightness`. |
+| `SetAssistantLights(ctx, lights, clock *bool)` | switch either baseline as a READY selected or bound assistant. `nil` keeps that switch unchanged. Use `CallJSON` for `clockBrightness`, `clockAutomatic` and `clockNight`. `AssistantLights.ClockAutomatic` reports the saved mode. |
 | `SetMasterVolume(ctx, volume)` → `AudioState` | persist the device master position (0–1, mapped by the mixer's logarithmic taper — not a linear amplitude); local administrators, and only the installed AirPlay 2 receiver's authenticated READY run |
 | `BluetoothMediaState`, `WatchBluetoothMedia`, `BluetoothMediaCommand` | Bluetooth media bridge |
 | `Call`, `CallJSON`, `Stream`, `CallToRun`, `CallJSONToRun`, `StreamToRun`, `OpenStream`, `OpenBidi` | routed calls, run-bound routed calls and framework streams |

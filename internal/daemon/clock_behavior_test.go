@@ -130,7 +130,7 @@ func TestManagedAlarmSnapshotOwnershipAndRecovery(t *testing.T) {
 	}
 	app.dismissAlert("")
 	setTestAlarms(t, app)
-	weekly := &clockv1.ManagedAlarm{AlarmId: "weekly:wake", WeekdayMask: 1 << time.Thursday, LocalTimeSeconds: 9*3600 + 3*60}
+	weekly := &clockv1.ManagedAlarm{AlarmId: "weekly:wake", WeekdayMask: 1 << time.Thursday, LocalTimeSeconds: 9*3600 + 3*60, Silent: true}
 	replace("org.test.first", weekly)
 	if err := app.replaceManaged(context.Background(), "org.test.first", "reminder:", nil); err != nil {
 		t.Fatal(err)
@@ -139,6 +139,13 @@ func TestManagedAlarmSnapshotOwnershipAndRecovery(t *testing.T) {
 	app.tick()
 	if got := app.state(); len(got.ActiveAlerts) != 1 {
 		t.Fatalf("weekly alarm: %v", got)
+	}
+	app.reconcileAlertAudio()
+	app.audioMu.Lock()
+	sounded := app.audioCancel != nil
+	app.audioMu.Unlock()
+	if sounded {
+		t.Fatal("silent alert started playback")
 	}
 	app.dismissAlert("")
 	if alarms := app.listAlarms().Alarms; len(alarms) != 1 || alarms[0].OneShot || alarms[0].NextTriggerUnixMs != uint64(app.now().AddDate(0, 0, 7).UnixMilli()) {

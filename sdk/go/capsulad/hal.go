@@ -715,6 +715,7 @@ type AssistantLights struct {
 	Lights          bool    `json:"lights"`
 	Clock           bool    `json:"clock"`
 	ClockBrightness float32 `json:"clockBrightness"`
+	ClockAutomatic  bool    `json:"clockAutomatic"`
 }
 
 func (c *Client) AssistantLights(ctx context.Context) (AssistantLights, error) {

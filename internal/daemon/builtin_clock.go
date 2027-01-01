@@ -2499,7 +2499,7 @@ func (c *builtinClock) reconcileAlertAudio() {
 		return
 	}
 	c.stopAlertAudioLocked()
-	if client == nil || ctx == nil || pcm == nil {
+	if client == nil || ctx == nil || pcm == nil || managed != nil && managed.Silent {
 		return
 	}
 	if play == nil {

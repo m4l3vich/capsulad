@@ -156,7 +156,9 @@ Occurrences less than 120 seconds late can still ring; the same ID and time with
 window count as a replay.
 
 `label` is public. `music_query` goes only to the owner's player, not into the published
-alarm list. Set `gain` in [0,1]; zero requests the default volume.
+alarm list. Set `gain` in [0,1]; zero requests the default volume. For a visual
+alert without sound set `silent: true`. Clock then skips both the owner's player
+and the fallback chime. The alert stays active until dismissed.
 
 An app providing music implements `capsulad.contracts.clock.v1.ManagedAlarmPlayer`.
 `StartManagedAlarm(ManagedAlarmPlaybackRequest)` receives `alert_id`, `alarm_id`,

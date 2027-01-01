@@ -234,6 +234,31 @@ func TestAssistantSpeakerControlAuthorizationAndVolume(t *testing.T) {
 	if err != nil || state.GetLights() || state.GetClockBrightness() != brightness || !after.RingBaselineOff || after.ClockBaselineOff != before.ClockBaselineOff || before.DefaultAppByResource["light.ring.main"] != after.DefaultAppByResource["light.ring.main"] {
 		t.Fatalf("independent ring switch: %v %v", state, err)
 	}
+	auto := true
+	if got, err := svc.SetAssistantLights(ctx, &frameworkv1.SetAssistantLightsRequest{ClockAutomatic: &auto}); err != nil || !got.ClockAutomatic || got.ClockBrightness != brightness {
+		t.Fatalf("automatic clock: %v %v", got, err)
+	}
+	night := float32(.08)
+	for _, n := range []*frameworkv1.AssistantClockNight{{StartSeconds: new(uint32)}, {StartSeconds: new(uint32), StopSeconds: new(uint32)}, {Brightness: func() *float32 { v := float32(2); return &v }()}} {
+		if _, err := svc.SetAssistantLights(ctx, &frameworkv1.SetAssistantLightsRequest{ClockNight: n}); status.Code(err) != codes.InvalidArgument {
+			t.Fatalf("invalid night schedule accepted: %v", err)
+		}
+	}
+	request := &frameworkv1.SetAssistantLightsRequest{ClockAutomatic: &off, ClockNight: &frameworkv1.AssistantClockNight{Enabled: true, Brightness: &night}}
+	if got, err := svc.SetAssistantLights(ctx, request); err != nil || got.ClockAutomatic || got.ClockBrightness != brightness {
+		t.Fatalf("night overwrote baseline: %v %v", got, err)
+	}
+	d.releaseClockNight("old-run")
+	if got, ok := d.effectiveBrightness("display.segment.front"); !ok || float32(got) != night {
+		t.Fatalf("night brightness: %v", got)
+	}
+	request.ClockNight.Enabled = false
+	if _, err := svc.SetAssistantLights(ctx, request); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := d.effectiveBrightness("display.segment.front"); !ok || float32(got) != brightness {
+		t.Fatalf("day not restored: %v", got)
+	}
 	if _, err := d.user.Update(0, settings.UserSettings{Wakewords: []settings.WakewordBinding{}}, []string{"wakewords"}); err != nil {
 		t.Fatal(err)
 	}

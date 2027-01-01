@@ -327,6 +327,9 @@ compiled in and no other app ID can obtain it.
 Only the READY selected or wakeword-bound assistant may call `SetAssistantLights`
 and `PlayAssistantError`. These do not grant access to the settings store, mute,
 speaker level or another app's captures. Reading the baseline switches is public.
+`clock_night` is a temporary brightness override tied to the calling run.
+Releasing it cannot clear another run's profile. An assistant crash restores the
+saved mode and brightness, including edits made while the profile was active.
 
 `AssistantService.ControlSpeaker` is a separate, narrower exception, not an administrator
 grant. A framework-issued activation can be consumed once by its delivered, peer-authenticated

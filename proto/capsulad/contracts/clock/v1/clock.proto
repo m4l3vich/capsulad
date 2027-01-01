@@ -70,6 +70,7 @@ message ManagedAlarm {
   // trigger_unix_ms may specify the first occurrence or be zero for weekly.
   uint32 weekday_mask = 6;
   uint32 local_time_seconds = 7;
+  bool silent = 8; // Visual alert only. Gain zero alone still selects the default volume.
 }
 message ReplaceManagedAlarmsRequest {
   repeated ManagedAlarm alarms = 1;

@@ -246,6 +246,21 @@ func (d *Daemon) applySettings(snap settings.UserSnapshot) {
 	// when the mode changes keeps a re-enabled automatic display from adopting
 	// the level from an earlier automatic period before the next sample.
 	d.resetAutoLevels(prev, &v)
+	d.autoMu.Lock()
+	night := d.night
+	d.autoMu.Unlock()
+	if night.run != "" && d.assistantAppID() != night.app {
+		bound := false
+		for _, b := range v.Wakewords {
+			if b.Enabled && b.AppID == night.app {
+				bound = true
+				break
+			}
+		}
+		if !bound {
+			d.releaseClockNight(night.run)
+		}
+	}
 	d.wakeOutput("")
 
 	d.lastApplied = &v
