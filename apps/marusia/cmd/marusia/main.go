@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -29,6 +30,7 @@ import (
 	"capsulad/apps/marusia/internal/vkclient"
 	"capsulad/apps/marusia/internal/vkproto/clientpb"
 	"capsulad/sdk/capsulad"
+	"capsulad/sdk/speech"
 )
 
 const (
@@ -64,6 +66,9 @@ func main() {
 	defer client.Close()
 
 	a := newApp(ctx, client)
+	if err := a.serveMusic(); err != nil {
+		log.Printf("marusia: media service: %v", err)
+	}
 	client.SetHandlers(capsulad.Handlers{
 		Ready: func() {
 			log.Printf("marusia: ready; %s", a.summary())
@@ -97,7 +102,11 @@ func main() {
 	if err := client.Start(ctx); err != nil && ctx.Err() == nil {
 		log.Printf("marusia: bus stopped: %v", err)
 	}
+	cancel()
 	a.shutdown()
+	if a.fetch != nil {
+		_ = a.fetch.Close()
+	}
 	select {
 	case <-queueDone:
 	case <-time.After(5 * time.Second):
@@ -120,6 +129,11 @@ type app struct {
 	// settingsCaller overrides client for app-configuration calls in tests.
 	settingsCaller settingsCaller
 	fetch          *media.Fetch
+	control        deviceControl
+	music          musicPlayer
+	async          sync.WaitGroup
+	stopping       bool
+	protocolMu     sync.Mutex
 	// env is the framework launch identity. Reauthorization persists the
 	// session through the app-configuration service, which requires app_id.
 	env capsulad.Env
@@ -175,6 +189,7 @@ type activationJob struct {
 type protocolKey struct {
 	base, xtoken, serial, deviceID, version string
 	sessionID, sessionSecret                string
+	latitude, longitude                     string
 }
 
 // logSession records the first successful attach of the process: whether the
@@ -200,7 +215,7 @@ func (a *app) logSession(session vkclient.Session) {
 	tokenPending := strings.TrimSpace(a.values.VKAccessToken) != ""
 	a.mu.Unlock()
 	if !tokenPending {
-		go a.recordAuthStatus(true, "session attach succeeded")
+		a.startAsync(func() { a.recordAuthStatus(true, "session attach succeeded") })
 	}
 }
 
@@ -253,7 +268,7 @@ func newApp(ctx context.Context, client *capsulad.Client) *app {
 		settingsWait: 2 * time.Second,
 	}
 	a.autoExchange = func(token string) {
-		go a.autoReauth(token)
+		a.startAsync(func() { a.autoReauth(token) })
 	}
 	config, warnings, err := settings.Build(a.values, a.fallback)
 	if err != nil {
@@ -268,6 +283,17 @@ func newApp(ctx context.Context, client *capsulad.Client) *app {
 		}
 	}
 	return a
+}
+
+func (a *app) startAsync(fn func()) {
+	a.mu.Lock()
+	if a.stopping {
+		a.mu.Unlock()
+		return
+	}
+	a.async.Add(1)
+	a.mu.Unlock()
+	go func() { defer a.async.Done(); fn() }()
 }
 
 func (a *app) config() settings.Config {
@@ -374,6 +400,10 @@ func (a *app) enqueue(activation *capsulad.Activation) {
 		log.Printf("marusia: activation without an id dropped")
 		return
 	}
+	if activation.ExpiresMonotonicNS != 0 && activation.ExpiresMonotonicNS <= activation.MonotonicTimeNS {
+		log.Printf("marusia: activation=%s dropped; already expired", activation.ID)
+		return
+	}
 	job := activationJob{activation: activation}
 	if activation.ExpiresMonotonicNS > activation.MonotonicTimeNS {
 		job.deadline = time.Now().Add(time.Duration(activation.ExpiresMonotonicNS - activation.MonotonicTimeNS))
@@ -381,11 +411,26 @@ func (a *app) enqueue(activation *capsulad.Activation) {
 	}
 	select {
 	case a.queue <- job:
-		log.Printf("marusia: activation=%s origin=%s queued", activation.ID, activation.Origin)
 	default:
-		log.Printf("marusia: activation=%s origin=%s dropped; a turn is already pending",
-			activation.ID, activation.Origin)
+		select {
+		case stale := <-a.queue:
+			log.Printf("marusia: activation=%s superseded before starting", stale.activation.ID)
+		default:
+		}
+		select {
+		case a.queue <- job:
+		default:
+			log.Printf("marusia: activation=%s could not be queued", activation.ID)
+			return
+		}
 	}
+	a.mu.Lock()
+	active := a.active
+	a.mu.Unlock()
+	if active != nil && active.activationID != activation.ID && active.cancel != nil {
+		active.cancel()
+	}
+	log.Printf("marusia: activation=%s origin=%s queued", activation.ID, activation.Origin)
 }
 
 func (a *app) releaseInput(released *capsulad.InputReleased) {
@@ -429,6 +474,7 @@ func (a *app) applySettings(changed *capsulad.SettingsChanged) {
 		log.Printf("marusia: %s", warning)
 	}
 	a.mu.Lock()
+	configChanged := !reflect.DeepEqual(a.cfg, config)
 	a.values = values
 	a.cfg = config
 	if a.lastStatusWrite != "" && a.lastStatusWrite != strings.TrimSpace(values.LastAuthStatus) {
@@ -448,6 +494,30 @@ func (a *app) applySettings(changed *capsulad.SettingsChanged) {
 	a.logSerialSource(config)
 	a.logPlaintextWarning(config)
 	log.Printf("marusia: settings applied; %s", a.summary())
+	if configChanged && a.client != nil {
+		a.startAsync(func() {
+			a.protocolMu.Lock()
+			defer a.protocolMu.Unlock()
+			if a.ctx.Err() != nil {
+				return
+			}
+			a.stopControl()
+			current, _, err := resolveSession(a.config())
+			if err != nil {
+				log.Printf("marusia: control session: %v", err)
+				return
+			}
+			if !current.HasSession() {
+				return
+			}
+			protocol, err := a.protocolFor(current)
+			if err != nil {
+				log.Printf("marusia: control connection: %v", err)
+				return
+			}
+			a.startControl(protocol, current)
+		})
+	}
 
 	// A token present at startup is an existing pending value, not a new
 	// submission: only an edit after the first snapshot starts the exchange.
@@ -470,9 +540,10 @@ func (a *app) action(action *capsulad.ActionInvoked) {
 		a.dismiss()
 		_ = a.client.NotifyActionResult(action.ID, true, "turn dismissed")
 	case reauthActionID:
-		go a.reauth(action)
+		a.startAsync(func() { a.reauth(action) })
 	default:
 		log.Printf("marusia: unknown action %q", action.ActionID)
+		_ = a.client.NotifyActionResult(action.ID, false, "unknown action")
 	}
 }
 
@@ -561,8 +632,12 @@ func (a *app) reauth(action *capsulad.ActionInvoked) {
 		_ = a.client.NotifyActionResult(action.ID, false, detail)
 		return
 	}
+	if err := a.storeSession(ctx, vkSession{ID: attached.SessionID, Secret: attached.SessionSecret, AccountID: attached.AccountID}, authStatusText(true, "session attach succeeded"), ""); err != nil {
+		log.Printf("marusia: reauth: attached session could not be saved: %v", err)
+		_ = a.client.NotifyActionResult(action.ID, false, "session attached but could not be saved")
+		return
+	}
 	logReauthSuccess("the provisioning attach", attached)
-	a.recordAuthStatus(true, "session attach succeeded")
 	_ = a.client.NotifyActionResult(action.ID, true, "session attach succeeded")
 }
 
@@ -619,11 +694,14 @@ func describeReauth(err error) string {
 
 func (a *app) shutdown() {
 	a.mu.Lock()
+	a.stopping = true
 	active := a.active
 	a.mu.Unlock()
 	if active != nil && active.cancel != nil {
 		active.cancel()
 	}
+	a.stopControl()
+	a.async.Wait()
 	// Give the active turn its teardown before the protocol channel goes away:
 	// closing the channel under a live stream would turn a clean stop into a
 	// transport error.
@@ -664,6 +742,8 @@ func (a *app) runQueue() {
 }
 
 func (a *app) runActivation(activation *capsulad.Activation) {
+	a.protocolMu.Lock()
+	defer a.protocolMu.Unlock()
 	ctx, cancel := context.WithCancel(a.ctx)
 	defer cancel()
 	active := &activeTurn{activationID: activation.ID, cancel: cancel, release: make(chan struct{})}
@@ -688,6 +768,9 @@ func (a *app) runActivation(activation *capsulad.Activation) {
 	ring, err := a.openRing(ctx)
 	if err != nil {
 		log.Printf("marusia: activation=%s: %v", activation.ID, err)
+		if ctx.Err() == nil {
+			_ = a.client.PlayAssistantError(ctx)
+		}
 		return
 	}
 	defer ring.Close()
@@ -698,6 +781,9 @@ func (a *app) runActivation(activation *capsulad.Activation) {
 	if err != nil {
 		log.Printf("marusia: activation=%s: %v", activation.ID, err)
 		ring.Show(turn.StateError)
+		if ctx.Err() == nil {
+			_ = a.client.PlayAssistantError(ctx)
+		}
 		sleep(ctx, errorIndication)
 		return
 	}
@@ -707,78 +793,117 @@ func (a *app) runActivation(activation *capsulad.Activation) {
 		defer conversation.Close()
 	}
 
-	mic, err := a.client.OpenMic(ctx, activation.ID, conversationID)
-	if err != nil {
-		log.Printf("marusia: activation=%s microphone: %v", activation.ID, err)
-		ring.Show(turn.StateError)
-		sleep(ctx, errorIndication)
-		return
-	}
-	// Safety net: every path closes the capture, including a panic above.
-	defer func() { _ = mic.Close() }()
+	followUp := false
+	for {
+		var mic *capsulad.Mic
+		if followUp {
+			mic, err = a.client.OpenDefaultAssistantMic(ctx, capsulad.AudioFormat{
+				SampleFormat: capsulad.SampleFormatPCM16LE, SampleRateHz: vkclient.SampleRate, Channels: 1,
+			})
+		} else {
+			mic, err = a.client.OpenMic(ctx, activation.ID, conversationID)
+		}
+		if err != nil {
+			log.Printf("marusia: activation=%s microphone: %v", activation.ID, err)
+			ring.Show(turn.StateError)
+			if ctx.Err() == nil {
+				_ = a.client.PlayAssistantError(ctx)
+			}
+			sleep(ctx, errorIndication)
+			return
+		}
+		opened := make(chan struct{})
+		var openOnce sync.Once
+		var preOpenDropped atomic.Int64
+		audioFrames := make(chan turn.AudioFrame, captureQueue)
+		captureErrors := make(chan error, 1)
+		var closingMic atomic.Bool
+		pumpDone := make(chan struct{})
+		go func() {
+			a.pumpMic(ctx, mic.Chunks(), nil, opened, &preOpenDropped, pumpOptions{
+				failures: captureErrors, frames: audioFrames, activationNS: activation.MonotonicTimeNS,
+				terminal: mic.Err, closing: &closingMic,
+			})
+			close(pumpDone)
+		}()
 
-	opened := make(chan struct{})
-	var openOnce sync.Once
-	var preOpenDropped atomic.Int64
-	chunks := make(chan []byte, captureQueue)
-	pumpDone := make(chan struct{})
-	go func() {
-		a.pumpMic(ctx, mic.Chunks(), chunks, opened, &preOpenDropped)
-		close(pumpDone)
-	}()
+		hold := !followUp && activation.Origin == capsulad.ActivationOriginTouch && activation.HoldToTalk
+		speech := speechOptionsFor(config, activation)
+		if followUp {
+			speech.ActivationType = "listen_command"
+			speech.KeywordInAudio = false
+		}
+		a.fillSpeechState(ctx, &speech)
+		// One line per turn: kw_params is claimed only for a wake-word activation,
+		// the one origin whose capture begins with the spoken wake word; every
+		// other origin states no_kw. The capability payload is what the service
+		// gates recognition on.
+		log.Printf("marusia: phrase keyword_mode=%s origin=%s capabilities=%dB client_data=%dB",
+			speech.KeywordMode(), activation.Origin, len(speech.CapabilitiesJSON), len(speech.ClientDataJSON))
+		dev := newDevice(a, protocol, config, conversationID)
+		dev.speaking = func() { ring.Show(turn.StateSpeaking) }
+		result := turn.Run(ctx, turn.Options{
+			Endpoint:     endpoint{client: protocol, authorized: func() { a.startControl(protocol, config) }},
+			Speech:       speech,
+			AudioFrames:  audioFrames,
+			CaptureError: captureErrors,
+			Release:      active.release,
+			HoldToTalk:   hold,
+			CaptureDone: func() {
+				closingMic.Store(true)
+				closeMic(ctx, mic, pumpDone)
+			},
+			PhraseOpened: func() {
+				openOnce.Do(func() { close(opened) })
+			},
+			PreOpenDrops: func() int { return int(preOpenDropped.Load()) },
+			Execute:      dev.execute,
+			Player: &speaker{
+				client:         a.client,
+				fetch:          a.fetch,
+				conversationID: conversationID,
+				protocol:       protocol,
+				vendorOrigin:   vendorOrigin(protocol.BaseURL()),
+			},
+			Indicator: ring,
+			Logf:      log.Printf,
+		})
 
-	hold := activation.Origin == capsulad.ActivationOriginTouch && activation.HoldToTalk
-	speech := speechOptionsFor(config, activation)
-	// One line per turn: kw_params is claimed only for a wake-word activation,
-	// the one origin whose capture begins with the spoken wake word; every
-	// other origin states no_kw. The capability payload is what the service
-	// gates recognition on.
-	log.Printf("marusia: phrase keyword_mode=%s origin=%s capabilities=%dB client_data=%dB",
-		speech.KeywordMode(), activation.Origin, len(speech.CapabilitiesJSON), len(speech.ClientDataJSON))
-	result := turn.Run(ctx, turn.Options{
-		Endpoint:   endpoint{client: protocol},
-		Speech:     speech,
-		Chunks:     chunks,
-		Release:    active.release,
-		HoldToTalk: hold,
-		PhraseOpened: func() {
-			openOnce.Do(func() { close(opened) })
-		},
-		PreOpenDrops: func() int { return int(preOpenDropped.Load()) },
-		Player: &speaker{
-			client:         a.client,
-			fetch:          a.fetch,
-			conversationID: conversationID,
-			protocol:       protocol,
-			vendorOrigin:   vendorOrigin(protocol.BaseURL()),
-		},
-		Indicator: ring,
-		Logf:      log.Printf,
-	})
+		// Release the microphone before anything can be shown for the terminal
+		// state: a failed or answered turn must not keep capturing, and the audio
+		// buffered for this turn must never reach the next activation.
+		closingMic.Store(true)
+		closeMic(ctx, mic, pumpDone)
 
-	// Release the microphone before anything can be shown for the terminal
-	// state: a failed or answered turn must not keep capturing, and the audio
-	// buffered for this turn must never reach the next activation.
-	closeMic(ctx, mic, pumpDone)
-
-	switch result.Outcome {
-	case turn.Failed:
-		log.Printf("marusia: activation=%s failed: %s", activation.ID, result.Detail)
-		ring.Show(turn.StateError)
-		sleep(ctx, errorIndication)
-	case turn.NoAnswer, turn.NoAudio:
-		log.Printf("marusia: activation=%s ended: %s", activation.ID, result.Detail)
-		ring.Show(turn.StateError)
-		sleep(ctx, errorIndication)
-	case turn.Dismissed:
-		log.Printf("marusia: activation=%s dismissed", activation.ID)
-	case turn.NoSpeech:
-		log.Printf("marusia: activation=%s ended: %s", activation.ID, result.Detail)
-	case turn.Completed:
-		logTurnCompleted(activation.ID, result)
-	}
-	if result.AuthRejected {
-		a.dropSession(protocol)
+		switch result.Outcome {
+		case turn.Failed:
+			log.Printf("marusia: activation=%s failed: %s", activation.ID, result.Detail)
+			ring.Show(turn.StateError)
+			if ctx.Err() == nil {
+				_ = a.client.PlayAssistantError(ctx)
+			}
+			sleep(ctx, errorIndication)
+		case turn.NoAnswer, turn.NoAudio:
+			log.Printf("marusia: activation=%s ended: %s", activation.ID, result.Detail)
+			ring.Show(turn.StateError)
+			if ctx.Err() == nil {
+				_ = a.client.PlayAssistantError(ctx)
+			}
+			sleep(ctx, errorIndication)
+		case turn.Dismissed:
+			log.Printf("marusia: activation=%s dismissed", activation.ID)
+		case turn.NoSpeech:
+			log.Printf("marusia: activation=%s ended: %s", activation.ID, result.Detail)
+		case turn.Completed:
+			logTurnCompleted(activation.ID, result)
+		}
+		if result.AuthRejected {
+			a.dropSession(protocol)
+		}
+		if result.Outcome != turn.Completed || (!result.Listen && !dev.listen) || ctx.Err() != nil {
+			return
+		}
+		followUp = true
 	}
 }
 
@@ -810,6 +935,16 @@ func speechOptionsFor(config settings.Config, activation *capsulad.Activation) v
 		StatusIntervalMS: 1000,
 		CapabilitiesJSON: config.CapabilitiesJSON,
 		ClientDataJSON:   config.ClientDataJSON,
+		Latitude:         config.Latitude,
+		Longitude:        config.Longitude,
+	}
+	if activation != nil {
+		switch activation.Origin {
+		case capsulad.ActivationOriginWakeword:
+			options.ActivationType = "keyword"
+		case capsulad.ActivationOriginTouch:
+			options.ActivationType = "button"
+		}
 	}
 	if config.KeywordMode == settings.KeywordModeParams &&
 		activation != nil && activation.Origin == capsulad.ActivationOriginWakeword {
@@ -838,6 +973,7 @@ func closeMic(ctx context.Context, mic *capsulad.Mic, pumpDone <-chan struct{}) 
 // attach), so a settings push or a refreshed file is picked up without a
 // restart.
 func (a *app) dropSession(protocol *vkclient.Client) {
+	a.stopControl()
 	a.mu.Lock()
 	if a.protocol == protocol {
 		a.protocol = nil
@@ -886,10 +1022,24 @@ func (a *app) protocolFor(config settings.Config) (*vkclient.Client, error) {
 	if resolveErr != nil {
 		log.Printf("marusia: %v; the provisioning attach will be attempted", resolveErr)
 	}
+	a.mu.Lock()
+	existing := a.protocol
+	existingKey := a.protocolKey
+	a.mu.Unlock()
+	desiredKey := protocolKey{
+		base: config.BaseURL, xtoken: config.XTokenID, serial: config.Serial,
+		deviceID: config.DeviceID, version: config.ClientVersion,
+		sessionID: config.SessionID, sessionSecret: config.SessionSecret,
+		latitude: config.Latitude, longitude: config.Longitude,
+	}
+	if existing != nil && existingKey != desiredKey {
+		a.stopControl()
+	}
 	key := protocolKey{
 		base: config.BaseURL, xtoken: config.XTokenID, serial: config.Serial,
 		deviceID: config.DeviceID, version: config.ClientVersion,
 		sessionID: config.SessionID, sessionSecret: config.SessionSecret,
+		latitude: config.Latitude, longitude: config.Longitude,
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -907,6 +1057,8 @@ func (a *app) protocolFor(config settings.Config) (*vkclient.Client, error) {
 		DeviceID:      config.DeviceID,
 		Session:       vkclient.Session{SessionID: config.SessionID, SessionSecret: config.SessionSecret},
 		ClientVersion: config.ClientVersion,
+		Latitude:      config.Latitude,
+		Longitude:     config.Longitude,
 		OnSession:     a.logSession,
 	})
 	if err != nil {
@@ -924,7 +1076,11 @@ func (a *app) protocolFor(config settings.Config) (*vkclient.Client, error) {
 }
 
 func (a *app) beginConversation(ctx context.Context, activationID string) (*capsulad.Conversation, string) {
-	conversation, err := a.client.BeginConversation(ctx, activationID)
+	conversation, err := a.client.BeginSpeakerControlConversation(ctx, activationID)
+	if err != nil && ctx.Err() == nil {
+		log.Printf("marusia: activation=%s speaker control unavailable: %v", activationID, err)
+		conversation, err = a.client.BeginConversation(ctx, activationID)
+	}
 	if err != nil {
 		// Capture and playback still work; the mixer will not duck others.
 		log.Printf("marusia: activation=%s conversation: %v", activationID, err)
@@ -938,19 +1094,38 @@ func (a *app) beginConversation(ctx context.Context, activationID string) (*caps
 // the gap is logged. It returns when the microphone stream or the turn ends;
 // chunks lost before the phrase opened are counted into preOpenDropped, which
 // the turn's one-line audio summary reports.
+type pumpOptions struct {
+	failures     chan error
+	frames       chan turn.AudioFrame
+	activationNS uint64
+	terminal     func() error
+	closing      *atomic.Bool
+}
+
 func (a *app) pumpMic(ctx context.Context, in <-chan capsulad.MicChunk, out chan []byte,
-	opened <-chan struct{}, preOpenDropped *atomic.Int64) {
+	opened <-chan struct{}, preOpenDropped *atomic.Int64, extra ...pumpOptions) {
+	var options pumpOptions
+	if len(extra) > 0 {
+		options = extra[0]
+	}
 	// The SDK attaches the capture format to every chunk, so the format
 	// announcement is logged once per stream instead of once per chunk.
 	var (
 		format         capsulad.AudioFormat
 		haveFormat     bool
-		formatWarned   bool
 		loggedStreamID string
 		formatLogged   bool
 		dropped        int
+		resampler      *media.MonoResampler
+		lastFeed       speech.Feed
+		gapPending     bool
 	)
-	defer close(out)
+	if out != nil {
+		defer close(out)
+	}
+	if options.frames != nil {
+		defer close(options.frames)
+	}
 	phraseOpen := func() bool {
 		select {
 		case <-opened:
@@ -959,17 +1134,77 @@ func (a *app) pumpMic(ctx context.Context, in <-chan capsulad.MicChunk, out chan
 			return false
 		}
 	}
+	enqueue := func(pcm []byte, feed speech.Feed, gap bool) {
+		if len(pcm) == 0 {
+			return
+		}
+		lost := false
+		if options.frames != nil {
+			frame := turn.AudioFrame{PCM: pcm, Feed: feed, Gap: gap}
+			select {
+			case options.frames <- frame:
+			default:
+				select {
+				case <-options.frames:
+				default:
+				}
+				frame.Gap = true
+				select {
+				case options.frames <- frame:
+				default:
+				}
+				lost = true
+			}
+		} else {
+			select {
+			case out <- pcm:
+			default:
+				select {
+				case <-out:
+				default:
+				}
+				select {
+				case out <- pcm:
+				default:
+				}
+				lost = true
+			}
+		}
+		if lost {
+			dropped++
+			if !phraseOpen() && preOpenDropped != nil {
+				preOpenDropped.Add(1)
+			}
+			if dropped == 1 || dropped%50 == 0 {
+				log.Printf("marusia: microphone queue full; dropped %d chunk(s)", dropped)
+			}
+		}
+	}
+	defer func() {
+		if resampler != nil && ctx.Err() == nil {
+			enqueue(resampler.Flush(), lastFeed, gapPending)
+		}
+	}()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case chunk, ok := <-in:
 			if !ok {
+				if options.terminal != nil && options.failures != nil && ctx.Err() == nil &&
+					(options.closing == nil || !options.closing.Load()) {
+					if err := options.terminal(); err != nil {
+						options.failures <- fmt.Errorf("microphone stopped: %w", err)
+					}
+				}
 				return
 			}
-			if chunk.Format != nil && (!formatLogged || chunk.StreamID != loggedStreamID) {
+			if chunk.Format != nil && (!formatLogged || (chunk.StreamID != "" && chunk.StreamID != loggedStreamID) ||
+				chunk.Format.SampleRateHz != format.SampleRateHz || chunk.Format.Channels != format.Channels ||
+				chunk.Format.SampleFormat != format.SampleFormat) {
 				format = *chunk.Format
 				haveFormat = true
+				resampler = nil
 				loggedStreamID = chunk.StreamID
 				formatLogged = true
 				log.Printf("marusia: microphone format %s %d Hz/%d ch", format.SampleFormat,
@@ -977,6 +1212,12 @@ func (a *app) pumpMic(ctx context.Context, in <-chan capsulad.MicChunk, out chan
 			}
 			if chunk.Notice != nil {
 				log.Printf("marusia: microphone notice %s: %s", chunk.Notice.Code, chunk.Notice.Detail)
+				if chunk.Notice.Code == "MICROPHONE_MUTED" || chunk.Notice.Code == "WATCHDOG_EXPIRED" {
+					if options.failures != nil {
+						options.failures <- fmt.Errorf("microphone stopped: %s", chunk.Notice.Code)
+					}
+					return
+				}
 				continue
 			}
 			if chunk.Chunk == nil || len(chunk.Chunk.PCM) == 0 {
@@ -987,44 +1228,40 @@ func (a *app) pumpMic(ctx context.Context, in <-chan capsulad.MicChunk, out chan
 				haveFormat = true
 			}
 			if format.SampleFormat != capsulad.SampleFormatPCM16LE {
-				if !formatWarned {
-					formatWarned = true
-					log.Printf("marusia: microphone sample format %s is not PCM s16le; audio is being dropped",
-						format.SampleFormat)
+				if options.failures != nil {
+					options.failures <- fmt.Errorf("microphone sample format %s is not PCM s16le", format.SampleFormat)
 				}
-				continue
+				return
 			}
+			lastFeed = speech.FeedLive
+			timestamp := chunk.Chunk.MonotonicTimeNS
+			if timestamp != 0 && options.activationNS != 0 && timestamp < options.activationNS {
+				lastFeed = speech.FeedWarm
+				if options.activationNS-timestamp >= uint64(420*time.Millisecond) {
+					lastFeed = speech.FeedCalibrate
+				}
+			}
+			gapPending = gapPending || chunk.Chunk.Discontinuity || chunk.Chunk.DroppedFramesBefore > 0
 			pcm := chunk.Chunk.PCM
 			if format.Channels != 1 || format.SampleRateHz != uint32(vkclient.SampleRate) {
-				pcm = media.ToMono16k(pcm, int(format.SampleRateHz), int(format.Channels))
-			}
-			if len(pcm) == 0 {
-				continue
-			}
-			select {
-			case out <- pcm:
-			default:
-				// Drop the oldest frame, then retry once.
-				select {
-				case <-out:
-				default:
-				}
-				select {
-				case out <- pcm:
-				default:
-				}
-				dropped++
-				if !phraseOpen() {
-					// Loss before the server opened the phrase is speaker audio
-					// the service never saw; a later drop is ordinary
-					// backpressure and the turn reports it above.
-					if preOpenDropped != nil {
-						preOpenDropped.Add(1)
+				if resampler == nil {
+					var err error
+					resampler, err = media.NewMonoResampler(int(format.SampleRateHz), int(format.Channels))
+					if err != nil {
+						if options.failures != nil {
+							options.failures <- fmt.Errorf("microphone format: %w", err)
+						}
+						return
 					}
 				}
-				if dropped == 1 || dropped%50 == 0 {
-					log.Printf("marusia: microphone queue full; dropped %d chunk(s)", dropped)
+				if chunk.Chunk.Discontinuity || chunk.Chunk.DroppedFramesBefore > 0 {
+					resampler.Reset()
 				}
+				pcm = resampler.Process(pcm)
+			}
+			if len(pcm) != 0 {
+				enqueue(pcm, lastFeed, gapPending)
+				gapPending = false
 			}
 		}
 	}
@@ -1033,9 +1270,20 @@ func (a *app) pumpMic(ctx context.Context, in <-chan capsulad.MicChunk, out chan
 // --- adapters ---------------------------------------------------------------
 
 // endpoint adapts the protocol client to turn.Endpoint.
-type endpoint struct{ client *vkclient.Client }
+type endpoint struct {
+	client     *vkclient.Client
+	authorized func()
+}
 
-func (e endpoint) Authorize(ctx context.Context) error { return e.client.Authorize(ctx) }
+func (e endpoint) Authorize(ctx context.Context) error {
+	if err := e.client.Authorize(ctx); err != nil {
+		return err
+	}
+	if e.authorized != nil {
+		e.authorized()
+	}
+	return nil
+}
 
 func (e endpoint) OpenSpeech(ctx context.Context, opts vkclient.SpeechOptions) (turn.Stream, error) {
 	return e.client.OpenSpeech(ctx, opts)
@@ -1121,51 +1369,70 @@ func mediaAuthorization(rawURL string, origin *url.URL, authorization string) st
 }
 
 func (s *speaker) Play(ctx context.Context, url string) error {
-	body, contentType, err := s.fetch.FetchMedia(ctx, url, mediaAuthorization(url, s.vendorOrigin, authorization(s.protocol)))
+	return s.PlayStarted(ctx, url, func() {})
+}
+
+func (s *speaker) PlayStarted(ctx context.Context, url string, started func()) error {
+	auth := mediaAuthorization(url, s.vendorOrigin, authorization(s.protocol))
+	var playback *capsulad.Playback
+	err := s.fetch.StreamMedia(ctx, url, auth, func(pcm []byte) error {
+		if len(pcm) == 0 {
+			return nil
+		}
+		if playback == nil {
+			var openErr error
+			playback, openErr = s.client.OpenPlayback(ctx, outputEndpoint, capsulad.AudioFormat{
+				SampleFormat: capsulad.SampleFormatPCM16LE,
+				SampleRateHz: vkclient.SampleRate,
+				Channels:     1,
+			}, s.conversationID)
+			if openErr != nil {
+				return fmt.Errorf("open playback: %w", openErr)
+			}
+			started()
+		}
+		block := playbackWriteMS * vkclient.SampleRate / 1000 * 2
+		for offset := 0; offset < len(pcm); offset += block {
+			end := offset + block
+			if end > len(pcm) {
+				end = len(pcm)
+			}
+			if err := playback.Write(pcm[offset:end]); err != nil {
+				return fmt.Errorf("write playback: %w", err)
+			}
+		}
+		return nil
+	})
 	if err != nil {
+		if playback != nil {
+			_ = playback.Abort()
+			_ = playback.Close()
+		}
+		var status *media.HTTPStatusError
+		if auth != "" && errors.As(err, &status) {
+			if status.StatusCode == 401 {
+				return &vkclient.StatusError{Op: "stream", Code: vkclient.CodeUnauthenticated}
+			}
+			if status.StatusCode == 403 {
+				return &vkclient.StatusError{Op: "stream", Code: vkclient.CodePermissionDenied}
+			}
+		}
 		return err
 	}
-	pcm, err := media.DecodeMedia(body, contentType)
-	if err != nil {
-		return err
-	}
-	if len(pcm) == 0 {
+	if playback == nil {
 		return errors.New("the reply audio decoded to zero samples")
 	}
-	playback, err := s.client.OpenPlayback(ctx, outputEndpoint, capsulad.AudioFormat{
-		SampleFormat: capsulad.SampleFormatPCM16LE,
-		SampleRateHz: vkclient.SampleRate,
-		Channels:     1,
-	}, s.conversationID)
-	if err != nil {
-		return fmt.Errorf("open playback: %w", err)
-	}
-	defer playback.Close()
-
-	block := playbackWriteMS * vkclient.SampleRate / 1000 * 2
-	for offset := 0; offset < len(pcm); offset += block {
-		if err := ctx.Err(); err != nil {
-			_ = playback.Abort()
-			return err
-		}
-		end := offset + block
-		if end > len(pcm) {
-			end = len(pcm)
-		}
-		if err := playback.Write(pcm[offset:end]); err != nil {
-			_ = playback.Abort()
-			return fmt.Errorf("write playback: %w", err)
-		}
-	}
-	return nil
+	return playback.Close()
 }
 
 // --- ring -------------------------------------------------------------------
 
 // ringView publishes the selected assistant effect through the framework.
 type ringView struct {
-	pres    *capsulad.Presentation
-	capture *capsulad.Capture
+	pres       *capsulad.Presentation
+	capture    *capsulad.Capture
+	topPres    *capsulad.Presentation
+	topCapture *capsulad.Capture
 
 	mu    sync.Mutex
 	state turn.State
@@ -1182,9 +1449,10 @@ func (a *app) openRing(ctx context.Context) (*ringView, error) {
 		return nil, fmt.Errorf("ring unavailable: %w", err)
 	}
 	view := &ringView{
-		pres: pres,
-		stop: make(chan struct{}),
-		done: make(chan struct{}),
+		pres:  pres,
+		state: turn.StateThinking,
+		stop:  make(chan struct{}),
+		done:  make(chan struct{}),
 	}
 	if err := view.renderFrame(); err != nil {
 		_ = pres.Close()
@@ -1196,6 +1464,17 @@ func (a *app) openRing(ctx context.Context) (*ringView, error) {
 		return nil, fmt.Errorf("ring capture: %w", err)
 	}
 	view.capture = capture
+	if top, err := a.client.OpenPresentation(ctx, "light.indicator.top"); err == nil {
+		if err := top.Indicator(capsulad.RGB{B: 180}); err == nil {
+			if topCapture, err := a.client.OpenCapture(ctx, "light.indicator.top", top.ID(), capsulad.CaptureModeUnspecified); err == nil {
+				view.topPres, view.topCapture = top, topCapture
+			} else {
+				_ = top.Close()
+			}
+		} else {
+			_ = top.Close()
+		}
+	}
 	go view.render()
 	return view, nil
 }
@@ -1204,19 +1483,35 @@ func (v *ringView) Show(state turn.State) {
 	v.mu.Lock()
 	v.state = state
 	v.mu.Unlock()
+	if err := v.renderFrame(); err != nil {
+		log.Printf("marusia: ring update: %v", err)
+	}
 }
 
 func (v *ringView) render() {
 	defer close(v.done)
-	ticker := time.NewTicker(40 * time.Millisecond)
-	defer ticker.Stop()
+	var topEvents <-chan capsulad.CaptureEvent
+	if v.topCapture != nil {
+		topEvents = v.topCapture.Events()
+	}
 	for {
 		select {
 		case <-v.stop:
 			return
-		case <-ticker.C:
-			if err := v.renderFrame(); err != nil {
+		case event, ok := <-v.capture.Events():
+			if !ok {
 				return
+			}
+			if !event.Selected {
+				log.Printf("marusia: ring capture not selected: %s", event.Reason)
+			}
+		case event, ok := <-topEvents:
+			if !ok {
+				topEvents = nil
+				continue
+			}
+			if !event.Selected {
+				log.Printf("marusia: top indicator not selected: %s", event.Reason)
 			}
 		}
 	}
@@ -1237,8 +1532,26 @@ func (v *ringView) renderFrame() error {
 	if effect == v.lastEffect {
 		return nil
 	}
-	if err := v.pres.Effect(effect, nil); err != nil {
+	var params map[string]any
+	if v.state == turn.StateListening || v.state == turn.StateSpeaking {
+		params = map[string]any{"level": 1.0}
+	}
+	if err := v.pres.Effect(effect, params); err != nil {
 		return err
+	}
+	if v.topPres != nil {
+		color := capsulad.RGB{B: 180}
+		switch v.state {
+		case turn.StateListening:
+			color = capsulad.RGB{G: 180, B: 150}
+		case turn.StateSpeaking:
+			color = capsulad.RGB{G: 180}
+		case turn.StateError:
+			color = capsulad.RGB{R: 220}
+		}
+		if err := v.topPres.Indicator(color); err != nil {
+			return err
+		}
 	}
 	v.lastEffect = effect
 	return nil
@@ -1249,6 +1562,12 @@ func (v *ringView) Close() {
 		close(v.stop)
 		<-v.done
 		v.capture.Close()
+		if v.topCapture != nil {
+			v.topCapture.Close()
+		}
+		if v.topPres != nil {
+			_ = v.topPres.Close()
+		}
 		_ = v.pres.Blank()
 		_ = v.pres.Close()
 	})
@@ -1260,13 +1579,13 @@ func (v *ringView) Close() {
 // fills client_options.timezone; an abbreviation such as MSK would not identify
 // the zone, so /etc/timezone and TZ are preferred and the abbreviation is last.
 func timezone() string {
+	if name := strings.TrimSpace(os.Getenv("TZ")); name != "" {
+		return name
+	}
 	if data, err := os.ReadFile("/etc/timezone"); err == nil {
 		if name := strings.TrimSpace(string(data)); name != "" {
 			return name
 		}
-	}
-	if name := strings.TrimSpace(os.Getenv("TZ")); name != "" {
-		return name
 	}
 	if name, _ := time.Now().Zone(); name != "" {
 		return name

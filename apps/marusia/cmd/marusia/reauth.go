@@ -476,9 +476,9 @@ func provisionVK(ctx context.Context, env capsulad.Env, baseURL, raw, deviceID s
 	}
 	var body struct {
 		Result struct {
-			SessionID     string `json:"session_id"`
-			SessionSecret string `json:"session_secret"`
-			AccountID     any    `json:"account_id"`
+			SessionID     string          `json:"session_id"`
+			SessionSecret string          `json:"session_secret"`
+			AccountID     json.RawMessage `json:"account_id"`
 		} `json:"result"`
 	}
 	if err := vkPost(ctx, client, base+"/registration/get_session", sessionParams, &body); err != nil {
@@ -487,10 +487,19 @@ func provisionVK(ctx context.Context, env capsulad.Env, baseURL, raw, deviceID s
 	if body.Result.SessionID == "" || body.Result.SessionSecret == "" {
 		return vkSession{}, errors.New("marusia: registration/get_session returned an incomplete session")
 	}
+	accountID := strings.TrimSpace(string(body.Result.AccountID))
+	if accountID == "null" {
+		accountID = ""
+	} else if strings.HasPrefix(accountID, "\"") {
+		var value string
+		if json.Unmarshal(body.Result.AccountID, &value) == nil {
+			accountID = value
+		}
+	}
 	return vkSession{
 		ID:        body.Result.SessionID,
 		Secret:    body.Result.SessionSecret,
-		AccountID: fmt.Sprint(body.Result.AccountID),
+		AccountID: accountID,
 	}, nil
 }
 
@@ -501,7 +510,7 @@ func lookupVKUser(ctx context.Context, client *capsulad.HTTPClient, token string
 	}.Encode()
 	response, err := client.Do(ctx, capsulad.HTTPRequest{
 		Method: "GET", URL: endpoint,
-		Header: map[string]string{"Accept": "application/json"},
+		Header:  map[string]string{"Accept": "application/json"},
 		Timeout: vkExchangeTimeout,
 	})
 	if err != nil {
@@ -533,7 +542,7 @@ func lookupVKUser(ctx context.Context, client *capsulad.HTTPClient, token string
 func vkPost(ctx context.Context, client *capsulad.HTTPClient, endpoint string, params url.Values, target any) error {
 	response, err := client.Do(ctx, capsulad.HTTPRequest{
 		Method: "POST", URL: endpoint + "?" + params.Encode(),
-		Header: map[string]string{"Accept": "application/json"},
+		Header:  map[string]string{"Accept": "application/json"},
 		Timeout: vkExchangeTimeout,
 	})
 	if err != nil {

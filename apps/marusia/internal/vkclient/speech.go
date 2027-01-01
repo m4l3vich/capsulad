@@ -1,20 +1,24 @@
 package vkclient
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 
 	"capsulad/apps/marusia/internal/vkproto/clientpb"
 	commandspb "capsulad/apps/marusia/internal/vkproto/commandspb"
 	"capsulad/apps/marusia/internal/vkproto/optionspb"
 	"capsulad/apps/marusia/internal/vkproto/phrasepb"
+	"capsulad/sdk/opus"
 )
 
 const (
@@ -109,8 +113,7 @@ type AudioFormat int
 const (
 	// FormatWave sends one RIFF/WAVE header followed by raw s16le frames.
 	FormatWave AudioFormat = iota
-	// FormatOggOpus is the vendor's preferred framing. This build has no Opus
-	// encoder, so OpenSpeech refuses it with ErrUnsupportedFormat.
+	// FormatOggOpus uses the system Opus runtime.
 	FormatOggOpus
 )
 
@@ -151,6 +154,13 @@ type SpeechOptions struct {
 	Format         AudioFormat
 	Timezone       string
 	ActivationType string
+	State          *clientpb.PlatformSpecific_Capsula
+	Player         *clientpb.PlayerData
+	CallbackData   []byte
+	Dialog         *optionspb.RequestDialogOptions
+	Flow           *phrasepb.SpeechRequestFlowmodeOptions
+	Latitude       string
+	Longitude      string
 	// Keyword is the wake word name sent inside keyword_options.kw_params.
 	Keyword string
 	// KeywordInAudio states that the uploaded phrase begins with the wake
@@ -188,6 +198,10 @@ func BuildInit(opts SpeechOptions, serial, version string) *phrasepb.SpeechReque
 	if len(capabilities) == 0 {
 		capabilities = DefaultCapabilitiesJSON
 	}
+	state := opts.State
+	if state == nil {
+		state = &clientpb.PlatformSpecific_Capsula{MicOn: true}
+	}
 	clientOptions := &optionspb.RequestClientOptions{
 		Capabilities: &clientpb.ClientCapabilities{Json: capabilities},
 		DeviceInfo: &clientpb.DeviceInfo{
@@ -198,12 +212,21 @@ func BuildInit(opts SpeechOptions, serial, version string) *phrasepb.SpeechReque
 		State: &clientpb.ClientState{
 			State: &clientpb.PlatformSpecific{
 				PlatformState: &clientpb.PlatformSpecific_CapsulaState{
-					CapsulaState: &clientpb.PlatformSpecific_Capsula{MicOn: true},
+					CapsulaState: state,
 				},
 			},
 		},
+		PlayerData:     opts.Player,
+		CallbackData:   opts.CallbackData,
 		Timezone:       opts.Timezone,
 		ActivationType: opts.ActivationType,
+	}
+	if opts.Latitude != "" && opts.Longitude != "" {
+		lat, errLat := strconv.ParseFloat(opts.Latitude, 64)
+		lon, errLon := strconv.ParseFloat(opts.Longitude, 64)
+		if errLat == nil && errLon == nil {
+			clientOptions.Coordinates = &clientpb.Coords{Latitude: wrapperspb.Double(lat), Longitude: wrapperspb.Double(lon)}
+		}
 	}
 	if len(opts.ClientDataJSON) > 0 {
 		clientOptions.ClientData = &clientpb.ClientData{Json: opts.ClientDataJSON}
@@ -212,6 +235,11 @@ func BuildInit(opts SpeechOptions, serial, version string) *phrasepb.SpeechReque
 		AudioOptions:  &optionspb.RequestAudioOptions{Format: opts.Format.proto()},
 		ClientOptions: clientOptions,
 		Mode:          phrasepb.SpeechRequestInit_SPEECH_MODE_GENERAL,
+	}
+	init.DialogOptions = opts.Dialog
+	if opts.Flow != nil {
+		init.Mode = phrasepb.SpeechRequestInit_SPEECH_MODE_FLOWMODE
+		init.FlowmodeOptions = opts.Flow
 	}
 	if opts.StatusIntervalMS > 0 {
 		init.QosOptions = &phrasepb.SpeechRequestQoSOptions{StatusIntervalMs: opts.StatusIntervalMS}
@@ -331,6 +359,7 @@ const (
 	CommandShowText
 	CommandSendEvent
 	CommandListen
+	CommandDevice
 )
 
 func (k CommandKind) String() string {
@@ -349,6 +378,8 @@ func (k CommandKind) String() string {
 		return "send_event"
 	case CommandListen:
 		return "listen"
+	case CommandDevice:
+		return "device"
 	default:
 		return "unknown"
 	}
@@ -356,8 +387,11 @@ func (k CommandKind) String() string {
 
 // Command is one decoded google.protobuf.Any command payload.
 type Command struct {
+	PhraseID     string
 	Kind         CommandKind
 	TypeURL      string
+	Payload      json.RawMessage
+	Media        bool
 	URL          string
 	URLs         []string
 	Text         string
@@ -370,17 +404,26 @@ type Command struct {
 // stream reads are owned by the caller's Recv loop.
 type Speech struct {
 	stream Stream
+	ctx    context.Context
 	cancel context.CancelFunc
-	op     string
-	client *Client
-	opts   SpeechOptions
+	// Read by the single Recv loop. Once a command was delivered, recovery
+	// is unsafe: replaying a command could operate a device twice.
+	recovered  Stream
+	delivered  bool
+	lastStatus *StreamStatus
+	op         string
+	client     *Client
+	opts       SpeechOptions
 
 	mu        sync.Mutex
 	sentInit  bool
 	sentEOS   bool
+	aborted   bool
 	sendErr   error
 	chunkNum  int32
 	upload    *frameUploader
+	ogg       *opus.OggEncoder
+	oggBuffer bytes.Buffer
 	closeOnce sync.Once
 
 	// phraseID arrives in SpeechResponseInit. The commands live behind
@@ -393,9 +436,6 @@ type Speech struct {
 // OpenSpeech opens the stream and sends init. The stream lifetime is the
 // returned Speech plus ctx; Close tears it down.
 func (c *Client) OpenSpeech(ctx context.Context, opts SpeechOptions) (*Speech, error) {
-	if opts.Format == FormatOggOpus {
-		return nil, fmt.Errorf("%w: this build has no Opus encoder", ErrUnsupportedFormat)
-	}
 	streamCtx, cancel := context.WithCancel(ctx)
 	stream, err := c.transport.NewStream(streamCtx, phraseService, "Speech",
 		c.callMetadata(), CallBidi, 0)
@@ -406,16 +446,28 @@ func (c *Client) OpenSpeech(ctx context.Context, opts SpeechOptions) (*Speech, e
 
 	s := &Speech{
 		stream: stream,
+		ctx:    streamCtx,
 		cancel: cancel,
 		op:     "speech",
 		client: c,
 		opts:   opts,
 		upload: newFrameUploader(opts.Format),
 	}
+	if opts.Format == FormatOggOpus {
+		s.ogg, err = opus.NewOggEncoder(&s.oggBuffer)
+		if err != nil {
+			cancel()
+			_ = stream.Close()
+			return nil, fmt.Errorf("%w: %w", ErrUnsupportedFormat, err)
+		}
+	}
 	init := BuildInit(opts, c.cfg.Serial, c.cfg.ClientVersion)
 	if err := s.sendMessage(&phrasepb.SpeechRequest{
 		Kind: &phrasepb.SpeechRequest_Init{Init: init},
 	}); err != nil {
+		if s.ogg != nil {
+			_ = s.ogg.Close()
+		}
 		cancel()
 		_ = stream.Close()
 		return nil, err
@@ -436,6 +488,13 @@ func (s *Speech) SendAudio(pcm []byte) error {
 	}
 	if s.sentEOS {
 		return errors.New("vkclient: audio after eos")
+	}
+	if s.ogg != nil {
+		if _, err := s.ogg.Write(pcm); err != nil {
+			s.sendErr = err
+			return err
+		}
+		return s.sendOgg()
 	}
 	for _, block := range s.upload.push(pcm) {
 		req := &phrasepb.SpeechRequest{
@@ -469,6 +528,16 @@ func (s *Speech) EOS() error {
 	if s.sentEOS {
 		return nil
 	}
+	if s.ogg != nil {
+		if err := s.ogg.Close(); err != nil {
+			s.sendErr = err
+			return err
+		}
+		s.ogg = nil
+		if err := s.sendOgg(); err != nil {
+			return err
+		}
+	}
 	if tail := s.upload.flush(); tail != nil {
 		req := &phrasepb.SpeechRequest{
 			Kind: &phrasepb.SpeechRequest_Chunk{
@@ -491,6 +560,21 @@ func (s *Speech) EOS() error {
 	return nil
 }
 
+func (s *Speech) sendOgg() error {
+	if s.oggBuffer.Len() == 0 {
+		return nil
+	}
+	data := append([]byte(nil), s.oggBuffer.Bytes()...)
+	s.oggBuffer.Reset()
+	req := &phrasepb.SpeechRequest{Kind: &phrasepb.SpeechRequest_Chunk{Chunk: &phrasepb.SpeechRequestChunk{ChunkNum: s.chunkNum, Data: data}}}
+	s.chunkNum++
+	if err := s.sendMessage(req); err != nil {
+		s.sendErr = err
+		return err
+	}
+	return nil
+}
+
 // Abort sends the client abort frame. The caller still owns teardown via
 // Close, which cancels the stream and releases the channel resources.
 func (s *Speech) Abort(reason string) error {
@@ -500,6 +584,7 @@ func (s *Speech) Abort(reason string) error {
 		return s.sendErr
 	}
 	s.sentEOS = true
+	s.aborted = true
 	err := s.sendMessage(&phrasepb.SpeechRequest{
 		Kind: &phrasepb.SpeechRequest_Abort{Abort: &phrasepb.SpeechRequestAbort{Reason: reason}},
 	})
@@ -515,10 +600,69 @@ func (s *Speech) Abort(reason string) error {
 // stream and a *StatusError for a non-OK status. A canceled context returns the
 // context error.
 func (s *Speech) Recv() (*Event, error) {
-	payload, err := s.stream.Recv()
-	if err != nil {
-		return nil, err
+	for {
+		reader := s.stream
+		if s.recovered != nil {
+			reader = s.recovered
+		}
+		payload, err := reader.Recv()
+		if err != nil {
+			if s.recovered == nil && !s.delivered && IsCode(err, CodeUnavailable) {
+				if ok, recoverErr := s.recoverResult(); ok {
+					if recoverErr != nil {
+						return nil, recoverErr
+					}
+					continue
+				}
+			}
+			return nil, err
+		}
+		event, err := s.decode(payload)
+		if err != nil {
+			return nil, err
+		}
+		if event.Status != nil {
+			if s.lastStatus != nil && event.Status.StatusNum < s.lastStatus.StatusNum {
+				continue
+			}
+			s.lastStatus = event.Status
+		}
+		if len(event.Commands) > 0 {
+			s.delivered = true
+		}
+		return event, nil
 	}
+}
+
+// A phrase whose upload completed can be resumed by ID. Never replay PCM,
+// restart a rejected session, or recover after an explicit Abort.
+func (s *Speech) recoverResult() (bool, error) {
+	s.mu.Lock()
+	id, ready := s.phraseID, s.sentEOS && s.sendErr == nil && !s.aborted
+	s.mu.Unlock()
+	if id == "" || !ready || s.ctx.Err() != nil {
+		return false, nil
+	}
+	next, err := s.client.transport.NewStream(s.ctx, phraseService, "Speech", s.client.callMetadata(), CallBidi, 0)
+	if err != nil {
+		return true, err
+	}
+	s.mu.Lock()
+	if s.ctx.Err() != nil {
+		s.mu.Unlock()
+		_ = next.Close()
+		return true, s.ctx.Err()
+	}
+	s.recovered = next
+	s.mu.Unlock()
+	body, err := proto.Marshal(&phrasepb.SpeechRequest{Kind: &phrasepb.SpeechRequest_Recovery{Recovery: &phrasepb.SpeechRequestRecovery{PhraseId: id}}})
+	if err == nil {
+		err = next.Send(body)
+	}
+	return true, err
+}
+
+func (s *Speech) decode(payload []byte) (*Event, error) {
 	resp := &phrasepb.SpeechResponse{}
 	if err := proto.Unmarshal(payload, resp); err != nil {
 		return nil, fmt.Errorf("vkclient: decode SpeechResponse: %w", err)
@@ -528,7 +672,9 @@ func (s *Speech) Recv() (*Event, error) {
 		return nil, err
 	}
 	if event.Kind == EventInit {
+		s.mu.Lock()
 		s.phraseID = event.PhraseID
+		s.mu.Unlock()
 	}
 	return event, nil
 }
@@ -548,6 +694,16 @@ func (s *Speech) Cancel() {
 	s.closeOnce.Do(func() {
 		s.cancel()
 		_ = s.stream.Close()
+		s.mu.Lock()
+		recovered := s.recovered
+		if s.ogg != nil {
+			_ = s.ogg.Close()
+			s.ogg = nil
+		}
+		s.mu.Unlock()
+		if recovered != nil {
+			_ = recovered.Close()
+		}
 	})
 }
 

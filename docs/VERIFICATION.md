@@ -622,6 +622,20 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
   cover Mini frame order, intro-to-palette transition, phase preservation,
   invalid-asset fallback and Fat compatibility. Physical timing, brightness
   and optical parity remain unverified.
+- Host race tests cover assistant media versus turn ownership, audio-state snapshots
+  and updates, light-switch permissions, Fat's ring-only clock, scoped alarm replacement,
+  recovery after clock restart and weekly rescheduling. The assistant modules exercise
+  local protocol peers and audio fixtures, not the live services. Linux arm64 glibc
+  packaging succeeded for Marusia, OpenCapsula and Cadence. This does not certify target
+  library availability or speaker output.
+- Static inspection of the supplied Rockchip Mini and Fat `voice-agent` binaries found
+  matching embedded speech descriptors. The six command payloads cover playback,
+  preload, background music, background preload, text and events. Additional device
+  commands use JSON. The Amlogic Mini system image has `/connect` and `/phrase/result`
+  strings but no matching speech descriptors. The Rockchip scheduler uses Unix seconds
+  for `first_time`, local seconds after midnight for `alarm_time`, and Sunday as day 0.
+  This is protocol evidence, not a successful live session. Check socket reconnect,
+  lazy playlists, cue timing, installed codec libraries and actual playback on each image.
 - Focused host race tests cover false-detection context and mute/enable generation, explicit
   save and replay refusal, per-model retraining input, and activation-scoped speaker commands.
   OpenCapsula has host regressions for ordered alarm snapshots, reconnect and same-origin alarm
@@ -894,7 +908,8 @@ twelve-pixel G/R/B ring (`led1`–`led36`, pixel 0 at `led10`–`led12`); a sepa
 indicator (`led37`–`led39`); and normalized touch `x = rawY`, `y = 1 - rawX`.
 The mappings are assumed for hardware-matched Capsule-15, not device-verified there.
 The framework fails closed on unknown switch state and keeps software mute independent.
-There is no built-in Clock on Fat and no known software-controlled microphone GPIO gate.
+Fat now has a ring-only Clock for timers and alarms. Its alert rendering and sound
+have not been measured on the unit. There is no known software-controlled microphone GPIO gate.
 No published release is claimed.
 
 **Separate indicator sweep (Capsule-14, digital write + operator visual).**

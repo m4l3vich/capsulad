@@ -16,6 +16,7 @@ import (
 
 	"capsulad/apps/marusia/internal/redact"
 	"capsulad/apps/marusia/internal/vkclient"
+	"capsulad/sdk/speech"
 )
 
 // State is the visible indication a turn asks for.
@@ -82,6 +83,7 @@ type Result struct {
 	Text string
 	// PlayedURL is the TTS URL handed to the player.
 	PlayedURL string
+	Listen    bool
 	// AuthRejected reports that the service refused the credentials during
 	// this turn, so the caller must drop the session before the next one.
 	AuthRejected bool
@@ -150,12 +152,21 @@ type Indicator interface {
 }
 
 // Options are one turn's inputs. Zero durations use the documented defaults.
+type AudioFrame struct {
+	PCM  []byte
+	Feed speech.Feed
+	Gap  bool
+}
+
 type Options struct {
-	Endpoint   Endpoint
-	Speech     vkclient.SpeechOptions
-	Chunks     <-chan []byte
-	Release    <-chan struct{}
-	HoldToTalk bool
+	Endpoint     Endpoint
+	Speech       vkclient.SpeechOptions
+	Chunks       <-chan []byte
+	AudioFrames  <-chan AudioFrame
+	CaptureError <-chan error
+	Release      <-chan struct{}
+	HoldToTalk   bool
+	CaptureDone  func()
 	// PhraseOpened is called when the server's phrase-init frame arrives.
 	// Capture queues use this edge to distinguish opener-time audio loss from
 	// ordinary upload-time backpressure.
@@ -164,6 +175,7 @@ type Options struct {
 	// It is called once when the turn ends and must not block; nil means none.
 	PreOpenDrops func() int
 	Player       Player
+	Execute      func(context.Context, vkclient.Command) error
 	Indicator    Indicator
 	Logf         func(format string, args ...any)
 
@@ -223,7 +235,37 @@ func Run(ctx context.Context, opts Options) (result Result) {
 		}
 		return Result{Outcome: Failed, Detail: describeStreamOpen(err), AuthRejected: authRejected(err)}
 	}
-	defer stream.Close()
+	recvCtx, stopRecv := context.WithCancel(ctx)
+	recvDone := make(chan struct{})
+	defer func() {
+		stopRecv()
+		stream.Close()
+		<-recvDone
+	}()
+
+	audioFrames := opts.AudioFrames
+	if audioFrames == nil && opts.Chunks != nil {
+		converted := make(chan AudioFrame)
+		audioFrames = converted
+		go func() {
+			defer close(converted)
+			for {
+				select {
+				case <-recvCtx.Done():
+					return
+				case pcm, ok := <-opts.Chunks:
+					if !ok {
+						return
+					}
+					select {
+					case converted <- AudioFrame{PCM: pcm, Feed: speech.FeedLive}:
+					case <-recvCtx.Done():
+						return
+					}
+				}
+			}
+		}()
+	}
 
 	pointer := newEndpointer(endSilence)
 	var (
@@ -245,18 +287,19 @@ func Run(ctx context.Context, opts Options) (result Result) {
 	}
 	frames := make(chan recvFrame, 16)
 	go func() {
+		defer close(recvDone)
 		for {
 			event, err := stream.Recv()
 			if err != nil {
 				select {
 				case frames <- recvFrame{err: err}:
-				case <-ctx.Done():
+				case <-recvCtx.Done():
 				}
 				return
 			}
 			select {
 			case frames <- recvFrame{event: event}:
-			case <-ctx.Done():
+			case <-recvCtx.Done():
 				return
 			}
 		}
@@ -267,6 +310,8 @@ func Run(ctx context.Context, opts Options) (result Result) {
 	var (
 		text             string
 		playURL          string
+		commands         []vkclient.Command
+		listen           bool
 		terminal         bool
 		finish           string
 		aborted          bool
@@ -278,12 +323,27 @@ func Run(ctx context.Context, opts Options) (result Result) {
 		finishResult     bool
 	)
 
+	defer func() { result.Listen = listen && result.Outcome == Completed }()
 	cancelTurn := func(reason string) {
 		if aborted {
 			return
 		}
 		aborted = true
 		_ = stream.Abort(reason)
+	}
+
+	sendFrame := func(frame AudioFrame) error {
+		if len(frame.PCM) == 0 {
+			return nil
+		}
+		if err := stream.SendAudio(frame.PCM); err != nil {
+			return err
+		}
+		if frame.Gap {
+			pointer.vad.Gap()
+		}
+		pointer.frameFeed(frame.PCM, time.Now(), frame.Feed)
+		return nil
 	}
 
 	// finishSending sends eos once. It returns false only when the stream
@@ -293,6 +353,34 @@ func Run(ctx context.Context, opts Options) (result Result) {
 			return true
 		}
 		sending = false
+		if opts.CaptureDone != nil {
+			opts.CaptureDone()
+		}
+	drain:
+		for {
+			select {
+			case frame, ok := <-audioFrames:
+				if !ok {
+					audioFrames = nil
+					break drain
+				}
+				if err := sendFrame(frame); err != nil {
+					streamErr = fmt.Sprintf("microphone upload failed: %v", err)
+					return false
+				}
+			default:
+				break drain
+			}
+		}
+		select {
+		case err := <-opts.CaptureError:
+			if err != nil {
+				streamErr = err.Error()
+				return false
+			}
+		default:
+		}
+		show(StateThinking)
 		if err := stream.EOS(); err != nil {
 			streamErr = fmt.Sprintf("the speech upload failed while ending capture: %v", err)
 			return false
@@ -317,20 +405,7 @@ func Run(ctx context.Context, opts Options) (result Result) {
 		case vkclient.EventTextSoFar:
 			text = event.Text
 		case vkclient.EventCommands:
-			for _, command := range event.Commands {
-				switch command.Kind {
-				case vkclient.CommandPlayURL:
-					if command.URL != "" && playURL == "" {
-						playURL = command.URL
-					}
-				case vkclient.CommandShowText:
-					logf("marusia: server text: %s", command.Text)
-				case vkclient.CommandSendEvent:
-					logf("marusia: server asked for event %q; interactive skills are not supported", command.Event)
-				default:
-					logf("marusia: ignoring %s command (not supported by this build)", command.Kind)
-				}
-			}
+			commands = append(commands, event.Commands...)
 		case vkclient.EventFinish:
 			terminal = true
 			finish = event.Finish.String()
@@ -358,8 +433,12 @@ func Run(ctx context.Context, opts Options) (result Result) {
 		case vkclient.EventUnknown:
 			logf("marusia: ignoring an unknown server frame")
 		}
-		if terminal {
+		if terminal && sending {
 			sending = false
+			if opts.CaptureDone != nil {
+				opts.CaptureDone()
+			}
+			show(StateThinking)
 		}
 	}
 
@@ -394,6 +473,12 @@ func Run(ctx context.Context, opts Options) (result Result) {
 			}
 			handleEvent(frame.event)
 
+		case err := <-opts.CaptureError:
+			if err != nil {
+				cancelTurn("microphone failure")
+				return Result{Outcome: Failed, Detail: err.Error(), Text: text, PlayedURL: playURL}
+			}
+
 		case <-opts.Release:
 			// A release is one edge. Clearing the local copy disarms the arm:
 			// the closed channel would otherwise stay ready and the select
@@ -408,14 +493,22 @@ func Run(ctx context.Context, opts Options) (result Result) {
 			terminalDeadline = time.Now().Add(terminalTimeout)
 			logf("marusia: hold-to-talk released; end of speech sent")
 
-		case chunk, ok := <-opts.Chunks:
+		case frame, ok := <-audioFrames:
 			if !ok {
+				select {
+				case err := <-opts.CaptureError:
+					if err != nil {
+						cancelTurn("microphone failure")
+						return Result{Outcome: Failed, Detail: err.Error(), Text: text, PlayedURL: playURL}
+					}
+				default:
+				}
 				// The capture stream closing is end of audio, not a failure: in
 				// hold-to-talk the framework closes it when the key is released,
 				// which is exactly the end-of-speech edge the service needs. Send
 				// eos and keep waiting for the terminal frame.
 				if terminal || !sending {
-					opts.Chunks = nil
+					audioFrames = nil
 					continue
 				}
 				if !finishSending() {
@@ -423,34 +516,30 @@ func Run(ctx context.Context, opts Options) (result Result) {
 				}
 				terminalDeadline = time.Now().Add(terminalTimeout)
 				logf("marusia: microphone ended; end of speech sent")
-				opts.Chunks = nil
-				continue
-			}
-			if len(chunk) == 0 {
+				audioFrames = nil
 				continue
 			}
 			if !sending {
 				// The server already ended the phrase; drain without uploading.
 				continue
 			}
-			if err := stream.SendAudio(chunk); err != nil {
+			if err := sendFrame(frame); err != nil {
 				return Result{Outcome: Failed,
 					Detail: fmt.Sprintf("microphone upload failed: %v", err), Text: text, PlayedURL: playURL}
 			}
-			pointer.frame(chunk, time.Now())
 
 		case <-ticker.C:
 			now := time.Now()
 			if sending && !terminal {
 				state := pointer.state(now)
 				switch {
-				case state.endOfSpeech:
+				case !opts.HoldToTalk && state.endOfSpeech:
 					if !finishSending() {
 						return Result{Outcome: Failed, Detail: streamErr, Text: text, PlayedURL: playURL}
 					}
 					terminalDeadline = now.Add(terminalTimeout)
 					logf("marusia: end of speech after %s of audio", state.elapsed)
-				case !state.speechSeen && now.Sub(turnStart) >= noSpeech:
+				case !opts.HoldToTalk && !state.speechSeen && now.Sub(turnStart) >= noSpeech:
 					cancelTurn("no speech")
 					return Result{Outcome: NoSpeech,
 						Detail: fmt.Sprintf("no speech detected within %s", noSpeech),
@@ -492,6 +581,7 @@ func Run(ctx context.Context, opts Options) (result Result) {
 				return Result{Outcome: Dismissed, Text: text, PlayedURL: playURL}
 			}
 			resultErr = err.Error()
+			authLost = authLost || authRejected(err)
 			logf("marusia: phrase result unavailable: %s", resultErr)
 		}
 		for _, event := range recovered {
@@ -499,6 +589,9 @@ func Run(ctx context.Context, opts Options) (result Result) {
 		}
 	}
 
+	if authLost {
+		return Result{Outcome: Failed, Detail: "the service rejected the session", Text: text, PlayedURL: playURL, AuthRejected: true}
+	}
 	if streamErr != "" {
 		return Result{Outcome: Failed, Detail: streamErr, Text: text, PlayedURL: playURL, AuthRejected: authLost}
 	}
@@ -506,52 +599,105 @@ func Run(ctx context.Context, opts Options) (result Result) {
 		return Result{Outcome: Failed, Detail: "server aborted the phrase: " + terminalFrameErr,
 			Text: text, PlayedURL: playURL, Finish: finish}
 	}
-	if playURL == "" {
-		if text == "" {
-			// A clean terminal frame with no text and no command is the
-			// service declining to answer. Reporting it as success would
-			// claim a turn that said nothing. The init facts are included
-			// because "no text" is the symptom of an init the service would
-			// not recognize: the keyword policy and the capability payload
-			// this turn actually sent. A result-fetch failure is reported as
-			// such: without the result body the turn cannot claim recognition
-			// produced nothing.
-			detail := fmt.Sprintf("the service returned no answer: recognition produced no text and no command "+
-				"(keyword_mode=%s, capabilities=%dB)", opts.Speech.KeywordMode(), effectiveCapabilitiesLen(opts.Speech))
-			if resultErr != "" {
-				detail = fmt.Sprintf("the service returned no answer: the phrase result could not be fetched "+
-					"(keyword_mode=%s, capabilities=%dB; result fetch: %s)",
-					opts.Speech.KeywordMode(), effectiveCapabilitiesLen(opts.Speech), resultErr)
-			}
-			if finish != "" {
-				detail += " (terminal frame: " + finish + ")"
-			}
-			logf("marusia: %s", detail)
-			return Result{Outcome: NoAnswer, Detail: detail, Finish: finish}
-		}
-		logf("marusia: phrase completed with text %q but no play_url; nothing to play", text)
-		return Result{Outcome: Completed, Text: text, Finish: finish}
-	}
-	if opts.Player == nil {
-		return Result{Outcome: Failed, Detail: "internal error: no media player", Text: text, PlayedURL: playURL}
-	}
-	show(StateSpeaking)
-	logf("marusia: playing the reply URL")
-	if err := opts.Player.Play(ctx, playURL); err != nil {
+	acted := false
+	for _, command := range commands {
 		if ctx.Err() != nil {
-			// Dismissal during playback is a clean terminal path, not a
-			// media failure: the caller cancelled the turn.
 			return Result{Outcome: Dismissed, Text: text, PlayedURL: playURL}
 		}
-		return Result{Outcome: Failed,
-			// The reply URL is signed in its query string, and the Detail is
-			// logged, so neither the URL nor an error that quotes it may
-			// carry the signature here.
-			Detail: fmt.Sprintf("reply audio from %s could not be played: %s",
-				redact.URL(playURL), redact.ErrorText(err, playURL)),
-			Text: text, PlayedURL: playURL}
+		switch command.Kind {
+		case vkclient.CommandShowText:
+			logf("marusia: server text: %s", command.Text)
+			acted = true
+		case vkclient.CommandListen:
+			if opts.Execute != nil {
+				if err := opts.Execute(ctx, command); err != nil {
+					if ctx.Err() != nil {
+						return Result{Outcome: Dismissed, Text: text, PlayedURL: playURL}
+					}
+					return Result{Outcome: Failed, Detail: fmt.Sprintf("listen command failed: %v", err), Text: text, PlayedURL: playURL}
+				}
+			}
+			listen = true
+			acted = true
+		case vkclient.CommandPlayURL:
+			if command.URL == "" {
+				continue
+			}
+			if command.Media {
+				if opts.Execute == nil {
+					return Result{Outcome: Failed, Detail: "media command handler is unavailable", Text: text}
+				}
+				if err := opts.Execute(ctx, command); err != nil {
+					if ctx.Err() != nil {
+						return Result{Outcome: Dismissed, Text: text}
+					}
+					return Result{Outcome: Failed, Detail: "media command failed", Text: text, AuthRejected: authRejected(err)}
+				}
+			} else {
+				if opts.Player == nil {
+					return Result{Outcome: Failed, Detail: "internal error: no media player", Text: text}
+				}
+				var err error
+				if player, ok := opts.Player.(interface {
+					PlayStarted(context.Context, string, func()) error
+				}); ok {
+					err = player.PlayStarted(ctx, command.URL, func() { show(StateSpeaking) })
+				} else {
+					show(StateSpeaking)
+					err = opts.Player.Play(ctx, command.URL)
+				}
+				if err != nil {
+					if ctx.Err() != nil {
+						return Result{Outcome: Dismissed, Text: text, PlayedURL: command.URL}
+					}
+					return Result{Outcome: Failed,
+						Detail: fmt.Sprintf("reply audio from %s could not be played: %s", redact.URL(command.URL), redact.ErrorText(err, command.URL)),
+						Text:   text, PlayedURL: command.URL, AuthRejected: authRejected(err)}
+				}
+			}
+			playURL = command.URL
+			acted = true
+		case vkclient.CommandDevice, vkclient.CommandSendEvent, vkclient.CommandBgMusic, vkclient.CommandBgMusicPreload, vkclient.CommandPlayURLsPreload:
+			if opts.Execute == nil {
+				return Result{Outcome: Failed, Detail: "command handler is unavailable", Text: text}
+			}
+			if err := opts.Execute(ctx, command); err != nil {
+				if ctx.Err() != nil {
+					return Result{Outcome: Dismissed, Text: text, PlayedURL: playURL}
+				}
+				return Result{Outcome: Failed, Detail: fmt.Sprintf("%s command failed: %v", command.Kind, err), Text: text, PlayedURL: playURL, AuthRejected: authRejected(err)}
+			}
+			acted = true
+			if command.TypeURL == "enter_flowmode" {
+				listen = true
+			}
+		default:
+			logf("marusia: ignoring %s command type=%q (not supported by this build)", command.Kind, command.TypeURL)
+		}
 	}
-	return Result{Outcome: Completed, Text: text, PlayedURL: playURL}
+	if !acted && text == "" {
+		// A clean terminal frame with no text and no command is the
+		// service declining to answer. Reporting it as success would
+		// claim a turn that said nothing. The init facts are included
+		// because "no text" is the symptom of an init the service would
+		// not recognize: the keyword policy and the capability payload
+		// this turn actually sent. A result-fetch failure is reported as
+		// such: without the result body the turn cannot claim recognition
+		// produced nothing.
+		detail := fmt.Sprintf("the service returned no answer: recognition produced no text and no command "+
+			"(keyword_mode=%s, capabilities=%dB)", opts.Speech.KeywordMode(), effectiveCapabilitiesLen(opts.Speech))
+		if resultErr != "" {
+			detail = fmt.Sprintf("the service returned no answer: the phrase result could not be fetched "+
+				"(keyword_mode=%s, capabilities=%dB; result fetch: %s)",
+				opts.Speech.KeywordMode(), effectiveCapabilitiesLen(opts.Speech), resultErr)
+		}
+		if finish != "" {
+			detail += " (terminal frame: " + finish + ")"
+		}
+		logf("marusia: %s", detail)
+		return Result{Outcome: NoAnswer, Detail: detail, Finish: finish}
+	}
+	return Result{Outcome: Completed, Text: text, PlayedURL: playURL, Finish: finish}
 }
 
 // finishAudio assembles the one-line-per-turn audio evidence and converts a

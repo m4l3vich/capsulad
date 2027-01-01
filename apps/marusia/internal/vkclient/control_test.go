@@ -1,0 +1,152 @@
+package vkclient
+
+import (
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"net/url"
+	"testing"
+	"time"
+
+	"capsulad/apps/marusia/internal/vkproto/clientpb"
+	"capsulad/sdk/websocket"
+)
+
+type controlTestTransport struct {
+	Transport
+	socket   *controlTestSocket
+	endpoint *url.URL
+	secret   string
+	request  HTTPRequest
+	response *HTTPResponse
+}
+
+func (t *controlTestTransport) Do(_ context.Context, req HTTPRequest, _ time.Duration) (*HTTPResponse, error) {
+	t.request = req
+	return t.response, nil
+}
+
+func (t *controlTestTransport) openControl(_ context.Context, endpoint *url.URL, secret string) (controlSocket, error) {
+	t.endpoint = endpoint
+	t.secret = secret
+	return t.socket, nil
+}
+
+type controlTestSocket struct {
+	frames [][]byte
+	writes [][]byte
+	closed bool
+}
+
+func (s *controlTestSocket) ReadMessage(context.Context) (websocket.Opcode, []byte, error) {
+	if len(s.frames) == 0 {
+		return 0, nil, errors.New("end")
+	}
+	frame := s.frames[0]
+	s.frames = s.frames[1:]
+	return websocket.OpBinary, frame, nil
+}
+
+func (s *controlTestSocket) WriteBinary(_ context.Context, frame []byte) error {
+	s.writes = append(s.writes, append([]byte(nil), frame...))
+	return nil
+}
+
+func (s *controlTestSocket) CloseNow() error { s.closed = true; return nil }
+
+func controlTestFrame(code uint32, body string) []byte {
+	frame := make([]byte, 32+len(body))
+	binary.BigEndian.PutUint32(frame, code)
+	binary.BigEndian.PutUint32(frame[8:], uint32(len(body)))
+	copy(frame[16:32], "0123456789abcdef")
+	copy(frame[32:], body)
+	return frame
+}
+
+func TestWatchControlRequestAndAcknowledgement(t *testing.T) {
+	socket := &controlTestSocket{frames: [][]byte{controlTestFrame(10, `{"commands":[]}`)}}
+	transport := &controlTestTransport{socket: socket}
+	client, err := New(Config{BaseURL: "https://example.test", DeviceID: "device", Session: Session{SessionID: "session", SessionSecret: "secret"}, Transport: transport})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = client.WatchControl(context.Background(), "aabb", func(context.Context, Command) error { t.Fatal("unexpected command"); return nil })
+	if err == nil || err.Error() != "end" {
+		t.Fatalf("unexpected result: %v", err)
+	}
+	if !socket.closed {
+		t.Fatal("connection not closed")
+	}
+	query := transport.endpoint.Query()
+	if transport.endpoint.Path != "/connect" || query.Get("session_id") != "session" || query.Get("device_id") != "device" || query.Get("capabilities_hex") != "aabb" || query.Get("device_ver") != defaultClientVersion || transport.secret != "secret" {
+		t.Fatal("incorrect control request")
+	}
+	if len(socket.writes) != 1 || binary.BigEndian.Uint32(socket.writes[0]) != 1 || string(socket.writes[0][16:]) != "0123456789abcdef" {
+		t.Fatal("incorrect acknowledgement")
+	}
+}
+
+func TestSendEventStockEnvelope(t *testing.T) {
+	transport := &controlTestTransport{response: &HTTPResponse{StatusCode: 200, Body: []byte(`{"result":{"phrase_id":"id","phrase_result":{"controls":[],"commands":[{"type":"text","text":"hello"}]}}}`)}}
+	client, err := New(Config{BaseURL: "https://example.test", DeviceID: "device", Session: Session{SessionID: "session", SessionSecret: "secret"}, Transport: transport})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := SpeechOptions{CapabilitiesJSON: []byte(`{"capabilities_hex":"aabb"}`), State: &clientpb.PlatformSpecific_Capsula{MicOn: true, Volume: 0.42, ClockBrightness: 30}}
+	commands, err := client.SendEvent(context.Background(), Command{Event: "next", CallbackData: []byte("token")}, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(commands) != 1 || commands[0].Text != "hello" {
+		t.Fatalf("unexpected commands: %+v", commands)
+	}
+	req := transport.request
+	u, err := url.Parse(req.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := u.Query()
+	if req.Method != "POST" || !req.NoRedirects || u.Path != "/phrase/create/event" || q.Get("event") != "next" || q.Get("capabilities_hex") != "aabb" || q.Get("session_id") != "session" || q.Get("device_id") != "device" || req.Header["Authorization"] != "Bearer secret" {
+		t.Fatal("incorrect event request")
+	}
+	var body struct {
+		CallbackData string `json:"callback_data"`
+		ClientState  struct {
+			MicOn      bool `json:"mic_on"`
+			Volume     int  `json:"volume"`
+			Brightness int  `json:"clock_brightness"`
+		} `json:"client_state"`
+	}
+	if err := json.Unmarshal(req.Body, &body); err != nil || body.CallbackData != "token" || !body.ClientState.MicOn || body.ClientState.Volume != 42 || body.ClientState.Brightness != 30 {
+		t.Fatalf("incorrect body: %s", req.Body)
+	}
+}
+
+func TestWatchControlUnsupportedDoesNotDisconnect(t *testing.T) {
+	socket := &controlTestSocket{frames: [][]byte{controlTestFrame(999, ""), controlTestFrame(10, `{"commands":[]}`)}}
+	client, err := New(Config{BaseURL: "https://example.test", Transport: &controlTestTransport{socket: socket}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = client.WatchControl(context.Background(), "", func(context.Context, Command) error { return nil })
+	if len(socket.writes) != 2 || binary.BigEndian.Uint32(socket.writes[0]) != 2 || binary.BigEndian.Uint32(socket.writes[1]) != 1 {
+		t.Fatal("incorrect control responses")
+	}
+}
+
+func TestWatchControlRejectsBadLength(t *testing.T) {
+	frame := controlTestFrame(10, `{}`)
+	binary.BigEndian.PutUint32(frame[8:], 3)
+	socket := &controlTestSocket{frames: [][]byte{frame}}
+	client, err := New(Config{BaseURL: "https://example.test", Transport: &controlTestTransport{socket: socket}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if client.WatchControl(context.Background(), "", func(context.Context, Command) error { return nil }) == nil {
+		t.Fatal("accepted invalid frame")
+	}
+	if len(socket.writes) != 0 {
+		t.Fatal("acknowledged malformed frame")
+	}
+}

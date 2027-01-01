@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -39,6 +40,7 @@ import (
 	"capsulad/apps/marusia/internal/vkproto/optionspb"
 	"capsulad/apps/marusia/internal/vkproto/phrasepb"
 	"capsulad/apps/marusia/internal/vkproto/servicepb"
+	"capsulad/sdk/opus"
 )
 
 const (
@@ -1022,6 +1024,22 @@ func TestAuthorizeCachesProvisioningRefusalPerClient(t *testing.T) {
 	if attach.callCount() != 1 {
 		t.Fatalf("attach calls = %d, want 1 (the refusal is cached for this client)", attach.callCount())
 	}
+	for _, status := range []int{http.StatusTooManyRequests, http.StatusInternalServerError} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			transient := &fakeAttach{status: status, response: `{"error":"temporarily unavailable"}`}
+			server := httptest.NewTLSServer(transient)
+			defer server.Close()
+			retrying := newTestClient(t, server.URL, pool, server.Client(), addr, "")
+			for range 2 {
+				if err := retrying.Authorize(context.Background()); err == nil {
+					t.Fatal("transient attach response must fail")
+				}
+			}
+			if got := transient.callCount(); got != 2 {
+				t.Fatalf("attach calls = %d, want 2 after transient failure", got)
+			}
+		})
+	}
 }
 
 // --- cancellation and errors ------------------------------------------------
@@ -1126,14 +1144,84 @@ func TestStatusErrorSurfaces(t *testing.T) {
 	}
 }
 
-func TestOpenSpeechRefusesUnimplementedOpus(t *testing.T) {
-	client, err := New(Config{BaseURL: "https://vc.go.mail.ru", XTokenID: "x"})
+type speechTransport struct {
+	resultTransport
+	stream Stream
+}
+
+func (t *speechTransport) NewStream(context.Context, string, string, map[string]string, CallKind, time.Duration) (Stream, error) {
+	return t.stream, nil
+}
+
+type speechFrames struct {
+	cannedStream
+	sent []*phrasepb.SpeechRequest
+	fail error
+}
+
+func (s *speechFrames) Send(raw []byte) error {
+	var req phrasepb.SpeechRequest
+	if err := proto.Unmarshal(raw, &req); err != nil {
+		return err
+	}
+	s.sent = append(s.sent, &req)
+	return nil
+}
+func (s *speechFrames) Recv() ([]byte, error) {
+	if s.fail != nil {
+		return nil, s.fail
+	}
+	return s.cannedStream.Recv()
+}
+
+func TestOpenSpeechOpusAndRecovery(t *testing.T) {
+	original := &speechFrames{}
+	transport := &speechTransport{stream: original}
+	client, err := New(Config{BaseURL: "https://example.test", Transport: transport})
 	if err != nil {
-		t.Fatalf("new: %v", err)
+		t.Fatal(err)
 	}
 	defer client.Close()
-	if _, err := client.OpenSpeech(context.Background(), SpeechOptions{Format: FormatOggOpus}); !isErr(err, ErrUnsupportedFormat) {
-		t.Fatalf("error = %v", err)
+	s, err := client.OpenSpeech(context.Background(), SpeechOptions{Format: FormatOggOpus})
+	if errors.Is(err, opus.ErrUnavailable) {
+		t.Skip("no system libopus")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.SendAudio(make([]byte, FrameBytes)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EOS(); err != nil {
+		t.Fatal(err)
+	}
+	var ogg []byte
+	for _, req := range original.sent {
+		ogg = append(ogg, req.GetChunk().GetData()...)
+	}
+	if !bytes.HasPrefix(ogg, []byte("OggS")) || !bytes.Contains(ogg, []byte("OpusHead")) || original.sent[len(original.sent)-1].GetEos() == nil {
+		t.Fatalf("invalid Ogg upload: %d bytes", len(ogg))
+	}
+	s.phraseID = "recover-me"
+	original.fail = &StatusError{Code: CodeUnavailable}
+	resumed := &speechFrames{}
+	transport.stream = resumed
+	for _, n := range []int32{12, 11, 13} {
+		raw, err := proto.Marshal(&phrasepb.SpeechResponse{Kind: &phrasepb.SpeechResponse_Status{Status: &phrasepb.SpeechResponseStatus{StatusNum: n}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		resumed.messages = append(resumed.messages, raw)
+	}
+	for _, n := range []int32{12, 13} {
+		got, err := s.Recv()
+		if err != nil || got.Status.StatusNum != n {
+			t.Fatalf("status: %v %v", got, err)
+		}
+	}
+	if len(resumed.sent) != 1 || resumed.sent[0].GetRecovery().GetPhraseId() != "recover-me" {
+		t.Fatalf("unexpected recovery messages: %v", resumed.sent)
 	}
 }
 
@@ -1231,8 +1319,6 @@ func TestParseAudioFormat(t *testing.T) {
 }
 
 // --- tiny error helpers to keep the test free of extra imports ---------------
-
-func isErr(err, target error) bool { return errors.Is(err, target) }
 
 func isCanceled(err error) bool {
 	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
@@ -1376,9 +1462,19 @@ func TestBuildInitUsesAnOverriddenCapabilitiesAndClientData(t *testing.T) {
 		Format:           FormatWave,
 		CapabilitiesJSON: []byte(`{"capabilities_hex":"deadbeef"}`),
 		ClientDataJSON:   []byte(`{"client":"capsula"}`),
+		State:            &clientpb.PlatformSpecific_Capsula{Volume: .6, ClockBrightness: 35},
+		Player:           &clientpb.PlayerData{PlaybackInfo: &clientpb.PlayerPlaybackInfo{MediaState: clientpb.MediaState_MEDIA_STATE_PLAY}},
+		CallbackData:     []byte("opaque"), Dialog: &optionspb.RequestDialogOptions{ChatId: "c"},
+		Flow: &phrasepb.SpeechRequestFlowmodeOptions{}, Latitude: "0", Longitude: "-32.5",
 	}, testSerial, "44.91")
 	if got := string(init.GetClientOptions().GetCapabilities().GetJson()); got != `{"capabilities_hex":"deadbeef"}` {
 		t.Fatalf("capabilities.json = %q", got)
+	}
+	co := init.ClientOptions
+	if init.Mode != phrasepb.SpeechRequestInit_SPEECH_MODE_FLOWMODE || init.FlowmodeOptions == nil || init.GetDialogOptions().GetChatId() != "c" ||
+		string(co.CallbackData) != "opaque" || co.State.State.GetCapsulaState().ClockBrightness != 35 || co.State.State.GetCapsulaState().MicOn ||
+		co.PlayerData.PlaybackInfo.MediaState != clientpb.MediaState_MEDIA_STATE_PLAY || co.Coordinates.Latitude == nil || co.Coordinates.Longitude.Value != -32.5 {
+		t.Fatalf("incorrect dialog or client state: %v", init)
 	}
 	if got := string(init.GetClientOptions().GetClientData().GetJson()); got != `{"client":"capsula"}` {
 		t.Fatalf("client_data.json = %q", got)

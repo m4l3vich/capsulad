@@ -50,8 +50,8 @@ const (
 	probeTimeout  = 5 * time.Second
 )
 
-// ErrUnsupportedFormat reports an upload format this build cannot encode.
-var ErrUnsupportedFormat = errors.New("vkclient: upload format not implemented")
+// ErrUnsupportedFormat reports a missing or unusable upload codec.
+var ErrUnsupportedFormat = errors.New("vkclient: upload codec unavailable")
 
 // Session is the credential triple returned by /account/attach_xtoken.
 type Session struct {
@@ -83,6 +83,8 @@ type Config struct {
 	Session Session
 	// ClientVersion is sent as x-device-ver. Defaults to 44.91.
 	ClientVersion string
+	Latitude      string
+	Longitude     string
 	// Transport replaces the production native adapter. Tests inject an
 	// in-process gRPC/HTTP transport; production leaves it nil. The Client owns
 	// the transport and closes it.
@@ -299,8 +301,7 @@ func (c *Client) Authorize(ctx context.Context) error {
 			return c.serialHint(cached)
 		}
 		if _, err := c.Attach(ctx); err != nil {
-			var attachErr *AttachError
-			if errors.As(err, &attachErr) {
+			if ProvisioningRequired(err) {
 				c.mu.Lock()
 				c.attachErr = err
 				c.mu.Unlock()
@@ -365,7 +366,7 @@ func (c *Client) probe(ctx context.Context) error {
 // vendor does before an account is linked.
 func (c *Client) callMetadata() map[string]string {
 	session := c.Session()
-	return map[string]string{
+	metadata := map[string]string{
 		"x-session-id":        session.SessionID,
 		"x-device-id":         c.cfg.DeviceID,
 		"x-device-sn":         c.cfg.Serial,
@@ -373,6 +374,11 @@ func (c *Client) callMetadata() map[string]string {
 		"x-client-request-id": NewUUID(),
 		"authorization":       bearer(session.SessionSecret),
 	}
+	if c.cfg.Latitude != "" && c.cfg.Longitude != "" {
+		metadata["x-geo-lat"] = c.cfg.Latitude
+		metadata["x-geo-lon"] = c.cfg.Longitude
+	}
+	return metadata
 }
 
 func bearer(secret string) string {

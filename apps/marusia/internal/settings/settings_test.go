@@ -93,6 +93,30 @@ func TestBuildEndpoints(t *testing.T) {
 	}
 }
 
+func TestBuildCoordinates(t *testing.T) {
+	for _, tc := range []struct {
+		lat, lon string
+		valid    bool
+	}{
+		{"", "", true}, {" 55.75 ", " 37.61 ", true},
+		{"90", "-180", true}, {"91", "0", false},
+		{"0", "181", false}, {"NaN", "0", false},
+		{"1", "", false}, {"", "1", false},
+	} {
+		t.Run(tc.lat+"/"+tc.lon, func(t *testing.T) {
+			values := Default()
+			values.Latitude, values.Longitude = tc.lat, tc.lon
+			config, _, err := Build(values, Fallback{})
+			if (err == nil) != tc.valid {
+				t.Fatalf("error = %v", err)
+			}
+			if tc.valid && (config.Latitude != strings.TrimSpace(tc.lat) || config.Longitude != strings.TrimSpace(tc.lon)) {
+				t.Fatalf("coordinates = %q,%q", config.Latitude, config.Longitude)
+			}
+		})
+	}
+}
+
 func TestBuildWarnsForGeneratedIdentity(t *testing.T) {
 	config, warnings, err := Build(Values{Endpoint: "prod", AudioFormat: "wave"}, Fallback{})
 	if err != nil {
@@ -147,14 +171,14 @@ func TestBuildSerialPrecedence(t *testing.T) {
 	}
 }
 
-func TestBuildWarnsForOpus(t *testing.T) {
+func TestBuildAcceptsOpus(t *testing.T) {
 	_, warnings, err := Build(Values{
 		Endpoint: "prod", AudioFormat: "ogg_opus", DeviceID: "d", Serial: "s",
 	}, Fallback{})
 	if err != nil {
 		t.Fatalf("build: %v", err)
 	}
-	if len(warnings) != 1 || !strings.Contains(warnings[0], "ogg_opus") {
+	if len(warnings) != 0 {
 		t.Fatalf("warnings = %v", warnings)
 	}
 	if _, _, err := Build(Values{Endpoint: "prod", AudioFormat: "flac"}, Fallback{}); err == nil {

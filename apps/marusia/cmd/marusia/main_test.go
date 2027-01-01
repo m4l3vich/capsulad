@@ -17,6 +17,7 @@ import (
 	"capsulad/apps/marusia/internal/vkclient"
 	"capsulad/apps/marusia/internal/vkproto/clientpb"
 	"capsulad/sdk/capsulad"
+	"capsulad/sdk/speech"
 )
 
 // fakeDeviceService is the DeviceService.GetInfo caller used instead of the
@@ -80,13 +81,13 @@ func TestIdentityAndSerialPrecedence(t *testing.T) {
 			checkGenerated: true,
 		},
 		{
-			name:         "explicit settings override framework fallback",
-			frameworkID:  "device-from-framework",
+			name:          "explicit settings override framework fallback",
+			frameworkID:   "device-from-framework",
 			settingSerial: "SN-setting",
-			settingID:    "id-setting",
-			wantSerial:   "SN-setting",
-			wantSource:   settings.SerialSourceSettings,
-			wantDeviceID: "id-setting",
+			settingID:     "id-setting",
+			wantSerial:    "SN-setting",
+			wantSource:    settings.SerialSourceSettings,
+			wantDeviceID:  "id-setting",
 		},
 		{
 			name:         "cpuinfo reaches config",
@@ -287,6 +288,40 @@ func TestLogsNeverContainMaskedSettings(t *testing.T) {
 
 // --- microphone logging -----------------------------------------------------
 
+func TestPumpMicPreservesSpeechBoundariesAndFatalNotice(t *testing.T) {
+	a := &app{}
+	in := make(chan capsulad.MicChunk, 5)
+	out := make(chan turn.AudioFrame, 5)
+	failures := make(chan error, 1)
+	format := &capsulad.AudioFormat{SampleFormat: capsulad.SampleFormatPCM16LE, SampleRateHz: 16000, Channels: 1}
+	const activation = uint64(2 * time.Second)
+	for _, ns := range []uint64{activation - uint64(500*time.Millisecond), activation - uint64(100*time.Millisecond), activation} {
+		in <- capsulad.MicChunk{Format: format, Chunk: &capsulad.AudioChunk{PCM: make([]byte, 640), MonotonicTimeNS: ns, Discontinuity: ns == activation}}
+	}
+	in <- capsulad.MicChunk{Notice: &capsulad.AudioNotice{Code: "MICROPHONE_MUTED"}}
+	close(in)
+	a.pumpMic(context.Background(), in, nil, nil, nil, pumpOptions{frames: out, failures: failures, activationNS: activation})
+	for _, want := range []speech.Feed{speech.FeedCalibrate, speech.FeedWarm, speech.FeedLive} {
+		frame, ok := <-out
+		if !ok || frame.Feed != want || (frame.Gap != (want == speech.FeedLive)) {
+			t.Fatalf("frame = %+v, want feed %v", frame, want)
+		}
+	}
+	if err := <-failures; err == nil || !strings.Contains(err.Error(), "MICROPHONE_MUTED") {
+		t.Fatalf("fatal notice = %v", err)
+	}
+	ended := make(chan capsulad.MicChunk)
+	close(ended)
+	failures = make(chan error, 1)
+	frames := make(chan turn.AudioFrame, 1)
+	a.pumpMic(context.Background(), ended, nil, nil, nil, pumpOptions{
+		frames: frames, failures: failures, terminal: func() error { return errors.New("capture revoked") },
+	})
+	if err := <-failures; err == nil || !strings.Contains(err.Error(), "capture revoked") {
+		t.Fatalf("terminal capture error = %v", err)
+	}
+}
+
 // TestPumpMicLogsFormatOncePerStream guards the log flood: the SDK attaches the
 // capture format to every chunk, so a naive implementation logs at 50 lines/s.
 func TestPumpMicLogsFormatOncePerStream(t *testing.T) {
@@ -300,11 +335,11 @@ func TestPumpMicLogsFormatOncePerStream(t *testing.T) {
 	format := capsulad.AudioFormat{
 		SampleFormat: capsulad.SampleFormatPCM16LE, SampleRateHz: 16000, Channels: 1,
 	}
+	in <- capsulad.MicChunk{StreamID: "mic_1", Format: &format}
 	for range 40 {
 		in <- capsulad.MicChunk{
-			StreamID: "mic_1",
-			Format:   &format,
-			Chunk:    &capsulad.AudioChunk{PCM: make([]byte, 640)},
+			Format: &format,
+			Chunk:  &capsulad.AudioChunk{PCM: make([]byte, 640)},
 		}
 	}
 	close(in)
@@ -402,6 +437,26 @@ func TestSpeechOptionsKeywordPolicy(t *testing.T) {
 	options := speechOptionsFor(config, wake)
 	if options.Keyword != "" || options.KeywordInAudio {
 		t.Fatalf("no_kw options claim a keyword: %+v", options)
+	}
+
+	a := &app{}
+	cmd := vkclient.Command{Kind: vkclient.CommandDevice, TypeURL: "enter_flowmode", CallbackData: []byte("token")}
+	if err := (&device{a: a}).execute(context.Background(), cmd); err == nil {
+		t.Fatal("control push requested microphone access")
+	}
+	d := newDevice(a, nil, config, "conversation")
+	if err := d.execute(context.Background(), cmd); err != nil || !d.listen {
+		t.Fatalf("flow mode: %v", err)
+	}
+	follow := vkclient.SpeechOptions{ActivationType: "listen_command"}
+	a.applyDialog(&follow)
+	if follow.ActivationType != "flowmode" || follow.Flow == nil || string(follow.CallbackData) != "token" {
+		t.Fatalf("missing flow: %v", follow)
+	}
+	again := vkclient.SpeechOptions{ActivationType: "listen_command"}
+	a.applyDialog(&again)
+	if again.Flow != nil || len(again.CallbackData) > 0 {
+		t.Fatal("stale follow-up data")
 	}
 }
 

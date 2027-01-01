@@ -480,10 +480,7 @@ dumbassistant: $(PACKAGER_TARGET)
 	@rm -f $(APPDIR)/org.capsulad.dumbassistant-*.tar.gz
 	cd $(APPDIR) && $(abspath $(PACKAGER)) app package org.capsulad.dumbassistant
 
-# Marusia is the second optional first-party app. It has no runtime assets
-# beyond its self-contained settings document: the reply is a TTS URL fetched
-# at turn time. The package carries the binary, the manifest, the app-owned
-# settings page and the operator-facing README.md guide. The staged package
+# Marusia ships its settings page and public media descriptor. The staged package
 # directory and its <id>-<version>.tar.gz land side by side in $(APPDIR).
 marusia: $(PACKAGER_TARGET)
 	@test -f apps/marusia/ui/settings.html || { \
@@ -496,6 +493,8 @@ marusia: $(PACKAGER_TARGET)
 	cp apps/marusia/manifest.toml $(APPDIR)/org.capsulad.marusia/manifest.toml
 	cp apps/marusia/README.md $(APPDIR)/org.capsulad.marusia/README.md
 	cp -R apps/marusia/ui/. $(APPDIR)/org.capsulad.marusia/ui/
+	mkdir -p $(APPDIR)/org.capsulad.marusia/proto
+	cp apps/marusia/proto/media.protoset $(APPDIR)/org.capsulad.marusia/proto/
 	@$(MAKE) check-target-toolchain
 	@if [ "$(GOOS)" = linux ]; then sh tools/stage-manifest-abi.sh $(APPDIR)/org.capsulad.marusia/manifest.toml "$(TARGET_ABI)"; fi
 	@$(MAKE) check-target-toolchain
