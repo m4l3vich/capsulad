@@ -212,6 +212,10 @@ reflected in the next delivered chunk's discontinuity fields. `Done` does not
 depend on draining `Chunks`. Revocation ends the guarded RPC with `CANCELLED`
 rather than an in-band notice, and the native SDK stops delivering queued
 events once it observes terminal status.
+Read `Mic.Err()` after closure in Go. Treat revocation as a failed or cancelled
+capture, not as the user finishing their sentence. Capture admission plays the
+framework listening cue; do not add another beep. An eligible assistant can call
+`PlayAssistantError` for a failed turn, not for intentional dismissal.
 
 ## Playback
 
@@ -318,14 +322,21 @@ With the opt-in it consumes a separate one-shot activation grant; see
 [AssistantService](services.md#assistantservice). Treat the ID as the ducking handle and do not
 keep a conversation open longer than the actual turn.
 
+The selected, bound READY assistant may call `AssistantService.PlayAssistantError`
+for best-effort failure feedback. It is not an additional activation cue.
+
 ## Volume and mute
 
 | Operation | App access |
 |---|---|
-| `GetAudioState` | Readable. Returns `master_volume` (0–1 control position), `microphone_muted`, `microphone_mute_is_hardware`. |
+| `GetAudioState` | Readable. Returns `master_volume` (0–1 control position), `microphone_muted`, `microphone_mute_is_hardware`, and `wakeword_enabled`. |
+| `WatchAudioState` | Readable. Streams an initial snapshot followed by coalesced updates of the same fields. |
 | `SetMasterVolume` | Administrator, plus the installed AirPlay 2 receiver's authenticated READY run. Every other supervised app gets `PERMISSION_DENIED`. |
 | `SetMicrophoneMuted` | Administrator only; a supervised app gets `PERMISSION_DENIED`. |
 | `AssistantService.ControlSpeaker` | The authenticated READY run that owns an opted-in live activation conversation; speaker volume only. |
+
+`wakeword_enabled` is the global wakeword setting, independent of effective
+microphone mute.
 
 `master_volume` is a **ceiling per app**, not a post-sum gain shared by everyone. The mixer
 starts at the `0.6` position and follows the persisted device setting; physical volume keys and the

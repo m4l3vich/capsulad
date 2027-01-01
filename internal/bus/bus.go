@@ -52,6 +52,7 @@ type internalTarget struct {
 }
 
 type Hooks struct {
+	ValidateCaller     func(context.Context, string) bool
 	OnReady            func(runID, appID string)
 	OnDisconnect       func(runID, appID string)
 	OnInvocationResult func(runID string, result *frameworkv1.AppInvocationResult)
@@ -410,6 +411,8 @@ func (b *Bus) Call(stream frameworkv1.AppBusService_CallServer) error {
 			switch {
 			case !found:
 				// An unknown run ID is bookkeeping noise, not identity.
+			case b.hooks.ValidateCaller != nil && !b.hooks.ValidateCaller(stream.Context(), vals[0]):
+				return status.Error(codes.PermissionDenied, "invalid routed caller identity")
 			case creds.OK && creds.PID != pid:
 				b.logs.Warnf("bus", appID, "routed call claimed run %s but the socket peer is pid %d", vals[0], creds.PID)
 				return status.Error(codes.PermissionDenied, "run_id does not match the connecting process")

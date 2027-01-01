@@ -857,6 +857,7 @@ const (
 	AudioService_CaptureDefaultAssistant_FullMethodName = "/capsulad.framework.v1.AudioService/CaptureDefaultAssistant"
 	AudioService_Playback_FullMethodName                = "/capsulad.framework.v1.AudioService/Playback"
 	AudioService_GetAudioState_FullMethodName           = "/capsulad.framework.v1.AudioService/GetAudioState"
+	AudioService_WatchAudioState_FullMethodName         = "/capsulad.framework.v1.AudioService/WatchAudioState"
 	AudioService_SetMasterVolume_FullMethodName         = "/capsulad.framework.v1.AudioService/SetMasterVolume"
 	AudioService_SetMicrophoneMuted_FullMethodName      = "/capsulad.framework.v1.AudioService/SetMicrophoneMuted"
 )
@@ -872,6 +873,8 @@ type AudioServiceClient interface {
 	// already queued data drains or according to the backend's drain policy.
 	Playback(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[PlaybackRequest, PlaybackEvent], error)
 	GetAudioState(ctx context.Context, in *GetAudioStateRequest, opts ...grpc.CallOption) (*AudioState, error)
+	// Current snapshot first. Slow consumers converge on the latest state.
+	WatchAudioState(ctx context.Context, in *WatchAudioStateRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[AudioState], error)
 	SetMasterVolume(ctx context.Context, in *SetMasterVolumeRequest, opts ...grpc.CallOption) (*AudioState, error)
 	SetMicrophoneMuted(ctx context.Context, in *SetMicrophoneMutedRequest, opts ...grpc.CallOption) (*AudioState, error)
 }
@@ -955,6 +958,25 @@ func (c *audioServiceClient) GetAudioState(ctx context.Context, in *GetAudioStat
 	return out, nil
 }
 
+func (c *audioServiceClient) WatchAudioState(ctx context.Context, in *WatchAudioStateRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[AudioState], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &AudioService_ServiceDesc.Streams[3], AudioService_WatchAudioState_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[WatchAudioStateRequest, AudioState]{ClientStream: stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type AudioService_WatchAudioStateClient = grpc.ServerStreamingClient[AudioState]
+
 func (c *audioServiceClient) SetMasterVolume(ctx context.Context, in *SetMasterVolumeRequest, opts ...grpc.CallOption) (*AudioState, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(AudioState)
@@ -986,6 +1008,8 @@ type AudioServiceServer interface {
 	// already queued data drains or according to the backend's drain policy.
 	Playback(grpc.BidiStreamingServer[PlaybackRequest, PlaybackEvent]) error
 	GetAudioState(context.Context, *GetAudioStateRequest) (*AudioState, error)
+	// Current snapshot first. Slow consumers converge on the latest state.
+	WatchAudioState(*WatchAudioStateRequest, grpc.ServerStreamingServer[AudioState]) error
 	SetMasterVolume(context.Context, *SetMasterVolumeRequest) (*AudioState, error)
 	SetMicrophoneMuted(context.Context, *SetMicrophoneMutedRequest) (*AudioState, error)
 	mustEmbedUnimplementedAudioServiceServer()
@@ -1012,6 +1036,9 @@ func (UnimplementedAudioServiceServer) Playback(grpc.BidiStreamingServer[Playbac
 }
 func (UnimplementedAudioServiceServer) GetAudioState(context.Context, *GetAudioStateRequest) (*AudioState, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method GetAudioState not implemented")
+}
+func (UnimplementedAudioServiceServer) WatchAudioState(*WatchAudioStateRequest, grpc.ServerStreamingServer[AudioState]) error {
+	return status.Errorf(codes.Unimplemented, "method WatchAudioState not implemented")
 }
 func (UnimplementedAudioServiceServer) SetMasterVolume(context.Context, *SetMasterVolumeRequest) (*AudioState, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method SetMasterVolume not implemented")
@@ -1105,6 +1132,17 @@ func _AudioService_GetAudioState_Handler(srv interface{}, ctx context.Context, d
 	return interceptor(ctx, in, info, handler)
 }
 
+func _AudioService_WatchAudioState_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(WatchAudioStateRequest)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(AudioServiceServer).WatchAudioState(m, &grpc.GenericServerStream[WatchAudioStateRequest, AudioState]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type AudioService_WatchAudioStateServer = grpc.ServerStreamingServer[AudioState]
+
 func _AudioService_SetMasterVolume_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(SetMasterVolumeRequest)
 	if err := dec(in); err != nil {
@@ -1181,6 +1219,11 @@ var AudioService_ServiceDesc = grpc.ServiceDesc{
 			Handler:       _AudioService_Playback_Handler,
 			ServerStreams: true,
 			ClientStreams: true,
+		},
+		{
+			StreamName:    "WatchAudioState",
+			Handler:       _AudioService_WatchAudioState_Handler,
+			ServerStreams: true,
 		},
 	},
 	Metadata: "capsulad/framework/v1/framework.proto",
@@ -1295,6 +1338,10 @@ const (
 	AssistantService_ListWakewordModels_FullMethodName       = "/capsulad.framework.v1.AssistantService/ListWakewordModels"
 	AssistantService_BeginConversation_FullMethodName        = "/capsulad.framework.v1.AssistantService/BeginConversation"
 	AssistantService_ControlSpeaker_FullMethodName           = "/capsulad.framework.v1.AssistantService/ControlSpeaker"
+	AssistantService_PlayAssistantError_FullMethodName       = "/capsulad.framework.v1.AssistantService/PlayAssistantError"
+	AssistantService_GetAssistantLights_FullMethodName       = "/capsulad.framework.v1.AssistantService/GetAssistantLights"
+	AssistantService_WatchAssistantLights_FullMethodName     = "/capsulad.framework.v1.AssistantService/WatchAssistantLights"
+	AssistantService_SetAssistantLights_FullMethodName       = "/capsulad.framework.v1.AssistantService/SetAssistantLights"
 	AssistantService_RecordWakewordSample_FullMethodName     = "/capsulad.framework.v1.AssistantService/RecordWakewordSample"
 	AssistantService_ListWakewordSamples_FullMethodName      = "/capsulad.framework.v1.AssistantService/ListWakewordSamples"
 	AssistantService_DeleteWakewordSample_FullMethodName     = "/capsulad.framework.v1.AssistantService/DeleteWakewordSample"
@@ -1311,6 +1358,12 @@ type AssistantServiceClient interface {
 	BeginConversation(ctx context.Context, in *BeginConversationRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[ConversationEvent], error)
 	// Limited speaker controls for an explicitly granted live conversation.
 	ControlSpeaker(ctx context.Context, in *ControlSpeakerRequest, opts ...grpc.CallOption) (*AudioState, error)
+	// Standard terminal failure feedback for a selected or bound assistant.
+	PlayAssistantError(ctx context.Context, in *PlayAssistantErrorRequest, opts ...grpc.CallOption) (*PlayAssistantErrorResponse, error)
+	// Switch idle outputs without changing providers, brightness or safety cues.
+	GetAssistantLights(ctx context.Context, in *GetAssistantLightsRequest, opts ...grpc.CallOption) (*AssistantLights, error)
+	WatchAssistantLights(ctx context.Context, in *GetAssistantLightsRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[AssistantLights], error)
+	SetAssistantLights(ctx context.Context, in *SetAssistantLightsRequest, opts ...grpc.CallOption) (*AssistantLights, error)
 	// Keyword training workflow: the device records takes, trains the embedding
 	// classifier on-device, and installs it only when every quality gate passes.
 	// No audio or feature data leaves the unit. The browser only supplies the
@@ -1375,6 +1428,55 @@ func (c *assistantServiceClient) ControlSpeaker(ctx context.Context, in *Control
 	return out, nil
 }
 
+func (c *assistantServiceClient) PlayAssistantError(ctx context.Context, in *PlayAssistantErrorRequest, opts ...grpc.CallOption) (*PlayAssistantErrorResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(PlayAssistantErrorResponse)
+	err := c.cc.Invoke(ctx, AssistantService_PlayAssistantError_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *assistantServiceClient) GetAssistantLights(ctx context.Context, in *GetAssistantLightsRequest, opts ...grpc.CallOption) (*AssistantLights, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(AssistantLights)
+	err := c.cc.Invoke(ctx, AssistantService_GetAssistantLights_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *assistantServiceClient) WatchAssistantLights(ctx context.Context, in *GetAssistantLightsRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[AssistantLights], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &AssistantService_ServiceDesc.Streams[1], AssistantService_WatchAssistantLights_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[GetAssistantLightsRequest, AssistantLights]{ClientStream: stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type AssistantService_WatchAssistantLightsClient = grpc.ServerStreamingClient[AssistantLights]
+
+func (c *assistantServiceClient) SetAssistantLights(ctx context.Context, in *SetAssistantLightsRequest, opts ...grpc.CallOption) (*AssistantLights, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(AssistantLights)
+	err := c.cc.Invoke(ctx, AssistantService_SetAssistantLights_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *assistantServiceClient) RecordWakewordSample(ctx context.Context, in *RecordWakewordSampleRequest, opts ...grpc.CallOption) (*RecordWakewordSampleResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(RecordWakewordSampleResponse)
@@ -1407,7 +1509,7 @@ func (c *assistantServiceClient) DeleteWakewordSample(ctx context.Context, in *D
 
 func (c *assistantServiceClient) TrainWakewordClassifier(ctx context.Context, in *TrainWakewordClassifierRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[TrainWakewordEvent], error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	stream, err := c.cc.NewStream(ctx, &AssistantService_ServiceDesc.Streams[1], AssistantService_TrainWakewordClassifier_FullMethodName, cOpts...)
+	stream, err := c.cc.NewStream(ctx, &AssistantService_ServiceDesc.Streams[2], AssistantService_TrainWakewordClassifier_FullMethodName, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1443,6 +1545,12 @@ type AssistantServiceServer interface {
 	BeginConversation(*BeginConversationRequest, grpc.ServerStreamingServer[ConversationEvent]) error
 	// Limited speaker controls for an explicitly granted live conversation.
 	ControlSpeaker(context.Context, *ControlSpeakerRequest) (*AudioState, error)
+	// Standard terminal failure feedback for a selected or bound assistant.
+	PlayAssistantError(context.Context, *PlayAssistantErrorRequest) (*PlayAssistantErrorResponse, error)
+	// Switch idle outputs without changing providers, brightness or safety cues.
+	GetAssistantLights(context.Context, *GetAssistantLightsRequest) (*AssistantLights, error)
+	WatchAssistantLights(*GetAssistantLightsRequest, grpc.ServerStreamingServer[AssistantLights]) error
+	SetAssistantLights(context.Context, *SetAssistantLightsRequest) (*AssistantLights, error)
 	// Keyword training workflow: the device records takes, trains the embedding
 	// classifier on-device, and installs it only when every quality gate passes.
 	// No audio or feature data leaves the unit. The browser only supplies the
@@ -1476,6 +1584,18 @@ func (UnimplementedAssistantServiceServer) BeginConversation(*BeginConversationR
 }
 func (UnimplementedAssistantServiceServer) ControlSpeaker(context.Context, *ControlSpeakerRequest) (*AudioState, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method ControlSpeaker not implemented")
+}
+func (UnimplementedAssistantServiceServer) PlayAssistantError(context.Context, *PlayAssistantErrorRequest) (*PlayAssistantErrorResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method PlayAssistantError not implemented")
+}
+func (UnimplementedAssistantServiceServer) GetAssistantLights(context.Context, *GetAssistantLightsRequest) (*AssistantLights, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method GetAssistantLights not implemented")
+}
+func (UnimplementedAssistantServiceServer) WatchAssistantLights(*GetAssistantLightsRequest, grpc.ServerStreamingServer[AssistantLights]) error {
+	return status.Errorf(codes.Unimplemented, "method WatchAssistantLights not implemented")
+}
+func (UnimplementedAssistantServiceServer) SetAssistantLights(context.Context, *SetAssistantLightsRequest) (*AssistantLights, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method SetAssistantLights not implemented")
 }
 func (UnimplementedAssistantServiceServer) RecordWakewordSample(context.Context, *RecordWakewordSampleRequest) (*RecordWakewordSampleResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method RecordWakewordSample not implemented")
@@ -1556,6 +1676,71 @@ func _AssistantService_ControlSpeaker_Handler(srv interface{}, ctx context.Conte
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(AssistantServiceServer).ControlSpeaker(ctx, req.(*ControlSpeakerRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _AssistantService_PlayAssistantError_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(PlayAssistantErrorRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(AssistantServiceServer).PlayAssistantError(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: AssistantService_PlayAssistantError_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(AssistantServiceServer).PlayAssistantError(ctx, req.(*PlayAssistantErrorRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _AssistantService_GetAssistantLights_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetAssistantLightsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(AssistantServiceServer).GetAssistantLights(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: AssistantService_GetAssistantLights_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(AssistantServiceServer).GetAssistantLights(ctx, req.(*GetAssistantLightsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _AssistantService_WatchAssistantLights_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(GetAssistantLightsRequest)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(AssistantServiceServer).WatchAssistantLights(m, &grpc.GenericServerStream[GetAssistantLightsRequest, AssistantLights]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type AssistantService_WatchAssistantLightsServer = grpc.ServerStreamingServer[AssistantLights]
+
+func _AssistantService_SetAssistantLights_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SetAssistantLightsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(AssistantServiceServer).SetAssistantLights(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: AssistantService_SetAssistantLights_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(AssistantServiceServer).SetAssistantLights(ctx, req.(*SetAssistantLightsRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -1659,6 +1844,18 @@ var AssistantService_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _AssistantService_ControlSpeaker_Handler,
 		},
 		{
+			MethodName: "PlayAssistantError",
+			Handler:    _AssistantService_PlayAssistantError_Handler,
+		},
+		{
+			MethodName: "GetAssistantLights",
+			Handler:    _AssistantService_GetAssistantLights_Handler,
+		},
+		{
+			MethodName: "SetAssistantLights",
+			Handler:    _AssistantService_SetAssistantLights_Handler,
+		},
+		{
 			MethodName: "RecordWakewordSample",
 			Handler:    _AssistantService_RecordWakewordSample_Handler,
 		},
@@ -1679,6 +1876,11 @@ var AssistantService_ServiceDesc = grpc.ServiceDesc{
 		{
 			StreamName:    "BeginConversation",
 			Handler:       _AssistantService_BeginConversation_Handler,
+			ServerStreams: true,
+		},
+		{
+			StreamName:    "WatchAssistantLights",
+			Handler:       _AssistantService_WatchAssistantLights_Handler,
 			ServerStreams: true,
 		},
 		{
@@ -2346,6 +2548,7 @@ var ApplicationConfigurationService_ServiceDesc = grpc.ServiceDesc{
 
 const (
 	AppInterfaceService_ListInterfaces_FullMethodName    = "/capsulad.framework.v1.AppInterfaceService/ListInterfaces"
+	AppInterfaceService_WatchInterfaces_FullMethodName   = "/capsulad.framework.v1.AppInterfaceService/WatchInterfaces"
 	AppInterfaceService_DescribeInterface_FullMethodName = "/capsulad.framework.v1.AppInterfaceService/DescribeInterface"
 )
 
@@ -2357,6 +2560,8 @@ const (
 // The caller uses AppBusService.Call(), targeting app_id+service+method.
 type AppInterfaceServiceClient interface {
 	ListInterfaces(ctx context.Context, in *ListAppInterfacesRequest, opts ...grpc.CallOption) (*ListAppInterfacesResponse, error)
+	// Full interface snapshots on provider readiness and package changes.
+	WatchInterfaces(ctx context.Context, in *ListAppInterfacesRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[ListAppInterfacesResponse], error)
 	DescribeInterface(ctx context.Context, in *DescribeAppInterfaceRequest, opts ...grpc.CallOption) (*AppInterfaceDescription, error)
 }
 
@@ -2378,6 +2583,25 @@ func (c *appInterfaceServiceClient) ListInterfaces(ctx context.Context, in *List
 	return out, nil
 }
 
+func (c *appInterfaceServiceClient) WatchInterfaces(ctx context.Context, in *ListAppInterfacesRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[ListAppInterfacesResponse], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &AppInterfaceService_ServiceDesc.Streams[0], AppInterfaceService_WatchInterfaces_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[ListAppInterfacesRequest, ListAppInterfacesResponse]{ClientStream: stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type AppInterfaceService_WatchInterfacesClient = grpc.ServerStreamingClient[ListAppInterfacesResponse]
+
 func (c *appInterfaceServiceClient) DescribeInterface(ctx context.Context, in *DescribeAppInterfaceRequest, opts ...grpc.CallOption) (*AppInterfaceDescription, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(AppInterfaceDescription)
@@ -2396,6 +2620,8 @@ func (c *appInterfaceServiceClient) DescribeInterface(ctx context.Context, in *D
 // The caller uses AppBusService.Call(), targeting app_id+service+method.
 type AppInterfaceServiceServer interface {
 	ListInterfaces(context.Context, *ListAppInterfacesRequest) (*ListAppInterfacesResponse, error)
+	// Full interface snapshots on provider readiness and package changes.
+	WatchInterfaces(*ListAppInterfacesRequest, grpc.ServerStreamingServer[ListAppInterfacesResponse]) error
 	DescribeInterface(context.Context, *DescribeAppInterfaceRequest) (*AppInterfaceDescription, error)
 	mustEmbedUnimplementedAppInterfaceServiceServer()
 }
@@ -2409,6 +2635,9 @@ type UnimplementedAppInterfaceServiceServer struct{}
 
 func (UnimplementedAppInterfaceServiceServer) ListInterfaces(context.Context, *ListAppInterfacesRequest) (*ListAppInterfacesResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method ListInterfaces not implemented")
+}
+func (UnimplementedAppInterfaceServiceServer) WatchInterfaces(*ListAppInterfacesRequest, grpc.ServerStreamingServer[ListAppInterfacesResponse]) error {
+	return status.Errorf(codes.Unimplemented, "method WatchInterfaces not implemented")
 }
 func (UnimplementedAppInterfaceServiceServer) DescribeInterface(context.Context, *DescribeAppInterfaceRequest) (*AppInterfaceDescription, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method DescribeInterface not implemented")
@@ -2452,6 +2681,17 @@ func _AppInterfaceService_ListInterfaces_Handler(srv interface{}, ctx context.Co
 	return interceptor(ctx, in, info, handler)
 }
 
+func _AppInterfaceService_WatchInterfaces_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(ListAppInterfacesRequest)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(AppInterfaceServiceServer).WatchInterfaces(m, &grpc.GenericServerStream[ListAppInterfacesRequest, ListAppInterfacesResponse]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type AppInterfaceService_WatchInterfacesServer = grpc.ServerStreamingServer[ListAppInterfacesResponse]
+
 func _AppInterfaceService_DescribeInterface_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(DescribeAppInterfaceRequest)
 	if err := dec(in); err != nil {
@@ -2486,7 +2726,13 @@ var AppInterfaceService_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _AppInterfaceService_DescribeInterface_Handler,
 		},
 	},
-	Streams:  []grpc.StreamDesc{},
+	Streams: []grpc.StreamDesc{
+		{
+			StreamName:    "WatchInterfaces",
+			Handler:       _AppInterfaceService_WatchInterfaces_Handler,
+			ServerStreams: true,
+		},
+	},
 	Metadata: "capsulad/framework/v1/framework.proto",
 }
 

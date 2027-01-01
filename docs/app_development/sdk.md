@@ -532,6 +532,10 @@ if !authorized {
 | `BeginConversation(ctx, activationID)` → `*Conversation` | assistant turn lifetime |
 | `BeginSpeakerControlConversation(ctx, activationID)` → `*Conversation` | consume an activation's speaker-control grant and keep its turn open |
 | `AudioState`, `ListAudioEndpoints`, `UserSettings` | read-only state helpers |
+| `WatchAudioState(ctx, onState)` | synchronously watch audio state until cancellation or error; calls `onState func(capsulad.AudioState)` with the initial state, then coalesced updates; `WakewordEnabled` is global |
+| `PlayAssistantError(ctx)` | play the standard error cue for the READY selected/bound assistant |
+| `AssistantLights(ctx)`, `WatchAssistantLights(ctx, onState)` | read or follow baseline switches and the configured segment brightness |
+| `SetAssistantLights(ctx, lights, clock *bool)` | switch either baseline as a READY selected or bound assistant. `nil` keeps that switch unchanged. Use `CallJSON` for `clockBrightness`. |
 | `SetMasterVolume(ctx, volume)` → `AudioState` | persist the device master position (0–1, mapped by the mixer's logarithmic taper — not a linear amplitude); local administrators, and only the installed AirPlay 2 receiver's authenticated READY run |
 | `BluetoothMediaState`, `WatchBluetoothMedia`, `BluetoothMediaCommand` | Bluetooth media bridge |
 | `Call`, `CallJSON`, `Stream`, `CallToRun`, `CallJSONToRun`, `StreamToRun`, `OpenStream`, `OpenBidi` | routed calls, run-bound routed calls and framework streams |
@@ -556,6 +560,8 @@ authorization and range rules.
 backend's capture format, so always read `MicChunk.Format` (`actual_format`) instead of assuming
 the preference was granted. A zero `AudioFormat` selects the default. Both constructors stream
 the same `MicChunk` events: format announcement, PCM chunks and notices.
+After `Mic.Done()` or `Mic.Chunks()` closes, `Mic.Err()` reports the terminal error,
+or `nil` for a clean end. Guarded revocation can end the stream without a notice.
 
 `Call(ctx, targetAppID, service, rpc, request, timeout)` takes serialized protobuf bytes;
 `CallJSON(ctx, targetAppID, service, rpc, request, response, timeout)` takes and returns Go

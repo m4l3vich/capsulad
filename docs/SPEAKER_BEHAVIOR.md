@@ -6,8 +6,8 @@ from routing to driver submission; acoustics and photons are separate, explicitl
 
 ## Fat Capsula notes
 
-Fat Capsula has no segment display or built-in Clock; the built-in timers, alarms and
-stopwatch are not available. It has no `/dev/topleds` and no known software-controlled
+Fat Capsula has no segment display. Clock provides timers and alarms, with ring and
+sound alerts until dismissal, but no stopwatch. It has no `/dev/topleds` and no known software-controlled
 microphone GPIO gate. Capsule-14 operator observations establish EV_SW bit 4 = 0 muted
 and 1 unmuted, a clockwise G/R/B ring and the
 touch transform `x = rawY`, `y = 1 - rawX`. Unknown switch state fails closed, and physical mute
@@ -309,8 +309,10 @@ feedback.
   indication releases to black when no contacts remain. Partial-capture circles
   continue to control framework volume.
 - **Media control.** A short circle tap toggles current media and left/right swipes skip
-  previous/next. Priority after alert/turn dismissal and the stopwatch contract: a standard provider
-  that is playing, then one that is paused, then a connected Bluetooth source via the public
+  previous/next. A standalone stream from an assistant that publishes a media player
+  does not count as a voice turn. Its active conversation, microphone or turn capture
+  still takes dismissal priority. After alert/turn dismissal and the stopwatch contract,
+  the order is a playing or buffering provider, a paused provider, a connected Bluetooth source via the public
   `BluetoothMediaService`, then another standard provider. No Bluetooth provider app is bundled and
   no app id is reserved for one: when no media app is playing or paused — the normal case for a
   connected phone — the circle key and swipes drive the source through that public service, and the
@@ -350,6 +352,16 @@ feedback.
   `BluetoothMediaService.Command` for the framework-owned source — and there is no private
   daemon→hardware path. Works with no media app installed; commands are serialized; full capture
   suppresses them.
+- **Assistant feedback.** The framework plays `info.wav` when it admits capture,
+  including guarded follow-ups. Apps do not add another listening beep. A failed
+  activation or reply can request the short `error.wav` double tap. Dismissal,
+  ordinary end of speech and idle link loss are silent. Switching off a ring or
+  clock baseline preserves its provider and does not hide a microphone or alarm.
+- **Server alarms.** Clock stores absolute occurrences separately for each app.
+  Replacing a schedule does not edit manual alarms or dismiss an alert already
+  ringing. OpenCapsula resolves requested music while Clock owns the alert.
+  If the app or music stream is unavailable, Clock plays its local chime at
+  the requested gain. The normal alert dismissal stops both paths.
 - **Listening.** Teal tracks the framework's processed application microphone tap; blue chase covers
   the post-speech delay and reply. Onset and end are measured in sample time against a learned
   room-noise floor. An utterance ends after 700 ms in which the 300–3400 Hz band level has fallen

@@ -86,6 +86,7 @@ type AudioState struct {
 	MasterVolume             float32 `json:"masterVolume,omitempty"`
 	MicrophoneMuted          bool    `json:"microphoneMuted,omitempty"`
 	MicrophoneMuteIsHardware bool    `json:"microphoneMuteIsHardware,omitempty"`
+	WakewordEnabled          bool    `json:"wakewordEnabled,omitempty"`
 }
 
 // AudioFormat describes a PCM stream layout.

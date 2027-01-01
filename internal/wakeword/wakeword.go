@@ -92,8 +92,9 @@ type Manager struct {
 	// gate reports whether detection may run right now. The daemon suspends it
 	// during training takes and while the assistant holds audio streams, so
 	// recording the word cannot start an assistant response inside the take.
-	gate      func() bool
-	suspended bool
+	gate           func() bool
+	enabledChanged chan struct{}
+	suspended      bool
 	// resumeAtNS holds detection off for a short tail after the gate reopens:
 	// the assistant's last output is still in flight and would re-trigger.
 	resumeAtNS  uint64
@@ -119,9 +120,23 @@ func (m *Manager) SetEnabled(v bool) {
 	m.mu.Lock()
 	if m.enabled != v {
 		m.muteGeneration++
+		if m.enabledChanged != nil {
+			close(m.enabledChanged)
+			m.enabledChanged = nil
+		}
 	}
 	m.enabled = v
 	m.mu.Unlock()
+}
+
+// WatchEnabled snapshots the global preference and signals the next change.
+func (m *Manager) WatchEnabled() (bool, <-chan struct{}) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.enabledChanged == nil {
+		m.enabledChanged = make(chan struct{})
+	}
+	return m.enabled, m.enabledChanged
 }
 
 func (m *Manager) Enabled() bool {

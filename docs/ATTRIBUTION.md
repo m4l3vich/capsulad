@@ -41,6 +41,8 @@ measurement in this repository.
 - **Canonical** — the `ubuntu-sounds` 0.3 set used for the framework's UI cues
   ([internal/sounds](../internal/sounds)), licensed CC BY-SA. The licence text is
   [internal/sounds/COPYING](../internal/sounds/COPYING) and the files are unmodified.
+- `internal/sounds/error.wav` is an original synthesized woodblock double tap
+  (D4 to A3, 340 ms), separate from the `ubuntu-sounds` recordings.
 - **Material Symbols Rounded** (https://fonts.google.com/icons) — the Web UI serves a
   generated subset of the Material Symbols Rounded variable font (90 glyphs; axes intact),
   Apache-2.0, copyright Google LLC. The font is unmodified apart from subsetting; the source

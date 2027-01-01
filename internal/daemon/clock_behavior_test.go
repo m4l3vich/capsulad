@@ -82,6 +82,70 @@ func TestClockAlarmAlertPersistsUntilDismissed(t *testing.T) {
 	}
 }
 
+func TestManagedAlarmSnapshotOwnershipAndRecovery(t *testing.T) {
+	d := startEmptyDaemon(t, shortTempDir(t))
+	app, advance := testClockTimes(t, d)
+	at := uint64(app.now().Add(time.Minute).UnixMilli())
+	alarm := &clockv1.ManagedAlarm{AlarmId: "morning", TriggerUnixMs: at, Label: "Music", Gain: .4, MusicQuery: "private"}
+	replace := func(owner string, items ...*clockv1.ManagedAlarm) {
+		t.Helper()
+		if err := app.replaceManaged(context.Background(), owner, "", items); err != nil {
+			t.Fatal(err)
+		}
+	}
+	replace("org.test.first", alarm)
+	replace("org.test.second", alarm)
+	replace("org.test.first")
+	app.stop()
+	if err := app.start(); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, time.Second, "restored alarm", func() bool { return len(app.listAlarms().Alarms) == 1 })
+	setTestAlarms(t, app, "2 9 * * *")
+	advance(time.Minute)
+	app.tick()
+	state := app.state()
+	if len(state.ActiveAlerts) != 1 || len(state.Alarms) != 2 {
+		t.Fatalf("managed and manual alarms: %v", state)
+	}
+	found := false
+	for _, a := range state.Alarms {
+		if a.OwnerAppId != "" {
+			found = a.OwnerAppId == "org.test.second" && a.ManagedAlarmId == "morning" && a.Ringing && a.Gain == .4 && a.MusicQuery == ""
+		}
+	}
+	if !found {
+		t.Fatalf("unexpected owner or private music exposed: %v", state.Alarms)
+	}
+	replace("org.test.second")
+	if !app.dismissAlert(state.ActiveAlerts[0].AlertId) {
+		t.Fatal("snapshot removed ringing alert")
+	}
+	alarm.TriggerUnixMs += 250
+	replace("org.test.second", alarm)
+	advance(time.Minute)
+	app.tick()
+	if got := app.state(); len(got.ActiveAlerts) != 1 || len(got.Alarms) != 1 || got.Alarms[0].Schedule != "2 9 * * *" {
+		t.Fatalf("replayed managed occurrence or lost manual alarm: %v", got)
+	}
+	app.dismissAlert("")
+	setTestAlarms(t, app)
+	weekly := &clockv1.ManagedAlarm{AlarmId: "weekly:wake", WeekdayMask: 1 << time.Thursday, LocalTimeSeconds: 9*3600 + 3*60}
+	replace("org.test.first", weekly)
+	if err := app.replaceManaged(context.Background(), "org.test.first", "reminder:", nil); err != nil {
+		t.Fatal(err)
+	}
+	advance(time.Minute)
+	app.tick()
+	if got := app.state(); len(got.ActiveAlerts) != 1 {
+		t.Fatalf("weekly alarm: %v", got)
+	}
+	app.dismissAlert("")
+	if alarms := app.listAlarms().Alarms; len(alarms) != 1 || alarms[0].OneShot || alarms[0].NextTriggerUnixMs != uint64(app.now().AddDate(0, 0, 7).UnixMilli()) {
+		t.Fatalf("weekly next occurrence: %v", alarms)
+	}
+}
+
 func TestClockAlarmRemovalStopsRinging(t *testing.T) {
 	d := startEmptyDaemon(t, shortTempDir(t))
 	app, advance := testClockTimes(t, d)

@@ -452,6 +452,8 @@ service AudioService {
   // already queued data drains or according to the backend's drain policy.
   rpc Playback(stream PlaybackRequest) returns (stream PlaybackEvent);
   rpc GetAudioState(GetAudioStateRequest) returns (AudioState);
+  // Current snapshot first. Slow consumers converge on the latest state.
+  rpc WatchAudioState(WatchAudioStateRequest) returns (stream AudioState);
   rpc SetMasterVolume(SetMasterVolumeRequest) returns (AudioState);
   rpc SetMicrophoneMuted(SetMicrophoneMutedRequest) returns (AudioState);
 }
@@ -553,12 +555,15 @@ message PlaybackEvent {
   }
 }
 message GetAudioStateRequest {}
+message WatchAudioStateRequest {}
 message SetMasterVolumeRequest { float volume = 1; } // [0,1].
 message SetMicrophoneMutedRequest { bool muted = 1; }
 message AudioState {
   float master_volume = 1;
   bool microphone_muted = 2;
   bool microphone_mute_is_hardware = 3;
+  // Global detection preference, independent of effective microphone mute.
+  bool wakeword_enabled = 4;
 }
 
 // -----------------------------------------------------------------------------
@@ -626,6 +631,12 @@ service AssistantService {
       returns (stream ConversationEvent);
   // Limited speaker controls for an explicitly granted live conversation.
   rpc ControlSpeaker(ControlSpeakerRequest) returns (AudioState);
+  // Standard terminal failure feedback for a selected or bound assistant.
+  rpc PlayAssistantError(PlayAssistantErrorRequest) returns (PlayAssistantErrorResponse);
+  // Switch idle outputs without changing providers, brightness or safety cues.
+  rpc GetAssistantLights(GetAssistantLightsRequest) returns (AssistantLights);
+  rpc WatchAssistantLights(GetAssistantLightsRequest) returns (stream AssistantLights);
+  rpc SetAssistantLights(SetAssistantLightsRequest) returns (AssistantLights);
   // Keyword training workflow: the device records takes, trains the embedding
   // classifier on-device, and installs it only when every quality gate passes.
   // No audio or feature data leaves the unit. The browser only supplies the
@@ -646,6 +657,21 @@ service AssistantService {
   // deleted. Refused while a training run is active.
   rpc DeleteWakewordClassifier(DeleteWakewordClassifierRequest)
       returns (DeleteWakewordClassifierResponse);
+}
+
+message PlayAssistantErrorRequest {}
+message PlayAssistantErrorResponse {}
+message GetAssistantLightsRequest {}
+message AssistantLights {
+  bool lights = 1;
+  bool clock = 2;
+  // Configured segment brightness, independent of automatic sensor changes.
+  float clock_brightness = 3;
+}
+message SetAssistantLightsRequest {
+  optional bool lights = 1;
+  optional bool clock = 2;
+  optional float clock_brightness = 3; // [0,1]; preserves automatic mode.
 }
 
 message WakewordSample {
@@ -1122,6 +1148,8 @@ message TriggerAppActionResult { string action_invocation_id = 1; }
 // The caller uses AppBusService.Call(), targeting app_id+service+method.
 service AppInterfaceService {
   rpc ListInterfaces(ListAppInterfacesRequest) returns (ListAppInterfacesResponse);
+  // Full interface snapshots on provider readiness and package changes.
+  rpc WatchInterfaces(ListAppInterfacesRequest) returns (stream ListAppInterfacesResponse);
   rpc DescribeInterface(DescribeAppInterfaceRequest)
       returns (AppInterfaceDescription);
 }

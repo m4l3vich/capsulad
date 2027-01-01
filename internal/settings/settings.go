@@ -68,6 +68,8 @@ type UserSettings struct {
 	Wakewords             []WakewordBinding  `json:"wakewords"`
 	WakewordEnabled       bool               `json:"wakeword_enabled"`
 	DisplayBrightness     map[string]float64 `json:"display_brightness"`
+	RingBaselineOff       bool               `json:"ring_baseline_off,omitempty"`
+	ClockBaselineOff      bool               `json:"clock_baseline_off,omitempty"`
 	MasterVolume          float64            `json:"master_volume"`
 	MicrophoneMuted       bool               `json:"microphone_muted"`
 	TouchHoldMode         TouchHoldMode      `json:"touch_hold_mode"`
@@ -266,6 +268,8 @@ func (s *UserStore) Update(expected uint64, patch UserSettings, fields []string)
 		next = cloneUser(normalize(patch))
 		// This browser-owned field is not part of the framework settings message.
 		next.StartOnBootOverrides = cloneMap(s.values.StartOnBootOverrides)
+		next.RingBaselineOff = s.values.RingBaselineOff
+		next.ClockBaselineOff = s.values.ClockBaselineOff
 	} else {
 		for _, f := range fields {
 			switch f {
@@ -282,6 +286,9 @@ func (s *UserStore) Update(expected uint64, patch UserSettings, fields []string)
 				next.Wakewords = cloneBindings(patch.Wakewords)
 			case "wakeword_enabled":
 				next.WakewordEnabled = patch.WakewordEnabled
+			case "assistant_lights":
+				next.RingBaselineOff = patch.RingBaselineOff
+				next.ClockBaselineOff = patch.ClockBaselineOff
 			case "display_brightness":
 				next.DisplayBrightness = cloneMap(patch.DisplayBrightness)
 			case "master_volume":
@@ -777,6 +784,25 @@ type AppStore struct {
 func OpenApps(root string, logs *logbus.Bus, look ManifestLookup) (*AppStore, error) {
 	a := &AppStore{root: root, logs: logs, look: look, state: map[string]*appState{}, subs: map[string]map[int]chan AppSnapshot{}}
 	return a, nil
+}
+
+// Managed alarms are server-owned occurrences, not editable clock settings.
+// Keep their snapshot separate so a manual alarm save cannot replace them.
+func (a *AppStore) LoadManagedAlarms() ([]byte, error) {
+	data, err := os.ReadFile(filepath.Join(a.root, "capsulad.clock", "managed-alarms.json"))
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	return data, err
+}
+
+func (a *AppStore) SaveManagedAlarms(data []byte) error {
+	err := writeAtomic(filepath.Join(a.root, "capsulad.clock", "managed-alarms.json"), data)
+	if isDurabilityError(err) {
+		a.logs.Warnf("settings", "", "managed alarms saved but directory sync failed: %v", err)
+		return nil
+	}
+	return err
 }
 
 // SetValidator installs the semantic validator used by Update. The daemon

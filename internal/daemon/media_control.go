@@ -235,6 +235,8 @@ func (s *systemMediaController) execute(parent context.Context, action mediaActi
 			rank := 1
 			switch p.PlaybackState {
 			case mediav1.PlaybackState_PLAYBACK_PLAYING:
+				rank = 4
+			case mediav1.PlaybackState_PLAYBACK_BUFFERING:
 				rank = 3
 			case mediav1.PlaybackState_PLAYBACK_PAUSED:
 				rank = 2
@@ -260,7 +262,7 @@ func (s *systemMediaController) execute(parent context.Context, action mediaActi
 	rpc := "Play"
 	switch action {
 	case mediaToggle:
-		if best.state == mediav1.PlaybackState_PLAYBACK_PLAYING {
+		if best.state == mediav1.PlaybackState_PLAYBACK_PLAYING || best.state == mediav1.PlaybackState_PLAYBACK_BUFFERING {
 			rpc = "Pause"
 		}
 	case mediaPrevious:
@@ -341,15 +343,21 @@ func (s *systemMediaController) routedUnary(ctx context.Context, conn *grpc.Clie
 // routedUnaryResponse performs one unary app-bus call over the daemon's own
 // public socket, exactly like the Web UI. It returns the first response frame.
 func (s *systemMediaController) routedUnaryResponse(ctx context.Context, conn *grpc.ClientConn, appID, rpc string, request []byte) ([]byte, *frameworkv1.AppCallEnd, error) {
+	return routedUnaryCall(ctx, conn, &frameworkv1.RoutedCallStart{
+		TargetAppId: appID, GrpcService: mediaPlayerService, RpcName: rpc, TimeoutMs: 2500,
+	}, request)
+}
+
+func routedUnaryCall(ctx context.Context, conn *grpc.ClientConn, start *frameworkv1.RoutedCallStart, request []byte) ([]byte, *frameworkv1.AppCallEnd, error) {
 	stream, err := frameworkv1.NewAppBusServiceClient(conn).Call(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := stream.Send(&frameworkv1.RoutedCallRequest{Message: &frameworkv1.RoutedCallRequest_Start{
-		Start: &frameworkv1.RoutedCallStart{
-			TargetAppId: appID, GrpcService: mediaPlayerService, RpcName: rpc, TimeoutMs: 2500,
-		},
-	}}); err != nil {
+	open := &frameworkv1.RoutedCallRequest{Message: &frameworkv1.RoutedCallRequest_Start{Start: start}}
+	if start.TargetRunId != "" {
+		open.Message = &frameworkv1.RoutedCallRequest_RunStart{RunStart: start}
+	}
+	if err := stream.Send(open); err != nil {
 		return nil, nil, err
 	}
 	if err := stream.Send(&frameworkv1.RoutedCallRequest{Message: &frameworkv1.RoutedCallRequest_RequestMessage{

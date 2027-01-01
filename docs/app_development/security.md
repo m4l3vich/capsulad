@@ -306,7 +306,7 @@ master-volume exception described below. The full method index is in [services.m
 |---|---|
 | `SettingsService` | `GetSettings`, `UpdateSettings`, `WatchSettings` |
 | `RoutingService` | `ForceRelease` |
-| `AudioService` | `SetMasterVolume` (administrator or the installed AirPlay 2 receiver's authenticated READY run), `SetMicrophoneMuted` (`GetAudioState` is readable) |
+| `AudioService` | `SetMasterVolume` (administrator or the installed AirPlay 2 receiver's authenticated READY run), `SetMicrophoneMuted` (`GetAudioState` and `WatchAudioState` are readable) |
 | `AssistantService` | wakeword sample recording/listing/deleting, classifier training |
 | `ApplicationService` | `Launch`, `Stop`, `InstallApplication`, `UninstallApplication` (`ListApplications`, `ListRuntimes`, `GetBinaryProvenance` are readable; run listings are app-scoped) |
 | `SystemService` | `SetBluetoothDiscoverable`, `SetBluetoothIncomingConnections`, `ListPairedDevices`, `UnpairDevice`, `GetWebUiSecurity` |
@@ -321,6 +321,10 @@ declaration is not enough; an unknown, stale, starting, stopping or virtual run 
 host without peer credentials (the simulator) the app path fails closed. The trust that the
 receiver is the first-party package comes from the administrator installing it; the exception is
 compiled in and no other app ID can obtain it.
+
+Only the READY selected or wakeword-bound assistant may call `SetAssistantLights`
+and `PlayAssistantError`. These do not grant access to the settings store, mute,
+speaker level or another app's captures. Reading the baseline switches is public.
 
 `AssistantService.ControlSpeaker` is a separate, narrower exception, not an administrator
 grant. A framework-issued activation can be consumed once by its delivered, peer-authenticated

@@ -170,8 +170,7 @@ func TestBuiltinSystemAppsWithoutInstalledPackages(t *testing.T) {
 	d.pres.Close(external)
 }
 
-// A Fat install exposes Ring but no Clock settings, timers, or alert owner.
-func TestFatCapsulaRegistersRingWithoutClock(t *testing.T) {
+func TestFatCapsulaRegistersRingAndClock(t *testing.T) {
 	d := feedbackTestDaemon(t, &frameworkv1.ResourceInfo{
 		ResourceId: "light.ring.main", Kind: frameworkv1.ResourceKind_RESOURCE_LED_RING,
 	})
@@ -182,10 +181,16 @@ func TestFatCapsulaRegistersRingWithoutClock(t *testing.T) {
 		t.Fatal(err)
 	}
 	d.reg = reg
-	newBuiltins(d)
+	clock := newBuiltins(d).clock
+	clock.running = true
+	for _, method := range []string{"StopwatchStart", "StopwatchPause", "StopwatchResume", "StopwatchReset"} {
+		if err := clock.handleCall(context.Background(), clockServiceName, method, nil, nil); status.Code(err) != codes.Unimplemented {
+			t.Fatalf("Fat %s: %v", method, err)
+		}
+	}
 
-	if _, ok := d.reg.Get(clockAppID); ok {
-		t.Fatal("Clock is advertised on Fat Capsula")
+	if app, ok := d.reg.Get(clockAppID); !ok || hasProvide(app.Manifest.Provides, "segment_display_provider") {
+		t.Fatal("Fat Capsula must advertise Clock without a segment provider")
 	}
 	if app, ok := d.reg.Get(ringAppID); !ok || !hasProvide(app.Manifest.Provides, "led_ring_controller") {
 		t.Fatal("Fat Capsula lost its Ring provider")

@@ -14,6 +14,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	frameworkv1 "capsulad/gen/go/capsulad/framework/v1"
 	"capsulad/internal/audio"
@@ -25,6 +26,7 @@ import (
 	"capsulad/internal/presets"
 	"capsulad/internal/routing"
 	"capsulad/internal/settings"
+	"capsulad/internal/sounds"
 	"capsulad/internal/supervisor"
 	"capsulad/internal/uichanges"
 	"capsulad/internal/wakeword"
@@ -840,6 +842,25 @@ func (s *audioService) GetAudioState(ctx context.Context, _ *frameworkv1.GetAudi
 	return s.d.audioState(), nil
 }
 
+func (s *audioService) WatchAudioState(_ *frameworkv1.WatchAudioStateRequest, stream frameworkv1.AudioService_WatchAudioStateServer) error {
+	var last *frameworkv1.AudioState
+	for {
+		state, mixer, wake := s.d.watchAudioState()
+		if !proto.Equal(last, state) {
+			if err := stream.Send(state); err != nil {
+				return err
+			}
+			last = state
+		}
+		select {
+		case <-stream.Context().Done():
+			return stream.Context().Err()
+		case <-mixer:
+		case <-wake:
+		}
+	}
+}
+
 // airPlayReceiverAppID is the one supervised app allowed to write the device
 // master as part of its product contract. The exception is compiled into the
 // daemon, not declared by a manifest: installing a package cannot opt into it,
@@ -921,11 +942,7 @@ func (d *Daemon) setMasterVolume(ctx context.Context, v float64) (*frameworkv1.A
 		}
 		return nil, status.Error(codes.Internal, err.Error())
 	}
-	return &frameworkv1.AudioState{
-		MasterVolume:             float32(v),
-		MicrophoneMuted:          d.audio.Muted(),
-		MicrophoneMuteIsHardware: d.audio.HardwareMute(),
-	}, nil
+	return d.audioState(), nil
 }
 
 func (s *audioService) SetMasterVolume(ctx context.Context, req *frameworkv1.SetMasterVolumeRequest) (*frameworkv1.AudioState, error) {
@@ -971,6 +988,127 @@ func (d *Daemon) readySpeakerCaller(ctx context.Context) (string, string, bool) 
 	}
 	current, ready := d.bus.ReadyApp(appID)
 	return appID, runID, ready && current == runID
+}
+
+func (s *assistantService) requireAssistant(ctx context.Context) error {
+	d := s.d
+	appID, _, ready := d.readySpeakerCaller(ctx)
+	if ready {
+		if appID == d.assistantAppID() {
+			return nil
+		}
+		// Check the saved binding, not the detector's asynchronous inventory.
+		// A detector can be unavailable or still have a removed binding.
+		for _, binding := range d.user.Get().Values.Wakewords {
+			if binding.Enabled && binding.AppID == appID {
+				return nil
+			}
+		}
+	}
+	return status.Error(codes.PermissionDenied, "requires a ready selected or bound assistant")
+}
+
+func (s *assistantService) lights(v settings.UserSettings) *frameworkv1.AssistantLights {
+	state := &frameworkv1.AssistantLights{}
+	for _, info := range s.d.resources {
+		switch info.Kind {
+		case frameworkv1.ResourceKind_RESOURCE_LED_RING:
+			state.Lights = !v.RingBaselineOff
+		case frameworkv1.ResourceKind_RESOURCE_SEGMENT_DISPLAY:
+			state.Clock = !v.ClockBaselineOff
+			state.ClockBrightness = float32(v.DisplayBrightness[info.ResourceId])
+		}
+	}
+	return state
+}
+
+func (s *assistantService) GetAssistantLights(context.Context, *frameworkv1.GetAssistantLightsRequest) (*frameworkv1.AssistantLights, error) {
+	return s.lights(s.d.user.Get().Values), nil
+}
+
+func (s *assistantService) WatchAssistantLights(_ *frameworkv1.GetAssistantLightsRequest, stream frameworkv1.AssistantService_WatchAssistantLightsServer) error {
+	_, updates, stop := s.d.user.Watch()
+	defer stop()
+	var last *frameworkv1.AssistantLights
+	for {
+		select {
+		case <-stream.Context().Done():
+			return stream.Context().Err()
+		case snap, ok := <-updates:
+			if !ok {
+				return nil
+			}
+			state := s.lights(snap.Values)
+			if !proto.Equal(last, state) {
+				if err := stream.Send(state); err != nil {
+					return err
+				}
+				last = state
+			}
+		}
+	}
+}
+
+func (s *assistantService) SetAssistantLights(ctx context.Context, req *frameworkv1.SetAssistantLightsRequest) (*frameworkv1.AssistantLights, error) {
+	if req.Lights == nil && req.Clock == nil && req.ClockBrightness == nil {
+		return nil, status.Error(codes.InvalidArgument, "a light setting is required")
+	}
+	if b := req.GetClockBrightness(); math.IsNaN(float64(b)) || b < 0 || b > 1 {
+		return nil, status.Error(codes.InvalidArgument, "clock brightness must be finite and in [0,1]")
+	}
+	for range 3 {
+		snap := s.d.user.Get()
+		if err := s.requireAssistant(ctx); err != nil {
+			return nil, err
+		}
+		v := snap.Values
+		if req.Lights != nil {
+			v.RingBaselineOff = !*req.Lights
+		}
+		if req.Clock != nil {
+			v.ClockBaselineOff = !*req.Clock
+		}
+		var fields []string
+		if v.RingBaselineOff != snap.Values.RingBaselineOff || v.ClockBaselineOff != snap.Values.ClockBaselineOff {
+			fields = append(fields, "assistant_lights")
+		}
+		if req.ClockBrightness != nil {
+			id := ""
+			for _, r := range s.d.resources {
+				if r.Kind == frameworkv1.ResourceKind_RESOURCE_SEGMENT_DISPLAY {
+					id = r.ResourceId
+					break
+				}
+			}
+			if id == "" {
+				return nil, status.Error(codes.Unimplemented, "no segment display")
+			}
+			if old, ok := v.DisplayBrightness[id]; !ok || float32(old) != *req.ClockBrightness {
+				v.DisplayBrightness[id] = float64(*req.ClockBrightness)
+				fields = append(fields, "display_brightness")
+			}
+		}
+		if len(fields) == 0 {
+			return s.lights(v), nil
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, status.FromContextError(err).Err()
+		}
+		if _, err := s.d.user.Update(snap.Revision, v, fields); err == nil {
+			return s.lights(v), nil
+		} else if s.d.user.Get().Revision == snap.Revision {
+			return nil, status.Error(codes.Internal, err.Error())
+		}
+	}
+	return nil, status.Error(codes.Aborted, "settings changed while switching lights")
+}
+
+func (s *assistantService) PlayAssistantError(ctx context.Context, _ *frameworkv1.PlayAssistantErrorRequest) (*frameworkv1.PlayAssistantErrorResponse, error) {
+	if err := s.requireAssistant(ctx); err != nil {
+		return nil, err
+	}
+	s.d.playFeedbackCue(sounds.AssistantError())
+	return &frameworkv1.PlayAssistantErrorResponse{}, nil
 }
 
 func (s *assistantService) ControlSpeaker(ctx context.Context, req *frameworkv1.ControlSpeakerRequest) (*frameworkv1.AudioState, error) {
@@ -1056,7 +1194,7 @@ func (s *assistantService) ControlSpeaker(ctx context.Context, req *frameworkv1.
 		d.speakerMuteRevision = volumeRevision
 	}
 	d.applyLiveMasterVolumeLocked(snap.Values.MasterVolume)
-	return &frameworkv1.AudioState{MasterVolume: float32(snap.Values.MasterVolume), MicrophoneMuted: d.audio.Muted(), MicrophoneMuteIsHardware: d.audio.HardwareMute()}, nil
+	return d.audioState(), nil
 }
 
 func (s *assistantService) ListWakewordModels(ctx context.Context, _ *frameworkv1.ListWakewordModelsRequest) (*frameworkv1.ListWakewordModelsResponse, error) {

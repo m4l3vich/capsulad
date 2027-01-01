@@ -39,7 +39,7 @@ controlling the speaker's physical level. It is not a manifest permission; see
 | `PresentationService` | full, app identity required |
 | `AudioService` | full for streams and state reads; `SetMasterVolume` administrator or the installed AirPlay 2 receiver's authenticated READY run; `SetMicrophoneMuted` administrator only |
 | `InputService` | own selected touch capture only |
-| `AssistantService` | `ListWakewordModels`, `BeginConversation`; `ControlSpeaker` requires an explicitly granted live assistant conversation; wakeword sample/training RPCs administrator only |
+| `AssistantService` | `ListWakewordModels`, `BeginConversation` and light reads; the READY selected or bound assistant may switch lights and request error feedback. `ControlSpeaker` requires an explicitly granted live assistant conversation. Wakeword sample/training RPCs are administrator only. |
 | `ApplicationService` | `ListApplications`, `ListRuntimes`, `GetBinaryProvenance`, own runs; `Launch`/`Stop`/`InstallApplication`/`UninstallApplication` administrator only |
 | `ApplicationConfigurationService` | `Describe` public; `Get`/`Update`/`TriggerAction` own app |
 | `AppInterfaceService` | full |
@@ -209,7 +209,8 @@ presentations but has no presets; its response is an empty list.
 | `ListEndpoints` | unary `ListAudioEndpointsResponse` | any local caller | Advertised endpoints and formats. |
 | `Capture` | request then server stream `CaptureAudioEvent` | app identity, indication required | Microphone PCM. |
 | `Playback` | bidi `PlaybackRequest` → `PlaybackEvent` | app identity | Speaker PCM. |
-| `GetAudioState` | unary `AudioState` | any local caller | Mixer and mute state. |
+| `GetAudioState` | unary `AudioState` | any local caller | Master volume, effective microphone mute, hardware mute and global wakeword enablement. |
+| `WatchAudioState` | stream `AudioState` | any local caller | Send `WatchAudioStateRequest{}` for a full initial snapshot and coalesced changes. `wakeword_enabled` is independent of mute. |
 | `SetMasterVolume` | unary `AudioState` | administrator; also the installed AirPlay 2 receiver's authenticated READY run | Persisted device volume position; the mixer applies the tapered gain. |
 | `SetMicrophoneMuted` | unary `AudioState` | administrator | Persisted mute. |
 
@@ -259,6 +260,10 @@ Details, including the five panel keys and gesture names, are in
 | `ListWakewordModels` | unary | any local caller | Installed wakeword models. |
 | `BeginConversation` | unary request → server stream `ConversationEvent` | any local caller | Marks a conversation lifetime for audio ducking. |
 | `ControlSpeaker` | unary `AudioState` | authenticated READY activation-owning assistant conversation | Set, adjust or mute speaker volume. |
+| `PlayAssistantError` | unary `PlayAssistantErrorResponse{}` | READY selected or bound assistant | Send `PlayAssistantErrorRequest{}` once for a failed activation or reply, never on cancellation. |
+| `GetAssistantLights` | unary `AssistantLights` | any local caller | `GetAssistantLightsRequest{}` returns the ring and segment baseline switches (`lights`, `clock`) and configured `clock_brightness` (0–1). Absent outputs report off. |
+| `WatchAssistantLights` | stream `AssistantLights` | any local caller | Same request; initial state, then coalesced changes. |
+| `SetAssistantLights` | unary `AssistantLights` | READY selected or bound assistant | Supply at least one optional `lights`, `clock`, `clock_brightness` in `SetAssistantLightsRequest`. Omitted values, providers and automatic brightness mode are preserved. Numeric clock brightness requires a segment display. Does not suppress alerts or microphone feedback. |
 | `RecordWakewordSample` | unary | administrator | Record a training take. |
 | `ListWakewordSamples` | unary | administrator | List takes. |
 | `DeleteWakewordSample` | unary | administrator | Delete a take. |
@@ -553,6 +558,7 @@ Details are in [settings-actions.md](settings-actions.md).
 | RPC | Shape | Access | Purpose |
 |---|---|---|---|
 | `ListInterfaces` | unary | any local caller | Declared interfaces across apps. |
+| `WatchInterfaces` | server stream | any local caller | Same `ListAppInterfacesRequest` filters and `ListAppInterfacesResponse` as `ListInterfaces`. Replace your view with each snapshot, starting with the first. Rebind player streams on a new `run_id`. |
 | `DescribeInterface` | unary `AppInterfaceDescription` | any local caller | Descriptor and documentation. |
 
 `ListAppInterfacesRequest` = `{app_id?, running_only}`.

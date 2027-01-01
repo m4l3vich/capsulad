@@ -93,8 +93,12 @@ func TestMediaProviderRoutedStreaming(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	ifaces, err := frameworkv1.NewAppInterfaceServiceClient(conn).ListInterfaces(ctx,
+	discovery, err := frameworkv1.NewAppInterfaceServiceClient(conn).WatchInterfaces(ctx,
 		&frameworkv1.ListAppInterfacesRequest{RunningOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ifaces, err := discovery.Recv()
 	if err != nil {
 		t.Fatal(err)
 	}

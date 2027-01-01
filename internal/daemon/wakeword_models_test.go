@@ -595,8 +595,8 @@ func TestWakewordDeliveryTarget(t *testing.T) {
 	}
 }
 
-// Detection pauses while any app a word can address holds audio, not only the
-// selected assistant.
+// Published music leaves the circle key and wake words available. A live
+// conversation wins even between streams and returns control on close.
 func TestVoiceAppIDsCoversSelectedAndBoundApps(t *testing.T) {
 	d := newWakewordTestDaemon(t)
 	writeWakewordArtifact(t, d, "word.alpha", "Alpha", 1)
@@ -616,6 +616,42 @@ func TestVoiceAppIDsCoversSelectedAndBoundApps(t *testing.T) {
 	want := []string{"app.assistant", "app.lights", "app.music"}
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("voice apps = %v, want %v", got, want)
+	}
+	reg, err := registry.Open(t.TempDir(), d.logs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.reg = reg
+	if err := reg.RegisterBuiltin(&registry.App{
+		Manifest: &manifest.Manifest{ID: "app.music", Name: "Music", Version: "1.0.0",
+			Entrypoint: manifest.Entrypoint{Runtime: manifest.RuntimeBuiltin}},
+		Interfaces: []registry.Interface{{Service: mediaPlayerService}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	music, err := d.audio.OpenPlayback("app.music", "player", "", d.dev.Audio().PlaybackFormat(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer music.Close()
+	if d.voiceAudioActive() || d.dismissAssistantTurn() {
+		t.Fatal("standalone media consumed the wake word or circle tap")
+	}
+	d.audio.BeginConversation("turn", "app.music", "player")
+	if !d.voiceAudioActive() || d.voiceTurnOwner() != "app.music" {
+		t.Fatal("bound player's conversation was not dismissible")
+	}
+	d.audio.EndConversation("turn")
+	if d.voiceTurnOwner() != "" {
+		t.Fatal("media retained voice ownership after conversation")
+	}
+	reply, err := d.audio.OpenPlayback("app.lights", "bound", "", d.dev.Audio().PlaybackFormat(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reply.Close()
+	if d.voiceTurnOwner() != "app.lights" {
+		t.Fatal("non-media assistant playback lost dismissal")
 	}
 }
 

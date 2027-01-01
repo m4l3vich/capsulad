@@ -19,20 +19,21 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	ClockService_GetState_FullMethodName        = "/capsulad.contracts.clock.v1.ClockService/GetState"
-	ClockService_WatchState_FullMethodName      = "/capsulad.contracts.clock.v1.ClockService/WatchState"
-	ClockService_StopwatchStart_FullMethodName  = "/capsulad.contracts.clock.v1.ClockService/StopwatchStart"
-	ClockService_StopwatchPause_FullMethodName  = "/capsulad.contracts.clock.v1.ClockService/StopwatchPause"
-	ClockService_StopwatchResume_FullMethodName = "/capsulad.contracts.clock.v1.ClockService/StopwatchResume"
-	ClockService_StopwatchReset_FullMethodName  = "/capsulad.contracts.clock.v1.ClockService/StopwatchReset"
-	ClockService_StartTimer_FullMethodName      = "/capsulad.contracts.clock.v1.ClockService/StartTimer"
-	ClockService_CancelTimer_FullMethodName     = "/capsulad.contracts.clock.v1.ClockService/CancelTimer"
-	ClockService_ListTimers_FullMethodName      = "/capsulad.contracts.clock.v1.ClockService/ListTimers"
-	ClockService_ListAlarms_FullMethodName      = "/capsulad.contracts.clock.v1.ClockService/ListAlarms"
-	ClockService_AddAlarm_FullMethodName        = "/capsulad.contracts.clock.v1.ClockService/AddAlarm"
-	ClockService_DeleteAlarm_FullMethodName     = "/capsulad.contracts.clock.v1.ClockService/DeleteAlarm"
-	ClockService_SetAlarmEnabled_FullMethodName = "/capsulad.contracts.clock.v1.ClockService/SetAlarmEnabled"
-	ClockService_DismissAlert_FullMethodName    = "/capsulad.contracts.clock.v1.ClockService/DismissAlert"
+	ClockService_GetState_FullMethodName             = "/capsulad.contracts.clock.v1.ClockService/GetState"
+	ClockService_WatchState_FullMethodName           = "/capsulad.contracts.clock.v1.ClockService/WatchState"
+	ClockService_StopwatchStart_FullMethodName       = "/capsulad.contracts.clock.v1.ClockService/StopwatchStart"
+	ClockService_StopwatchPause_FullMethodName       = "/capsulad.contracts.clock.v1.ClockService/StopwatchPause"
+	ClockService_StopwatchResume_FullMethodName      = "/capsulad.contracts.clock.v1.ClockService/StopwatchResume"
+	ClockService_StopwatchReset_FullMethodName       = "/capsulad.contracts.clock.v1.ClockService/StopwatchReset"
+	ClockService_StartTimer_FullMethodName           = "/capsulad.contracts.clock.v1.ClockService/StartTimer"
+	ClockService_CancelTimer_FullMethodName          = "/capsulad.contracts.clock.v1.ClockService/CancelTimer"
+	ClockService_ListTimers_FullMethodName           = "/capsulad.contracts.clock.v1.ClockService/ListTimers"
+	ClockService_ListAlarms_FullMethodName           = "/capsulad.contracts.clock.v1.ClockService/ListAlarms"
+	ClockService_AddAlarm_FullMethodName             = "/capsulad.contracts.clock.v1.ClockService/AddAlarm"
+	ClockService_DeleteAlarm_FullMethodName          = "/capsulad.contracts.clock.v1.ClockService/DeleteAlarm"
+	ClockService_SetAlarmEnabled_FullMethodName      = "/capsulad.contracts.clock.v1.ClockService/SetAlarmEnabled"
+	ClockService_ReplaceManagedAlarms_FullMethodName = "/capsulad.contracts.clock.v1.ClockService/ReplaceManagedAlarms"
+	ClockService_DismissAlert_FullMethodName         = "/capsulad.contracts.clock.v1.ClockService/DismissAlert"
 )
 
 // ClockServiceClient is the client API for ClockService service.
@@ -81,6 +82,7 @@ type ClockServiceClient interface {
 	// Disables or re-enables a configured alarm without losing it. Disabling
 	// dismisses that alarm's active alert.
 	SetAlarmEnabled(ctx context.Context, in *SetAlarmEnabledRequest, opts ...grpc.CallOption) (*Alarm, error)
+	ReplaceManagedAlarms(ctx context.Context, in *ReplaceManagedAlarmsRequest, opts ...grpc.CallOption) (*ReplaceManagedAlarmsResponse, error)
 	// Stops every current timer/alarm alert. An empty alert_id dismisses all.
 	DismissAlert(ctx context.Context, in *DismissAlertRequest, opts ...grpc.CallOption) (*DismissAlertResponse, error)
 }
@@ -232,6 +234,16 @@ func (c *clockServiceClient) SetAlarmEnabled(ctx context.Context, in *SetAlarmEn
 	return out, nil
 }
 
+func (c *clockServiceClient) ReplaceManagedAlarms(ctx context.Context, in *ReplaceManagedAlarmsRequest, opts ...grpc.CallOption) (*ReplaceManagedAlarmsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ReplaceManagedAlarmsResponse)
+	err := c.cc.Invoke(ctx, ClockService_ReplaceManagedAlarms_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *clockServiceClient) DismissAlert(ctx context.Context, in *DismissAlertRequest, opts ...grpc.CallOption) (*DismissAlertResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(DismissAlertResponse)
@@ -288,6 +300,7 @@ type ClockServiceServer interface {
 	// Disables or re-enables a configured alarm without losing it. Disabling
 	// dismisses that alarm's active alert.
 	SetAlarmEnabled(context.Context, *SetAlarmEnabledRequest) (*Alarm, error)
+	ReplaceManagedAlarms(context.Context, *ReplaceManagedAlarmsRequest) (*ReplaceManagedAlarmsResponse, error)
 	// Stops every current timer/alarm alert. An empty alert_id dismisses all.
 	DismissAlert(context.Context, *DismissAlertRequest) (*DismissAlertResponse, error)
 	mustEmbedUnimplementedClockServiceServer()
@@ -338,6 +351,9 @@ func (UnimplementedClockServiceServer) DeleteAlarm(context.Context, *DeleteAlarm
 }
 func (UnimplementedClockServiceServer) SetAlarmEnabled(context.Context, *SetAlarmEnabledRequest) (*Alarm, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method SetAlarmEnabled not implemented")
+}
+func (UnimplementedClockServiceServer) ReplaceManagedAlarms(context.Context, *ReplaceManagedAlarmsRequest) (*ReplaceManagedAlarmsResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method ReplaceManagedAlarms not implemented")
 }
 func (UnimplementedClockServiceServer) DismissAlert(context.Context, *DismissAlertRequest) (*DismissAlertResponse, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method DismissAlert not implemented")
@@ -590,6 +606,24 @@ func _ClockService_SetAlarmEnabled_Handler(srv interface{}, ctx context.Context,
 	return interceptor(ctx, in, info, handler)
 }
 
+func _ClockService_ReplaceManagedAlarms_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ReplaceManagedAlarmsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ClockServiceServer).ReplaceManagedAlarms(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ClockService_ReplaceManagedAlarms_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ClockServiceServer).ReplaceManagedAlarms(ctx, req.(*ReplaceManagedAlarmsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _ClockService_DismissAlert_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(DismissAlertRequest)
 	if err := dec(in); err != nil {
@@ -664,6 +698,10 @@ var ClockService_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _ClockService_SetAlarmEnabled_Handler,
 		},
 		{
+			MethodName: "ReplaceManagedAlarms",
+			Handler:    _ClockService_ReplaceManagedAlarms_Handler,
+		},
+		{
 			MethodName: "DismissAlert",
 			Handler:    _ClockService_DismissAlert_Handler,
 		},
@@ -675,5 +713,145 @@ var ClockService_ServiceDesc = grpc.ServiceDesc{
 			ServerStreams: true,
 		},
 	},
+	Metadata: "capsulad/contracts/clock/v1/clock.proto",
+}
+
+const (
+	ManagedAlarmPlayer_StartManagedAlarm_FullMethodName = "/capsulad.contracts.clock.v1.ManagedAlarmPlayer/StartManagedAlarm"
+	ManagedAlarmPlayer_StopManagedAlarm_FullMethodName  = "/capsulad.contracts.clock.v1.ManagedAlarmPlayer/StopManagedAlarm"
+)
+
+// ManagedAlarmPlayerClient is the client API for ManagedAlarmPlayer service.
+//
+// For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
+type ManagedAlarmPlayerClient interface {
+	StartManagedAlarm(ctx context.Context, in *ManagedAlarmPlaybackRequest, opts ...grpc.CallOption) (*ManagedAlarmPlaybackResponse, error)
+	StopManagedAlarm(ctx context.Context, in *StopManagedAlarmRequest, opts ...grpc.CallOption) (*StopManagedAlarmResponse, error)
+}
+
+type managedAlarmPlayerClient struct {
+	cc grpc.ClientConnInterface
+}
+
+func NewManagedAlarmPlayerClient(cc grpc.ClientConnInterface) ManagedAlarmPlayerClient {
+	return &managedAlarmPlayerClient{cc}
+}
+
+func (c *managedAlarmPlayerClient) StartManagedAlarm(ctx context.Context, in *ManagedAlarmPlaybackRequest, opts ...grpc.CallOption) (*ManagedAlarmPlaybackResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ManagedAlarmPlaybackResponse)
+	err := c.cc.Invoke(ctx, ManagedAlarmPlayer_StartManagedAlarm_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *managedAlarmPlayerClient) StopManagedAlarm(ctx context.Context, in *StopManagedAlarmRequest, opts ...grpc.CallOption) (*StopManagedAlarmResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(StopManagedAlarmResponse)
+	err := c.cc.Invoke(ctx, ManagedAlarmPlayer_StopManagedAlarm_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// ManagedAlarmPlayerServer is the server API for ManagedAlarmPlayer service.
+// All implementations must embed UnimplementedManagedAlarmPlayerServer
+// for forward compatibility.
+type ManagedAlarmPlayerServer interface {
+	StartManagedAlarm(context.Context, *ManagedAlarmPlaybackRequest) (*ManagedAlarmPlaybackResponse, error)
+	StopManagedAlarm(context.Context, *StopManagedAlarmRequest) (*StopManagedAlarmResponse, error)
+	mustEmbedUnimplementedManagedAlarmPlayerServer()
+}
+
+// UnimplementedManagedAlarmPlayerServer must be embedded to have
+// forward compatible implementations.
+//
+// NOTE: this should be embedded by value instead of pointer to avoid a nil
+// pointer dereference when methods are called.
+type UnimplementedManagedAlarmPlayerServer struct{}
+
+func (UnimplementedManagedAlarmPlayerServer) StartManagedAlarm(context.Context, *ManagedAlarmPlaybackRequest) (*ManagedAlarmPlaybackResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method StartManagedAlarm not implemented")
+}
+func (UnimplementedManagedAlarmPlayerServer) StopManagedAlarm(context.Context, *StopManagedAlarmRequest) (*StopManagedAlarmResponse, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method StopManagedAlarm not implemented")
+}
+func (UnimplementedManagedAlarmPlayerServer) mustEmbedUnimplementedManagedAlarmPlayerServer() {}
+func (UnimplementedManagedAlarmPlayerServer) testEmbeddedByValue()                            {}
+
+// UnsafeManagedAlarmPlayerServer may be embedded to opt out of forward compatibility for this service.
+// Use of this interface is not recommended, as added methods to ManagedAlarmPlayerServer will
+// result in compilation errors.
+type UnsafeManagedAlarmPlayerServer interface {
+	mustEmbedUnimplementedManagedAlarmPlayerServer()
+}
+
+func RegisterManagedAlarmPlayerServer(s grpc.ServiceRegistrar, srv ManagedAlarmPlayerServer) {
+	// If the following call pancis, it indicates UnimplementedManagedAlarmPlayerServer was
+	// embedded by pointer and is nil.  This will cause panics if an
+	// unimplemented method is ever invoked, so we test this at initialization
+	// time to prevent it from happening at runtime later due to I/O.
+	if t, ok := srv.(interface{ testEmbeddedByValue() }); ok {
+		t.testEmbeddedByValue()
+	}
+	s.RegisterService(&ManagedAlarmPlayer_ServiceDesc, srv)
+}
+
+func _ManagedAlarmPlayer_StartManagedAlarm_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ManagedAlarmPlaybackRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ManagedAlarmPlayerServer).StartManagedAlarm(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ManagedAlarmPlayer_StartManagedAlarm_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ManagedAlarmPlayerServer).StartManagedAlarm(ctx, req.(*ManagedAlarmPlaybackRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ManagedAlarmPlayer_StopManagedAlarm_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(StopManagedAlarmRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ManagedAlarmPlayerServer).StopManagedAlarm(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ManagedAlarmPlayer_StopManagedAlarm_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ManagedAlarmPlayerServer).StopManagedAlarm(ctx, req.(*StopManagedAlarmRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+// ManagedAlarmPlayer_ServiceDesc is the grpc.ServiceDesc for ManagedAlarmPlayer service.
+// It's only intended for direct use with grpc.RegisterService,
+// and not to be introspected or modified (even as a copy)
+var ManagedAlarmPlayer_ServiceDesc = grpc.ServiceDesc{
+	ServiceName: "capsulad.contracts.clock.v1.ManagedAlarmPlayer",
+	HandlerType: (*ManagedAlarmPlayerServer)(nil),
+	Methods: []grpc.MethodDesc{
+		{
+			MethodName: "StartManagedAlarm",
+			Handler:    _ManagedAlarmPlayer_StartManagedAlarm_Handler,
+		},
+		{
+			MethodName: "StopManagedAlarm",
+			Handler:    _ManagedAlarmPlayer_StopManagedAlarm_Handler,
+		},
+	},
+	Streams:  []grpc.StreamDesc{},
 	Metadata: "capsulad/contracts/clock/v1/clock.proto",
 }

@@ -18,6 +18,7 @@ func TestEmbeddedCuesDecode(t *testing.T) {
 		{"volume", Volume(), 400},
 		{"microphone muted", MicrophoneMuted(), 800},
 		{"microphone live", MicrophoneLive(), 150},
+		{"assistant failure", AssistantError(), 330},
 		{"bluetooth connected", BluetoothConnected(), 600},
 	} {
 		clip := tc.clip

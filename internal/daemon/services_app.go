@@ -13,6 +13,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	frameworkv1 "capsulad/gen/go/capsulad/framework/v1"
 	"capsulad/internal/artifact"
@@ -505,6 +506,38 @@ func (s *appInterfaceService) ListInterfaces(ctx context.Context, req *framework
 		}
 	}
 	return out, nil
+}
+
+func (s *appInterfaceService) WatchInterfaces(req *frameworkv1.ListAppInterfacesRequest, stream frameworkv1.AppInterfaceService_WatchInterfacesServer) error {
+	runs, unsubscribe := s.d.subscribeRuns()
+	defer unsubscribe()
+	var packages <-chan uichanges.Topic
+	if !req.RunningOnly {
+		changes, stop := s.d.uiChanges.Subscribe()
+		defer stop()
+		packages = changes
+	}
+	var last *frameworkv1.ListAppInterfacesResponse
+	for {
+		current, err := s.ListInterfaces(stream.Context(), req)
+		if err != nil {
+			return err
+		}
+		if !proto.Equal(last, current) {
+			if err := stream.Send(current); err != nil {
+				return err
+			}
+			last = current
+		}
+		// Treat any pending event as invalidation. Even if a queue coalesces
+		// unrelated changes the next snapshot includes every provider.
+		select {
+		case <-stream.Context().Done():
+			return stream.Context().Err()
+		case <-runs:
+		case <-packages:
+		}
+	}
 }
 
 func (s *appInterfaceService) DescribeInterface(ctx context.Context, req *frameworkv1.DescribeAppInterfaceRequest) (*frameworkv1.AppInterfaceDescription, error) {
