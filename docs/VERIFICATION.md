@@ -532,10 +532,12 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
   discard event (capture gap, invalid frame, gate or mute/enablement transition after the runner
   started, activation), so a runner started after enablement scores its first window without a
   reset and the earliest detection after start and after unmute lands on the same hop.
-- A word compiled into the daemon is seeded byte-identically into a fresh model store, advertised
-  live and unbound, refused when the store already exists, suppressed by an explicit `wakewords`
-  list or a legacy artifact, and not resurrected after deletion and restart. These are host tests;
-  no device run of the bundled artifact has been recorded.
+- Bundled words compiled into the daemon (`word.marusya` and `word.krysa`, both v3 artifacts on
+  `framework.dsp.v1`) are validated and built into an ensemble, seeded byte-identically into a fresh
+  model store, advertised live and unbound, refused when the store already exists, suppressed by an
+  explicit `wakewords` list or a legacy artifact, and not resurrected after partial or full deletion
+  and restart. These are host tests; no device run of the bundled synthetic artifacts has been
+  recorded.
 - Live package install, replace and remove through the daemon, and the browser Apps page, are
   exercised on the simulator/host, including the running-app refusal and the stopped-daemon
   on-disk fallback. Device installation is recorded above with its own proof level.

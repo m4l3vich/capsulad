@@ -117,15 +117,21 @@ error rather than reinterpreted.
   skipped**, never silently replaced or deleted. A missing or invalid artifact is unavailable, not a
   functioning fallback.
 - **Bundled words.** A build may compile version-3 artifacts into the daemon (again one JSON file per
-  id). On the first scan they are installed **byte for byte** into a `models` directory that does not
-  exist yet, so a fresh device has a working word without a training run. They are live under the
-  legacy default: the global switch decides and they are bound to the selected assistant. The
-  directory is the initialization marker, not the file: an existing directory — including an empty
-  one left after deleting the bundled word — is authoritative, so a restart never resurrects a
-  deletion. An explicit `wakewords` list or an existing legacy `model.json` also suppresses seeding;
-  restoring the store directory (or deleting the whole `wakeword` directory) is the deliberate reset
-  that seeds again. A bundled artifact without `input_audio` provenance keeps the unverified-threshold
-  rule above; its bytes and calibration are never relabelled.
+  id). Default builds bundle two synthetically trained Russian wake words under
+  `internal/wakeword/defaults/` — `word.marusya` (`Маруся`, threshold `0.8387`) and `word.krysa`
+  (`Крыса`, threshold `0.855`), both trained with `tools/train_synthetic_wakeword.py` (OmniVoice TTS,
+  Parakeet TDT v3 ASR verification, same-voice confusable/speech negatives, licensed `CNEG0002`
+  negatives) on the declared `framework.dsp.v1` processed tap. On the first scan they are installed
+  **byte for byte** into a `models` directory that does not exist yet, so a fresh device has working
+  words without a training run. They are live under the legacy default: the global switch decides
+  and they are bound to the selected assistant. The directory is the initialization marker, not the
+  file: an existing directory — including an empty one left after deleting the bundled words — is
+  authoritative, so a restart never resurrects a deletion. An explicit `wakewords` list or an
+  existing legacy `model.json` also suppresses seeding; restoring the store directory (or deleting
+  the whole `wakeword` directory) is the deliberate reset that seeds again. A bundled artifact
+  without `input_audio` provenance keeps the unverified-threshold rule above; its bytes and
+  calibration are never relabelled. Synthetic training gates certify only the synthetic and corpus
+  splits, not live-microphone recall or daily false-alarm rate on a physical speaker.
 
 ## Numerical and device evidence
 
@@ -350,7 +356,7 @@ it against the corpus (at most 1024 repetitions). Two integers describe that sha
 (`Canonical`, `RepeatSpan`), so threading identity from enrollment into the optimizer adds no
 per-window storage and copies no features.
 
-Hard-negative mining addresses canonical windows only. Every mining round scores at most 32,768
+Hard-negative mining addresses canonical windows only. Every mining round scores at most 131,072
 distinct windows on at most four goroutines and returns at most the requested budget of distinct
 canonical indices, so a duplicated view of one local window can occupy at most one hard slot and
 genuine corpus windows stay in the draw. When the canonical pool is larger than the cap, the sample

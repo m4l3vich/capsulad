@@ -6,8 +6,9 @@ import (
 	"testing"
 )
 
-// The word compiled into the daemon is a real version-3 artifact whose file
-// name is its identity; it must load exactly like an installed file.
+// The words compiled into the daemon are real version-3 artifacts whose file
+// names are their identities; they must load and form an ensemble exactly like
+// installed files.
 func TestBundledArtifactsAreValid(t *testing.T) {
 	artifacts, err := BundledArtifacts()
 	if err != nil {
@@ -16,7 +17,11 @@ func TestBundledArtifactsAreValid(t *testing.T) {
 	if len(artifacts) == 0 {
 		t.Fatal("no wakeword is bundled into the daemon")
 	}
-	personal := false
+	want := map[string]bool{
+		"word.krysa":   false,
+		"word.marusya": false,
+	}
+	clfs := make([]*Classifier, 0, len(artifacts))
 	for _, artifact := range artifacts {
 		clf, err := DecodeClassifier(artifact.Raw)
 		if err != nil {
@@ -31,12 +36,22 @@ func TestBundledArtifactsAreValid(t *testing.T) {
 		if clf.Display == "" {
 			t.Fatalf("bundled %s has no display name", artifact.ID)
 		}
-		if artifact.ID == "word.personal" {
-			personal = true
+		if tap, ok := clf.InputProcessingTap(); !ok || tap == "" {
+			t.Fatalf("bundled %s missing input_audio processing_tap provenance", artifact.ID)
+		}
+		if _, expected := want[artifact.ID]; !expected {
+			t.Fatalf("unexpected bundled wakeword %q", artifact.ID)
+		}
+		want[artifact.ID] = true
+		clfs = append(clfs, clf)
+	}
+	for id, seen := range want {
+		if !seen {
+			t.Fatalf("expected bundled wakeword %q is missing", id)
 		}
 	}
-	if !personal {
-		t.Fatal("the personal word is not bundled")
+	if _, err := NewEnsemble(clfs); err != nil {
+		t.Fatalf("bundled wakewords failed to build ensemble: %v", err)
 	}
 }
 

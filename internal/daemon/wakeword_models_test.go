@@ -228,15 +228,23 @@ func TestLegacyModelMigratesOnFirstScan(t *testing.T) {
 	if model.Threshold != 0.59 {
 		t.Fatalf("threshold = %v", model.Threshold)
 	}
+	bundled, err := wakeword.BundledArtifacts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundledIDs := make(map[string]bool, len(bundled))
+	for _, artifact := range bundled {
+		bundledIDs[artifact.ID] = true
+	}
 	for _, m := range d.wake.Models() {
-		if m.ID == "word.personal" {
+		if bundledIDs[m.ID] {
 			t.Fatalf("the bundled word was seeded beside the legacy artifact: %+v", m)
 		}
 	}
 }
 
-// A word compiled into the daemon is installed byte for byte on a device that
-// has never had a wakeword store, and is live under the legacy default (global
+// Words compiled into the daemon are installed byte for byte on a device that
+// has never had a wakeword store, and are live under the legacy default (global
 // switch on, bound to the selected assistant) with no training run.
 func TestBundledWakewordInstalledOnFirstStart(t *testing.T) {
 	d := newWakewordTestDaemon(t)
@@ -268,26 +276,50 @@ func TestBundledWakewordInstalledOnFirstStart(t *testing.T) {
 	modelByID(t, d, "sim.wakeword.manual")
 }
 
-// Deleting the bundled word leaves the models directory behind, and that
-// directory is authoritative: the next start must not reinstall the word.
+// Deleting a bundled word leaves the models directory behind, and that
+// directory is authoritative: the next start must not reinstall the deleted
+// word, even after every bundled word is removed and the directory is empty.
 func TestBundledWakewordDeletionSurvivesRestart(t *testing.T) {
 	dir := t.TempDir()
 	d := newWakewordTestDaemonAt(t, dir)
 	d.startWakewordEngine()
-	modelByID(t, d, "word.personal")
-
-	if err := d.DeleteWakewordClassifier("word.personal"); err != nil {
+	artifacts, err := wakeword.BundledArtifacts()
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(d.classifierPath("word.personal")); !os.IsNotExist(err) {
+	for _, artifact := range artifacts {
+		modelByID(t, d, artifact.ID)
+	}
+
+	first := artifacts[0].ID
+	if err := d.DeleteWakewordClassifier(first); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(d.classifierPath(first)); !os.IsNotExist(err) {
 		t.Fatalf("deleted artifact is still present: %v", err)
 	}
 
 	restarted := newWakewordTestDaemonAt(t, dir)
 	restarted.startWakewordEngine()
 	for _, model := range restarted.wake.Models() {
-		if model.ID == "word.personal" {
+		if model.ID == first {
 			t.Fatalf("the deleted bundled word came back after restart: %+v", model)
+		}
+	}
+	for _, artifact := range artifacts[1:] {
+		modelByID(t, restarted, artifact.ID)
+		if err := restarted.DeleteWakewordClassifier(artifact.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	emptyRestarted := newWakewordTestDaemonAt(t, dir)
+	emptyRestarted.startWakewordEngine()
+	for _, artifact := range artifacts {
+		for _, model := range emptyRestarted.wake.Models() {
+			if model.ID == artifact.ID {
+				t.Fatalf("deleted bundled word %s came back on empty store restart: %+v", artifact.ID, model)
+			}
 		}
 	}
 }
@@ -303,8 +335,16 @@ func TestExplicitEmptyWakewordListSuppressesBundledWord(t *testing.T) {
 	if _, err := os.Stat(d.wakewordStore().Dir()); !os.IsNotExist(err) {
 		t.Fatalf("the store was seeded despite an explicit empty list: %v", err)
 	}
+	artifacts, err := wakeword.BundledArtifacts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundledIDs := make(map[string]bool, len(artifacts))
+	for _, artifact := range artifacts {
+		bundledIDs[artifact.ID] = true
+	}
 	for _, model := range d.wake.Models() {
-		if model.ID == "word.personal" {
+		if bundledIDs[model.ID] {
 			t.Fatalf("bundled word is listed despite an explicit empty list: %+v", model)
 		}
 	}

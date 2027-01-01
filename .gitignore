@@ -14,3 +14,4 @@ apps/dumbassistant/dumbassistant
 /capsulad
 /capsulad-cli
 /protogen
+wakeword-results/

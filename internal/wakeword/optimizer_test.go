@@ -611,8 +611,10 @@ func TestMineHardNegativesDeduplicatesRepeatedLocalWindows(t *testing.T) {
 
 // TestMineHardNegativesKeepsCorpusUnderRepeatedLocalBalance pins the real
 // corpus shape: 872 streams, ~96k canonical windows, a 900-window local block
-// repeated ~107 times to a 1:1 slice balance. The hard budget must still be
-// spent on corpus windows, not consumed by copies of a few local windows.
+// repeated ~107 times to a 1:1 slice balance. With full-pool canonical mining
+// (miningPoolCap >= canonical), each of the 900 distinct hard local windows can
+// occupy at most one slot and the remaining hard budget stays on corpus windows
+// instead of collapsing to repeated local views.
 func TestMineHardNegativesKeepsCorpusUnderRepeatedLocalBalance(t *testing.T) {
 	model := scoreByFirstFeature(t)
 	const streams, windowsPerStream = 872, 110
@@ -650,8 +652,13 @@ func TestMineHardNegativesKeepsCorpusUnderRepeatedLocalBalance(t *testing.T) {
 	if locals == 0 {
 		t.Fatal("no local window was selected even though every local window is the hardest")
 	}
-	if corpus := len(selected) - locals; corpus <= 400 {
-		t.Fatalf("hard set collapsed to local windows: only %d corpus windows of %d", corpus, len(selected))
+	if shape.Canonical <= miningPoolCap && locals != local {
+		t.Fatalf("full-pool mining selected %d distinct local windows, want all %d", locals, local)
+	}
+	wantMinCorpus := len(selected) - local
+	if corpusSelected := len(selected) - locals; corpusSelected < wantMinCorpus {
+		t.Fatalf("hard set collapsed to repeated local windows: only %d corpus windows of %d (want at least %d)",
+			corpusSelected, len(selected), wantMinCorpus)
 	}
 }
 

@@ -57,7 +57,7 @@ func main() {
 func run() error {
 	var (
 		inPath     = flag.String("in", "", "input file (.wav, or raw s16le 16 kHz mono); default stdin")
-		modelPath  = flag.String("model", "", "classifier artifact JSON (default: the bundled word)")
+		modelPath  = flag.String("model", "", "classifier artifact JSON (default: the bundled words)")
 		threshold  = flag.Float64("threshold", 0, "override the model's calibrated threshold (0 keeps it)")
 		quiet      = flag.Bool("quiet", false, "print only detections and the summary")
 		dumpPath   = flag.String("dump", "", "write every hop's exact scores to this file for diffing")
