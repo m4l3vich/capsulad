@@ -395,10 +395,23 @@ func TestPumpMicStopsAfterCancel(t *testing.T) {
 	}
 }
 
-// kw_params is claimed only for a wake-word activation when the operator opted
-// in, because that is the only capture that begins with the spoken keyword.
-// Touch and API turns start at the command — their 1 s pre-roll is room audio
-// ahead of it — and always send no_kw.
+func TestThirdPartyPlayerSnapshot(t *testing.T) {
+	choice := musicChoice{app: "other", id: "radio", state: "PLAYBACK_PLAYING", title: "News", artist: "Station", album: "Morning", position: 1250, duration: 9000}
+	var info clientpb.PlayerPlaybackInfo
+	choice.report(&info)
+	if info.Runner != nil || info.MediaState != clientpb.MediaState_MEDIA_STATE_PLAY || info.TrackMeta.Title != "News" || info.TrackMeta.Album != "Morning" || info.SeekableTrackState.Elapsed != 1.25 || info.SeekableTrackState.Duration.Value != 9 {
+		t.Fatalf("incorrect player snapshot: %v", &info)
+	}
+	choice.state = "PLAYBACK_PAUSED"
+	choice.app, choice.id = "org.capsulad.marusia", musicID
+	choice.report(&info)
+	if info.GetPhrasePlaylist() == nil || info.MediaState != clientpb.MediaState_MEDIA_STATE_STOP {
+		t.Fatalf("paused owner not preserved: %v", &info)
+	}
+}
+
+// Only a wake-word capture begins with the keyword. Touch and API turns
+// always send no_kw, even with pre-roll.
 func TestSpeechOptionsKeywordPolicy(t *testing.T) {
 	config := settings.Config{
 		Format:      vkclient.FormatWave,
@@ -624,6 +637,15 @@ func TestResolveSessionPrecedence(t *testing.T) {
 		t.Fatal("HasSession must report the file session")
 	}
 
+	for _, fallback := range []bool{false, true} {
+		cfg := base
+		cfg.DeviceID = "operator"
+		cfg.DeviceIDFallback = fallback
+		got, _, err := resolveSession(cfg)
+		if err != nil || (got.DeviceID == ":c:d:capsula_mini:vendor-device") != fallback {
+			t.Fatalf("file device fallback=%t: %v", fallback, err)
+		}
+	}
 	// An unreadable file leaves no session and reports a redacted cause.
 	denied := base
 	denied.SessionFile = filepath.Join(dir, "denied", "session.json")

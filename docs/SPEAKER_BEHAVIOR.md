@@ -211,10 +211,18 @@ feedback.
   repeating the request restarts it. Speaker mode stays on afterward. An administrator can
   change discoverability independently. Turning speaker mode off closes pairing and drops
   the source without powering down BLE. Disconnect alone retains the bond and preferences.
+- On connection and reconnection Marusia refreshes its alarm table and light
+  settings. A refresh does not change master volume or the saved daytime clock.
+  Night brightness follows the device timezone, including windows across midnight.
+  Turning night mode off, ending the window or stopping the assistant restores the
+  current daytime setting. A stock animation uses a temporary capture, not a
+  saved effect. Dismissal, interruption or completion releases it.
 - Clock owns Marusia alarm timing, the ringing indication and dismissal. When an alarm
   rings, Marusia resolves the current ringtone and streams it under a renewable lease.
   If startup or renewal fails, Clock plays its local chime while the alert remains active.
-  Dismissal cancels resolution or playback. Reminders use the local chime.
+  Dismissal cancels resolution or playback. Marusia alarm volume applies to
+  the stream and the chime. At zero the alarm is visual only. Reminders use
+  the local chime independently of alarm volume.
   The assistants present named framework ring states through the normal ring
   capture. Listening remains visibly lit at zero level. RK3308 Mini stock
   optionally replays the installed listening intro once, then selects a stock

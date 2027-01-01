@@ -64,7 +64,7 @@ func (t *sdkTransport) openControl(ctx context.Context, endpoint *url.URL, secre
 	return conn, nil
 }
 
-func (c *Client) WatchControl(ctx context.Context, capabilitiesHex string, handle func(context.Context, Command) error) error {
+func (c *Client) WatchControl(ctx context.Context, capabilitiesHex string, connected func(context.Context), handle func(context.Context, Command) error) error {
 	if handle == nil {
 		return errors.New("vkclient: nil control handler")
 	}
@@ -85,6 +85,12 @@ func (c *Client) WatchControl(ctx context.Context, capabilitiesHex string, handl
 		return err
 	}
 	defer conn.CloseNow()
+	if connected != nil {
+		link, cancel := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() { defer close(done); connected(link) }()
+		defer func() { cancel(); <-done }()
+	}
 	for {
 		op, frame, err := conn.ReadMessage(ctx)
 		if err != nil {
@@ -214,7 +220,7 @@ func (c *Client) SendEvent(ctx context.Context, command Command, opts SpeechOpti
 	}
 	if opts.Player != nil && opts.Player.PlaybackInfo != nil {
 		info := opts.Player.PlaybackInfo
-		if info.Runner != nil {
+		if info.Runner != nil || info.TrackMeta != nil {
 			player := map[string]any{}
 			if info.MediaState == clientpb.MediaState_MEDIA_STATE_PLAY {
 				player["state"] = "PLAY"

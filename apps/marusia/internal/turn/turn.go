@@ -176,8 +176,10 @@ type Options struct {
 	PreOpenDrops func() int
 	Player       Player
 	Execute      func(context.Context, vkclient.Command) error
-	Indicator    Indicator
-	Logf         func(format string, args ...any)
+	// Commands left excludes the current step. Empty ID clears progress.
+	CommandProgress func(id string, executed, left int, tts bool)
+	Indicator       Indicator
+	Logf            func(format string, args ...any)
 
 	NoSpeechTimeout time.Duration
 	MaxSpeech       time.Duration
@@ -388,12 +390,14 @@ func Run(ctx context.Context, opts Options) (result Result) {
 		return true
 	}
 
+	var phraseID string
 	handleEvent := func(event *vkclient.Event) {
 		if event == nil {
 			return
 		}
 		switch event.Kind {
 		case vkclient.EventInit:
+			phraseID = event.PhraseID
 			if opts.PhraseOpened != nil {
 				opts.PhraseOpened()
 			}
@@ -600,7 +604,17 @@ func Run(ctx context.Context, opts Options) (result Result) {
 			Text: text, PlayedURL: playURL, Finish: finish}
 	}
 	acted := false
-	for _, command := range commands {
+	if opts.CommandProgress != nil && len(commands) > 0 {
+		defer opts.CommandProgress("", 0, 0, false)
+	}
+	for i, command := range commands {
+		if opts.CommandProgress != nil {
+			id := command.PhraseID
+			if id == "" {
+				id = phraseID
+			}
+			opts.CommandProgress(id, i, len(commands)-i-1, command.Kind == vkclient.CommandPlayURL && !command.Media)
+		}
 		if ctx.Err() != nil {
 			return Result{Outcome: Dismissed, Text: text, PlayedURL: playURL}
 		}

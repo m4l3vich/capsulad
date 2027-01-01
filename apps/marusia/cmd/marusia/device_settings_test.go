@@ -16,7 +16,7 @@ type settingsTestCall struct {
 }
 
 func (f *settingsTestCall) CallJSON(_ context.Context, app, service, method string, request, response any, _ time.Duration) error {
-	if app == "" && service == "capsulad.framework.v1.AssistantService" && method == "ControlSpeaker" {
+	if app == "" && service == assistantRPC && (method == "ControlSpeaker" || method == "SetAssistantLights") {
 		f.requests = append(f.requests, request.(map[string]any))
 		return nil
 	}
@@ -62,7 +62,11 @@ func TestStockBluetoothRequiresVoiceTurn(t *testing.T) {
 
 func TestStockAlarmTable(t *testing.T) {
 	f := &settingsTestCall{}
-	err := replaceStockRings(context.Background(), f, alarmPrefix, []stockAlarm{{ID: "off"}, {ID: "once", Enabled: true, First: 100}, {ID: "weekly", Enabled: true, Weekdays: []int{0, 6}, Seconds: 3600}})
+	var stock stockSettings
+	if err := stock.profile(context.Background(), f, "general", []byte(`{"alarm_volume":40,"master_volume":85,"clock_enabled":false,"revision":3}`), true, ""); err != nil || len(f.requests) != 0 {
+		t.Fatalf("background profile changed local controls: %v %v", err, f.requests)
+	}
+	err := stock.replaceAlarms(context.Background(), f, []stockAlarm{{ID: "off"}, {ID: "once", Enabled: true, First: 100}, {ID: "weekly", Enabled: true, Weekdays: []int{0, 6}, Seconds: 3600}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,16 +75,58 @@ func TestStockAlarmTable(t *testing.T) {
 		t.Fatalf("alarm schedule: %v", rings)
 	}
 	for _, ring := range rings {
-		if ring.Music != "marusia:alarm" {
+		if ring.Music != "marusia:alarm" || ring.Gain != .4 || ring.Silent {
 			t.Fatalf("alarm music selector: %v", ring)
 		}
 	}
+	for _, raw := range []string{`{"alarm_volume":0,"revision":4}`, `{"alarm_volume":99,"revision":3}`} {
+		if err := stock.profile(context.Background(), f, "general", []byte(raw), false, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(f.requests) != 2 || !f.requests[1]["alarms"].([]managedRing)[0].Silent {
+		t.Fatalf("silent or stale update: %v", f.requests)
+	}
 	f = &settingsTestCall{}
-	if err := replaceStockRings(context.Background(), f, reminderPrefix, []stockAlarm{{ID: "r", Enabled: true, First: 100}}); err != nil {
+	if err := replaceStockRings(context.Background(), f, reminderPrefix, []stockAlarm{{ID: "r", Enabled: true, First: 100}}, stock.alarmVolume); err != nil {
 		t.Fatal(err)
 	}
-	if rings := f.requests[0]["alarms"].([]managedRing); len(rings) != 1 || rings[0].Music != "" {
+	if rings := f.requests[0]["alarms"].([]managedRing); len(rings) != 1 || rings[0].Music != "" || rings[0].Silent {
 		t.Fatalf("reminder received alarm music: %v", rings)
+	}
+}
+
+func TestClockProfiles(t *testing.T) {
+	f := &settingsTestCall{}
+	var s stockSettings
+	apply := func(group, raw string) error {
+		return s.profile(context.Background(), f, group, []byte(raw), false, "")
+	}
+	if err := apply("general", `{"clock_brightness":-1,"clock_night_brightness":15}`); err != nil || f.requests[0]["clockAutomatic"] != true || f.requests[0]["clockBrightness"] != nil {
+		t.Fatalf("auto: %v %v", f.requests, err)
+	}
+	if err := apply("night_mode", `{"revision":7,"scheduled":true,"start_at":79200,"stop_at":36000}`); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.requests[1]["clockNight"]; !reflect.DeepEqual(got, map[string]any{"startSeconds": 79200, "stopSeconds": 36000, "brightness": .15}) {
+		t.Fatalf("schedule: %v", got)
+	}
+	if err := apply("night_mode", `{"revision":6,"enabled":false}`); err != nil || len(f.requests) != 2 {
+		t.Fatal("stale revision changed the clock")
+	}
+	if err := apply("general", `{"clock_brightness":0,"clock_night_brightness":-1}`); err != nil || f.requests[2]["clockAutomatic"] != false || f.requests[2]["clockBrightness"] != float64(0) || f.requests[2]["clockNight"].(map[string]any)["brightness"] != nil {
+		t.Fatalf("manual off vs automatic: %v %v", f.requests, err)
+	}
+	for group, raw := range map[string]string{"general": `{"clock_brightness":-2}`, "night_mode": `{"scheduled":true,"start_at":0,"stop_at":86400}`} {
+		if apply(group, raw) == nil || len(f.requests) != 3 {
+			t.Fatalf("applied bad %s", group)
+		}
+	}
+	if err := apply("general", `{"master_volume":70}`); err == nil {
+		t.Fatal("push changed volume without a conversation")
+	}
+	if err := apply("night_mode", `{"revision":8,"enabled":false}`); err != nil || f.requests[3]["clockNight"].(map[string]any)["enabled"] != false {
+		t.Fatalf("night mode release: %v", err)
 	}
 }
 

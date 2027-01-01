@@ -170,9 +170,11 @@ type app struct {
 	protocolKey  protocolKey
 	active       *activeTurn
 	pendingInput string
-	queue        chan activationJob
-	sessionOnce  sync.Once
-	serialOnce   sync.Once
+	// Control pushes execute serially. A local turn has its own cancel.
+	cancelAnimation context.CancelFunc
+	queue           chan activationJob
+	sessionOnce     sync.Once
+	serialOnce      sync.Once
 	// plaintextOnce keeps the insecure-endpoint warning to one line per
 	// process, the first time a selected configuration would send a
 	// credential over http://.
@@ -489,7 +491,7 @@ func (a *app) applySettings(changed *capsulad.SettingsChanged) {
 	a.logSerialSource(config)
 	a.logPlaintextWarning(config)
 	log.Printf("marusia: settings applied; %s", a.summary())
-	if configChanged && a.client != nil {
+	if (firstSnapshot || configChanged) && a.client != nil {
 		a.startAsync(func() {
 			a.protocolMu.Lock()
 			defer a.protocolMu.Unlock()
@@ -545,10 +547,15 @@ func (a *app) action(action *capsulad.ActionInvoked) {
 func (a *app) dismiss() {
 	a.mu.Lock()
 	active := a.active
+	animation := a.cancelAnimation
 	a.pendingInput = ""
 	a.mu.Unlock()
 	if active == nil || active.cancel == nil {
-		log.Printf("marusia: dismiss ignored; no active turn")
+		if animation != nil {
+			animation()
+		} else {
+			log.Printf("marusia: dismiss ignored; no active turn")
+		}
 		return
 	}
 	log.Printf("marusia: activation=%s dismissed", active.activationID)
@@ -851,8 +858,9 @@ func (a *app) runActivation(activation *capsulad.Activation) {
 			PhraseOpened: func() {
 				openOnce.Do(func() { close(opened) })
 			},
-			PreOpenDrops: func() int { return int(preOpenDropped.Load()) },
-			Execute:      dev.execute,
+			PreOpenDrops:    func() int { return int(preOpenDropped.Load()) },
+			Execute:         dev.execute,
+			CommandProgress: a.commandProgress,
 			Player: &speaker{
 				client:         a.client,
 				fetch:          a.fetch,
@@ -1005,7 +1013,7 @@ func resolveSession(config settings.Config) (settings.Config, string, error) {
 	}
 	config.SessionID = vendor.SessionID
 	config.SessionSecret = vendor.Secret
-	if config.DeviceID == "" {
+	if vendor.DeviceID != "" && (config.DeviceID == "" || config.DeviceIDFallback) {
 		config.DeviceID = vendor.DeviceID
 	}
 	return config, "vendor session file", nil

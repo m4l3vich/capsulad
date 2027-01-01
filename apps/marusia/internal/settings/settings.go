@@ -271,15 +271,16 @@ type Config struct {
 	// SerialSource labels where Serial came from (SerialSourceSettings,
 	// SerialSourceEnv, SerialSourceFramework or SerialSourceCPUInfo) and is ""
 	// when no serial was resolved.
-	SerialSource  string
-	DeviceID      string
-	SessionID     string
-	SessionSecret string
-	SessionFile   string
-	Format        vkclient.AudioFormat
-	ClientVersion string
-	Keyword       string
-	HWID          string
+	SerialSource     string
+	DeviceID         string
+	DeviceIDFallback bool
+	SessionID        string
+	SessionSecret    string
+	SessionFile      string
+	Format           vkclient.AudioFormat
+	ClientVersion    string
+	Keyword          string
+	HWID             string
 	// KeywordMode is KeywordModeNoKeyword or KeywordModeParams.
 	KeywordMode string
 	// CapabilitiesJSON is the validated payload of
@@ -469,6 +470,7 @@ func Build(values Values, fallback Fallback) (Config, []string, error) {
 		Serial:           serial,
 		SerialSource:     serialSource,
 		DeviceID:         deviceID,
+		DeviceIDFallback: strings.TrimSpace(values.DeviceID) == "",
 		SessionID:        strings.TrimSpace(values.SessionID),
 		SessionSecret:    strings.TrimSpace(values.SessionSecret),
 		SessionFile:      strings.TrimSpace(values.SessionFile),

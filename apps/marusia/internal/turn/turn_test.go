@@ -194,6 +194,8 @@ func (p recordingPlayer) Play(_ context.Context, url string) error {
 
 func TestTurnExecutesCommandsInOrderAndListens(t *testing.T) {
 	stream := newFakeStream(nil)
+	stream.events <- &vkclient.Event{Kind: vkclient.EventInit, PhraseID: "phrase"}
+	var steps []bool
 	stream.onEOS = func() {
 		stream.events <- &vkclient.Event{Kind: vkclient.EventCommands, Commands: []vkclient.Command{
 			{Kind: vkclient.CommandPlayURL, URL: "first"},
@@ -212,6 +214,16 @@ func TestTurnExecutesCommandsInOrderAndListens(t *testing.T) {
 		Endpoint: &fakeEndpoint{stream: stream}, Chunks: chunks,
 		CaptureDone: func() { captureClosed = true },
 		Player:      recordingPlayer{events: &events},
+		CommandProgress: func(id string, done, left int, tts bool) {
+			if id == "" {
+				if len(steps) != 4 {
+					t.Fatal("progress cleared early")
+				}
+			} else if id != "phrase" || done != len(steps) || left != 3-done {
+				t.Fatalf("progress: %s %d %d", id, done, left)
+			}
+			steps = append(steps, tts)
+		},
 		Execute: func(_ context.Context, cmd vkclient.Command) error {
 			if !captureClosed {
 				return errors.New("command ran while microphone was open")
@@ -225,6 +237,9 @@ func TestTurnExecutesCommandsInOrderAndListens(t *testing.T) {
 	}
 	if got := strings.Join(events, ","); got != "play:first,send_event,play:second,listen" {
 		t.Fatalf("command order = %q", got)
+	}
+	if len(steps) != 5 || !steps[0] || steps[1] || !steps[2] || steps[3] || steps[4] {
+		t.Fatalf("wrong TTS state: %v", steps)
 	}
 }
 

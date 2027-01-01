@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"capsulad/apps/marusia/internal/settings"
@@ -27,6 +28,8 @@ type deviceControl struct {
 	cancel       context.CancelFunc
 	done         chan struct{}
 	settingsMu   sync.Mutex
+	stock        stockSettings
+	executing    atomic.Pointer[clientpb.PhraseExecuting]
 	// Accessed only by the serialized activation worker, under protocolMu.
 	next dialogState
 }
@@ -50,10 +53,18 @@ func newDevice(a *app, p *vkclient.Client, cfg settings.Config, id string) *devi
 	return &device{a: a, protocol: p, config: cfg, conversationID: id, active: true}
 }
 
-func (c *deviceControl) stopLocked() {
+func (a *app) stopControlLocked() {
+	c := &a.control
 	if c.cancel != nil {
 		c.cancel()
 		<-c.done
+		c.settingsMu.Lock()
+		hadNight := c.stock.night != nil
+		c.stock = stockSettings{}
+		c.settingsMu.Unlock()
+		if hadNight && a.ctx.Err() == nil {
+			_ = a.client.CallJSON(a.ctx, "", assistantRPC, "SetAssistantLights", map[string]any{"clockNight": map[string]any{"enabled": false}}, nil, 2*time.Second)
+		}
 		c.cancel, c.done, c.protocol = nil, nil, nil
 	}
 }
@@ -62,7 +73,7 @@ func (a *app) stopControl() {
 	c := &a.control
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.stopLocked()
+	a.stopControlLocked()
 	a.music.stop()
 }
 
@@ -77,7 +88,7 @@ func (a *app) startControl(p *vkclient.Client, cfg settings.Config) {
 	if c.protocol == p && c.capabilities == token {
 		return
 	}
-	c.stopLocked()
+	a.stopControlLocked()
 	ctx, cancel := context.WithCancel(a.ctx)
 	done := make(chan struct{})
 	c.cancel, c.done, c.protocol, c.capabilities = cancel, done, p, token
@@ -87,7 +98,7 @@ func (a *app) startControl(p *vkclient.Client, cfg settings.Config) {
 		delay := time.Second
 		for ctx.Err() == nil {
 			opened := time.Now()
-			err := p.WatchControl(ctx, token, d.execute)
+			err := p.WatchControl(ctx, token, d.refreshSettings, d.execute)
 			if ctx.Err() != nil || vkclient.IsCode(err, vkclient.CodeUnauthenticated) || vkclient.IsCode(err, vkclient.CodePermissionDenied) {
 				return
 			}
@@ -193,7 +204,7 @@ func (a *app) fillSpeechState(parent context.Context, opts *vkclient.SpeechOptio
 func (a *app) snapshotSpeaker(parent context.Context, opts *vkclient.SpeechOptions) {
 	ctx, cancel := context.WithTimeout(parent, 500*time.Millisecond)
 	defer cancel()
-	state := &clientpb.PlatformSpecific_Capsula{MicOn: true}
+	state := &clientpb.PlatformSpecific_Capsula{MicOn: true, PhraseExecuting: a.control.executing.Load()}
 	opts.State = state
 	info := &clientpb.PlayerPlaybackInfo{MediaState: clientpb.MediaState_MEDIA_STATE_STOP}
 	opts.Player = &clientpb.PlayerData{PlaybackInfo: info}
@@ -204,6 +215,9 @@ func (a *app) snapshotSpeaker(parent context.Context, opts *vkclient.SpeechOptio
 	}
 	if lights, err := a.client.AssistantLights(ctx); err == nil && lights.Clock {
 		state.ClockBrightness = int32(math.Round(float64(lights.ClockBrightness) * 100))
+		if lights.ClockAutomatic {
+			state.ClockBrightness = -1
+		}
 	}
 	var metadata struct {
 		Model string `json:"model"`
@@ -211,29 +225,51 @@ func (a *app) snapshotSpeaker(parent context.Context, opts *vkclient.SpeechOptio
 	if a.client.CallJSON(ctx, "", deviceService, "GetInfo", nil, &metadata, 500*time.Millisecond) == nil {
 		opts.Brand = metadata.Model
 	}
-	player := a.music.state()
-	if player["present"] == true {
-		title, _ := player["title"].(string)
-		artist, _ := player["artist"].(string)
-		info.TrackMeta = &clientpb.PlayerTrackMeta{Title: title, Artist: artist}
+	selected, err := a.selectedMusic(ctx)
+	if err == nil && selected != nil && selected.state != "bluetooth" {
+		selected.report(info)
+	} else if bt, err := a.client.BluetoothMediaState(ctx); err == nil && (bt.ObservedPlaying || bt.ObservedPaused) {
+		info.Runner = &clientpb.PlayerPlaybackInfo_Bluetooth{Bluetooth: &clientpb.PlayerRunnerBluetooth{}}
+		reportTrack(info, bt.Title, bt.Artist, bt.Album, uint64(bt.DurationMS), uint64(bt.PositionMS), bt.ObservedPlaying)
+	} else if player := a.music.state(); player["present"] == true {
+		// AppBus enumeration can time out. Local playback remains observable.
 		info.Runner = &clientpb.PlayerPlaybackInfo_PhrasePlaylist{PhrasePlaylist: &clientpb.PlayerRunnerPhrasePlaylist{}}
-		if player["playing"] == true {
-			info.MediaState = clientpb.MediaState_MEDIA_STATE_PLAY
-		}
-	}
-	if info.MediaState != clientpb.MediaState_MEDIA_STATE_PLAY {
-		if bt, err := a.client.BluetoothMediaState(ctx); err == nil && (bt.ObservedPlaying || bt.ObservedPaused && info.TrackMeta == nil) {
-			info.Runner = &clientpb.PlayerPlaybackInfo_Bluetooth{Bluetooth: &clientpb.PlayerRunnerBluetooth{}}
-			info.TrackMeta = &clientpb.PlayerTrackMeta{Title: bt.Title, Artist: bt.Artist, Album: bt.Album}
-			if bt.DurationMS > 0 {
-				duration := wrapperspb.Double(float64(bt.DurationMS) / 1000)
-				info.TrackMeta.Duration = duration
-				info.SeekableTrackState = &clientpb.PlayerSeekableTrackState{Elapsed: float64(bt.PositionMS) / 1000, Duration: duration}
-			}
-			if bt.ObservedPlaying {
-				info.MediaState = clientpb.MediaState_MEDIA_STATE_PLAY
-			}
-		}
+		reportTrack(info, player["title"].(string), player["artist"].(string), "", player["durationMs"].(uint64), player["positionMs"].(uint64), player["playing"] == true)
 	}
 	opts.MediaState = info.MediaState
+}
+
+func (choice *musicChoice) report(info *clientpb.PlayerPlaybackInfo) {
+	if choice.app == "org.capsulad.marusia" && choice.id == musicID {
+		info.Runner = &clientpb.PlayerPlaybackInfo_PhrasePlaylist{PhrasePlaylist: &clientpb.PlayerRunnerPhrasePlaylist{}}
+	}
+	// The protocol has no generic runner. Never label another provider as
+	// Spotify, Bluetooth or a playlist started by this phrase.
+	reportTrack(info, choice.title, choice.artist, choice.album, choice.duration, choice.position, choice.state == "PLAYBACK_PLAYING" || choice.state == "PLAYBACK_BUFFERING")
+}
+
+func reportTrack(info *clientpb.PlayerPlaybackInfo, title, artist, album string, duration, position uint64, playing bool) {
+	info.TrackMeta = &clientpb.PlayerTrackMeta{Title: title, Artist: artist, Album: album}
+	if duration > 0 {
+		seconds := wrapperspb.Double(float64(duration) / 1000)
+		info.TrackMeta.Duration = seconds
+		info.SeekableTrackState = &clientpb.PlayerSeekableTrackState{Elapsed: float64(min(position, duration)) / 1000, Duration: seconds}
+	}
+	if playing {
+		info.MediaState = clientpb.MediaState_MEDIA_STATE_PLAY
+	} else {
+		info.MediaState = clientpb.MediaState_MEDIA_STATE_STOP
+	}
+}
+
+func (a *app) commandProgress(id string, executed, left int, tts bool) {
+	if id == "" {
+		a.control.executing.Store(nil)
+		return
+	}
+	state := &clientpb.PhraseExecuting{PhraseId: id, CommandsExecuted: int32(executed), CommandsLeft: int32(left)}
+	if tts {
+		state.CurrentCommandType = clientpb.PhraseExecuting_COMMAND_TYPE_TTS
+	}
+	a.control.executing.Store(state)
 }

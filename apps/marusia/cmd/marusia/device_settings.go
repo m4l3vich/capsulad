@@ -235,8 +235,6 @@ func (a *app) updateAlarmRingtone(ctx context.Context, payload []byte) error {
 			return errors.New("invalid alarm ringtone ID")
 		}
 	}
-	a.control.settingsMu.Lock()
-	defer a.control.settingsMu.Unlock()
 	a.mu.Lock()
 	current, revision := a.values.AlarmRingtone, a.revision
 	a.mu.Unlock()
@@ -303,89 +301,34 @@ func (d *device) settingsCommand(ctx context.Context, cmd vkclient.Command) erro
 			return errors.New("invalid volume level")
 		}
 		return d.a.client.CallJSON(ctx, "", "capsulad.framework.v1.AssistantService", "ControlSpeaker", map[string]any{"conversationId": d.conversationID, "setVolume": float64(*v.Level) / 100}, nil, 5*time.Second)
-	case "general_settings_v1":
+	case "general_settings_v1", "night_mode_settings_v1":
 		var payload struct {
-			Settings *struct {
-				MasterVolume    *int  `json:"master_volume"`
-				ClockEnabled    *bool `json:"clock_enabled"`
-				ClockBrightness *int  `json:"clock_brightness"`
-			} `json:"settings"`
+			Settings json.RawMessage `json:"settings"`
 		}
-		if err := json.Unmarshal(cmd.Payload, &payload); err != nil || payload.Settings == nil {
-			return errors.New("invalid general settings")
+		if json.Unmarshal(cmd.Payload, &payload) != nil || len(payload.Settings) == 0 {
+			return errors.New("missing device settings")
 		}
-		s := payload.Settings
-		if s.MasterVolume != nil {
-			if *s.MasterVolume < 0 || *s.MasterVolume > 100 {
-				return errors.New("invalid master volume")
-			}
-			if !d.active || d.conversationID == "" {
-				return errors.New("speaker control requires an active voice turn")
-			}
-		}
-		if s.ClockBrightness != nil && (*s.ClockBrightness < 0 || *s.ClockBrightness > 100) {
-			return errors.New("invalid clock brightness")
-		}
-		if s.ClockEnabled == nil && s.ClockBrightness == nil && s.MasterVolume == nil {
-			return errors.New("no supported general settings")
-		}
-		if s.ClockEnabled != nil || s.ClockBrightness != nil {
-			request := make(map[string]any)
-			if s.ClockEnabled != nil {
-				request["clock"] = *s.ClockEnabled
-			}
-			if s.ClockBrightness != nil {
-				request["clockBrightness"] = float64(*s.ClockBrightness) / 100
-			}
-			if err := d.a.client.CallJSON(ctx, "", "capsulad.framework.v1.AssistantService", "SetAssistantLights", request, nil, 5*time.Second); err != nil {
-				return err
-			}
-		}
-		if s.MasterVolume != nil {
-			return d.a.client.CallJSON(ctx, "", "capsulad.framework.v1.AssistantService", "ControlSpeaker", map[string]any{"conversationId": d.conversationID, "setVolume": float64(*s.MasterVolume) / 100}, nil, 5*time.Second)
-		}
-		return nil
+		return d.applyProfile(ctx, strings.TrimSuffix(cmd.TypeURL, "_settings_v1"), payload.Settings)
+	case "led_animation", "led_digits_animation":
+		return d.stockLEDAnimationCommand(ctx, cmd)
 	case "night_light_settings_v1":
 		var payload struct {
-			Settings *struct {
-				Enabled *bool  `json:"enabled"`
-				Mode    string `json:"mode"`
-				Color   string `json:"color"`
-			} `json:"settings"`
+			Settings json.RawMessage `json:"settings"`
 		}
-		if err := json.Unmarshal(cmd.Payload, &payload); err != nil || payload.Settings == nil || payload.Settings.Enabled == nil {
+		if json.Unmarshal(cmd.Payload, &payload) != nil {
 			return errors.New("invalid night light settings")
 		}
-		s := payload.Settings
-		if *s.Enabled {
-			if s.Mode != "" && s.Mode != "static" {
-				return errors.New("unsupported night light mode")
-			}
-			if len(s.Color) != 7 || s.Color[0] != '#' {
-				return errors.New("unsupported night light color")
-			}
-			if _, err := strconv.ParseUint(s.Color[1:], 16, 24); err != nil {
-				return errors.New("unsupported night light color")
-			}
-			snapshot := struct {
-				Revision json.RawMessage `json:"revision"`
-			}{Revision: json.RawMessage(`"0"`)}
-			if err := d.a.client.CallJSON(ctx, "capsulad.ring", "capsulad.contracts.ring.v1.RingService", "GetSettings", struct{}{}, &snapshot, 5*time.Second); err != nil {
-				return err
-			}
-			request := map[string]any{
-				"expectedRevision": snapshot.Revision,
-				"values":           map[string]any{"effect": "static", "palette": s.Color},
-				"updateFields":     []string{"effect", "palette"},
-			}
-			if err := d.a.client.CallJSON(ctx, "capsulad.ring", "capsulad.contracts.ring.v1.RingService", "UpdateSettings", request, nil, 5*time.Second); err != nil {
-				return err
-			}
-		}
-		_, err := d.a.client.SetAssistantLights(ctx, s.Enabled, nil)
-		return err
+		d.a.control.settingsMu.Lock()
+		defer d.a.control.settingsMu.Unlock()
+		return d.nightLight(ctx, payload.Settings)
 	case "alarm_music_settings_v1":
-		return d.a.updateAlarmRingtone(ctx, cmd.Payload)
+		d.a.control.settingsMu.Lock()
+		defer d.a.control.settingsMu.Unlock()
+		if err := d.a.updateAlarmRingtone(ctx, cmd.Payload); err != nil {
+			return err
+		}
+		d.a.control.stock.changed("alarm_music")
+		return nil
 	case "alarms_settings_v1", "reminder", "reminder_cancel", "reminder_stop_ringing":
 		return d.alarmCommand(ctx, cmd)
 	default:

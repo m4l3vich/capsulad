@@ -27,15 +27,17 @@ type stockAlarm struct {
 }
 
 type managedRing struct {
-	ID      string `json:"alarmId"`
-	At      int64  `json:"triggerUnixMs,string"`
-	Days    uint32 `json:"weekdayMask,omitempty"`
-	Seconds int64  `json:"localTimeSeconds,omitempty"`
-	Label   string `json:"label"`
-	Music   string `json:"musicQuery,omitempty"`
+	ID      string  `json:"alarmId"`
+	At      int64   `json:"triggerUnixMs,string"`
+	Days    uint32  `json:"weekdayMask,omitempty"`
+	Seconds int64   `json:"localTimeSeconds,omitempty"`
+	Label   string  `json:"label"`
+	Music   string  `json:"musicQuery,omitempty"`
+	Gain    float64 `json:"gain,omitempty"`
+	Silent  bool    `json:"silent,omitempty"`
 }
 
-func replaceStockRings(ctx context.Context, c settingsCall, prefix string, items []stockAlarm) error {
+func replaceStockRings(ctx context.Context, c settingsCall, prefix string, items []stockAlarm, volume *int) error {
 	rings := make([]managedRing, 0, len(items))
 	for _, a := range items {
 		if !a.Enabled {
@@ -48,6 +50,9 @@ func replaceStockRings(ctx context.Context, c settingsCall, prefix string, items
 		if prefix == reminderPrefix {
 			r.Label = "Marusia reminder"
 			r.Music = ""
+		} else if volume != nil {
+			r.Gain = float64(*volume) / 100
+			r.Silent = *volume == 0
 		}
 		for _, day := range a.Weekdays {
 			if day < 0 || day > 6 {
@@ -80,7 +85,7 @@ func (d *device) alarmCommand(ctx context.Context, cmd vkclient.Command) error {
 		if json.Unmarshal(cmd.Payload, &table) != nil || table.Alarms == nil {
 			return errors.New("invalid alarm table")
 		}
-		return replaceStockRings(ctx, c, alarmPrefix, table.Alarms)
+		return d.a.control.stock.replaceAlarms(ctx, c, table.Alarms)
 	case "reminder", "reminder_cancel":
 		// Both commands invalidate the server snapshot; neither contains an item.
 		list, err := d.protocol.Reminders(ctx)
@@ -95,7 +100,7 @@ func (d *device) alarmCommand(ctx context.Context, cmd vkclient.Command) error {
 			}
 			alarms = append(alarms, a)
 		}
-		return replaceStockRings(ctx, c, reminderPrefix, alarms)
+		return replaceStockRings(ctx, c, reminderPrefix, alarms, nil)
 	case "reminder_stop_ringing":
 		var out struct {
 			Alarms []struct{ OwnerAppID, ManagedAlarmID, AlertID string }
