@@ -1702,6 +1702,78 @@ func TestDeployMigrationFailureRestartsPreviousStack(t *testing.T) {
 	if body, err := os.ReadFile(filepath.Join(dataDir, daemonBinaryName)); err != nil || string(body) != old {
 		t.Fatalf("previous daemon not left in place: %q, %v", body, err)
 	}
+	if _, err := os.Stat(filepath.Join(dataDir, appliedMigrationsFileName)); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("failed migration recorded an applied hash: %v", err)
+	}
+}
+
+// Re-deploying a bundle with an identical migration directory skips the script
+// by SHA-256 hash; changing the script (or a helper beside it) runs it again.
+func TestDeployMigrationHashDeduplication(t *testing.T) {
+	sameFilesystemHook(t, false)
+	dataDir, bundle, initDir := t.TempDir(), t.TempDir(), t.TempDir()
+	writeTestFile(t, dataDir, daemonBinaryName, deployFakeScript, 0o755)
+	writeTestFile(t, bundle, daemonBinaryName, deployFakeScript, 0o755)
+	initScript := filepath.Join(initDir, bootHookName)
+	writeTestFile(t, initDir, bootHookName, "#!/bin/sh\nexit 0\n", 0o755)
+	stockBundleFixture(t, bundle, dataDir, initScript)
+
+	runs := filepath.Join(dataDir, "migration-runs")
+	writeTestFile(t, bundle, "migration/migrate.sh",
+		"#!/bin/sh\nprintf 'v1 %s\\n' \"$CAPSULAD_MIGRATION_SHA256\" >> \"$CAPSULAD_DATA_DIR/migration-runs\"\n", 0o755)
+
+	out1, err := captureStdout(t, func() error {
+		return runDeploy([]string{bundle, "-init-script", initScript}, dataDir, "")
+	})
+	if err != nil {
+		t.Fatalf("first deploy: %v\n%s", err, out1)
+	}
+	if !strings.Contains(out1, "completed") {
+		t.Fatalf("first deploy output = %s", out1)
+	}
+
+	// Second deploy with identical migration: skipped via migrations.applied.
+	out2, err := captureStdout(t, func() error {
+		return runDeploy([]string{bundle, "-init-script", initScript}, dataDir, "")
+	})
+	if err != nil {
+		t.Fatalf("second deploy: %v\n%s", err, out2)
+	}
+	if !strings.Contains(out2, "already applied") {
+		t.Fatalf("second deploy did not skip identical migration:\n%s", out2)
+	}
+
+	// Updating the migration script changes its SHA-256 and runs it once.
+	writeTestFile(t, bundle, "migration/migrate.sh",
+		"#!/bin/sh\nprintf 'v2 %s\\n' \"$CAPSULAD_MIGRATION_SHA256\" >> \"$CAPSULAD_DATA_DIR/migration-runs\"\n", 0o755)
+	out3, err := captureStdout(t, func() error {
+		return runDeploy([]string{bundle, "-init-script", initScript}, dataDir, "")
+	})
+	if err != nil {
+		t.Fatalf("third deploy: %v\n%s", err, out3)
+	}
+	if !strings.Contains(out3, "completed") {
+		t.Fatalf("third deploy did not run updated migration:\n%s", out3)
+	}
+
+	raw, err := os.ReadFile(runs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 2 || !strings.HasPrefix(lines[0], "v1 ") || !strings.HasPrefix(lines[1], "v2 ") {
+		t.Fatalf("migration runs = %q, want v1 once then v2 once", string(raw))
+	}
+	if lines[0][3:] == lines[1][3:] || len(lines[0][3:]) != 64 || len(lines[1][3:]) != 64 {
+		t.Fatalf("unexpected CAPSULAD_MIGRATION_SHA256 values: %v", lines)
+	}
+	applied, err := readAppliedMigrations(filepath.Join(dataDir, appliedMigrationsFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(applied) != 2 || !applied[lines[0][3:]] || !applied[lines[1][3:]] {
+		t.Fatalf("applied ledger = %+v, want both hashes", applied)
+	}
 }
 
 func TestDeployRejectsMigrationWithoutRestart(t *testing.T) {

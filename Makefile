@@ -241,7 +241,7 @@ installer:
 
 .PHONY: installer-artifacts
 installer-artifacts:
-	@sh tools/release.sh local-installer --platform "$(PLATFORM)" --profile "$(PROFILE)" --version "$(VERSION)"
+	@sh tools/release.sh local-installer --platform "$(PLATFORM)" --profile "$(PROFILE)" --version "$(VERSION)" $(if $(MIGRATION_SCRIPT),--migration-script "$(MIGRATION_SCRIPT)",)
 
 # Complete device core: both binaries, the shared runtime, script hosts and the trainer.
 _core: capsulad capsulad-cli native interpreter capsulad-waketrain

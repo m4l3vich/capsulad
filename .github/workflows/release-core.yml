@@ -108,10 +108,11 @@ jobs:
           VERSION: ${{ needs.meta.outputs.version }}
         run: |
           set -euo pipefail
-          tools/release.sh core --libc gnu --platform mini-rockchip-stock --out dist --version "$VERSION"
-          tools/release.sh core --libc gnu --platform fat-rockchip-stock --out dist --version "$VERSION"
-          tools/release.sh core --libc gnu --platform mini-amlogic-stock --out dist --version "$VERSION"
-          tools/release.sh core --libc musl --platform mini-amlogic-alpine --out dist --version "$VERSION"
+          MIGRATION=deploy/migrations/v1.1.0-bundled-wakewords.sh
+          tools/release.sh core --libc gnu --platform mini-rockchip-stock --out dist --version "$VERSION" --migration-script "$MIGRATION"
+          tools/release.sh core --libc gnu --platform fat-rockchip-stock --out dist --version "$VERSION" --migration-script "$MIGRATION"
+          tools/release.sh core --libc gnu --platform mini-amlogic-stock --out dist --version "$VERSION" --migration-script "$MIGRATION"
+          tools/release.sh core --libc musl --platform mini-amlogic-alpine --out dist --version "$VERSION" --migration-script "$MIGRATION"
           tools/release.sh installer --out dist --version "$VERSION"
           tools/release.sh checksums --out dist
       - name: Verify core release
