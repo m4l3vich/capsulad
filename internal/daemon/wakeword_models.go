@@ -348,9 +348,8 @@ func sameWakewordModels(a, b []wakeword.Model) bool {
 }
 
 // voiceAppIDs is the set of apps a spoken or pressed activation may address: the
-// selected assistant plus every app a wake word is bound to. Detection pauses
-// while any of them holds audio (so the device cannot hear its own reply), and
-// dismissal resolves the turn owner inside the same set.
+// selected assistant plus every app a wake word is bound to. Detection and
+// dismissal resolve the turn owner inside the same set.
 func (d *Daemon) voiceAppIDs() []string {
 	out := make([]string, 0, 1+settings.MaxWakewordBindings)
 	seen := map[string]bool{}
@@ -376,25 +375,32 @@ func (d *Daemon) voiceAppIDs() []string {
 	return out
 }
 
-// voiceAudioActive reports whether any app reachable by an activation holds a
-// capture or playback stream. Detection pauses while one does.
-func (d *Daemon) voiceAudioActive() bool {
-	apps := d.voiceAppIDs()
-	if len(apps) == 0 {
-		return false
-	}
-	for _, st := range d.audio.ActiveStreams() {
-		for _, appID := range apps {
-			if st.AppID != appID {
-				continue
+func (d *Daemon) voiceAudioOwner(apps []string) string {
+	var fallback string
+	for _, id := range apps {
+		turn, playback := d.audio.AssistantActivity(id)
+		if turn {
+			return id
+		}
+		if playback && fallback == "" {
+			if app, ok := d.reg.Get(id); ok {
+				if _, player := app.InterfacesFor(mediaPlayerService); player {
+					continue
+				}
 			}
-			if d.cfg.WakewordTrace {
-				d.logs.Debugf("wakeword", "", "gate held by stream=%s app=%s input=%t", st.StreamID, st.AppID, st.Input)
-			}
-			return true
+			fallback = id
 		}
 	}
-	return false
+	return fallback
+}
+
+// Standalone player audio must not block a wake word that controls it.
+func (d *Daemon) voiceAudioActive() bool {
+	id := d.voiceAudioOwner(d.voiceAppIDs())
+	if id != "" && d.cfg.WakewordTrace {
+		d.logs.Debugf("wakeword", "", "gate held by assistant app=%s", id)
+	}
+	return id != ""
 }
 
 // materializeWakewords rewrites the per-word list after an install or delete so

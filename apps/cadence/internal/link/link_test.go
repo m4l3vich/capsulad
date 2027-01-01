@@ -3,6 +3,7 @@ package link_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"log"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"capsulad/apps/cadence/internal/device"
 	"capsulad/apps/cadence/internal/link"
 	cadencev2 "capsulad/apps/cadence/internal/proto/cadencev2"
 	"capsulad/apps/cadence/internal/settings"
@@ -473,6 +475,51 @@ func TestDialerRequiresAToken(t *testing.T) {
 	if _, err := d.Dial(context.Background()); !errors.Is(err, link.ErrNoServer) {
 		t.Fatalf("Dial = %v, want ErrNoServer", err)
 	}
+}
+
+// No framework bus is running on this peer; exercise the real media command
+// path and handshake without starting unrelated framework subscriptions.
+type mediaCapabilities struct{ *device.Bridge }
+
+func (mediaCapabilities) States(context.Context) []*cadencev2.StateDelta               { return nil }
+func (mediaCapabilities) Watch(ctx context.Context, _ func(*cadencev2.Envelope) error) { <-ctx.Done() }
+
+func TestURLRefusalOnDeviceLink(t *testing.T) {
+	d := &fakeDialer{auto: true}
+	client, err := link.New(d, log.New(io.Discard, "", 0), &fakeHandler{}, "test", "sim")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.SetCapabilities(mediaCapabilities{device.New(nil)}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go client.Run(ctx)
+	waitFor(t, "connected", client.Connected)
+	conn := d.last()
+	var play string
+	for _, env := range conn.sent() {
+		for _, desc := range env.GetCapabilityReport().GetDescriptors() {
+			if desc.Id == "media.url" {
+				play = desc.Commands["play"]
+			}
+		}
+	}
+	if !json.Valid([]byte(play)) {
+		t.Fatalf("missing play schema: %s", play)
+	}
+	conn.push(&cadencev2.Envelope{Body: &cadencev2.Envelope_CapabilityCommand{CapabilityCommand: &cadencev2.CapabilityCommand{
+		RequestId: "bad-url", Capability: "media.url", Name: "play", Json: `{"url":"file:///local"}`,
+	}}})
+	waitFor(t, "explicit refusal", func() bool {
+		for _, env := range conn.sent() {
+			if r := env.GetCommandResult(); r != nil && r.RequestId == "bad-url" && r.Code == "unsupported" {
+				return true
+			}
+		}
+		return false
+	})
 }
 
 func TestConfigSetIsAcknowledgedOnTheSourceConnection(t *testing.T) {

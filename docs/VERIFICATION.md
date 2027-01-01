@@ -624,6 +624,52 @@ physical timing, brightness/gamma, recognition accuracy or peer-device behavior.
   cover Mini frame order, intro-to-palette transition, phase preservation,
   invalid-asset fallback and Fat compatibility. Physical timing, brightness
   and optical parity remain unverified.
+- Host race tests cover assistant media versus turn ownership, audio-state snapshots
+  and updates, light-switch permissions, Fat's ring-only clock, scoped alarm replacement,
+  recovery after clock restart and weekly rescheduling. The assistant modules exercise
+  local protocol peers and audio fixtures, not the live services. Linux arm64 glibc
+  packaging succeeded for Marusia, OpenCapsula and Cadence. This does not certify target
+  library availability or speaker output.
+- Static inspection of the supplied Rockchip Mini and Fat `voice-agent` binaries found
+  matching embedded speech descriptors. The six command payloads cover playback,
+  preload, background music, background preload, text and events. Additional device
+  commands use JSON. The Amlogic Mini system image has `/connect` and `/phrase/result`
+  strings but no matching speech descriptors. The Rockchip scheduler uses Unix seconds
+  for `first_time`, local seconds after midnight for `alarm_time`, and Sunday as day 0.
+  This is protocol evidence, not a successful live session. Check socket reconnect,
+  lazy playlists, cue timing, installed codec libraries and actual playback on each image.
+- A live RK3308 Mini on stock Buildroot with capsulad running and the stock
+  agent stopped accepted seven authenticated HTTPS settings reads. The
+  `general`, `night_mode`, `stereo` and `safe_mode` results contained settings;
+  `alarms`, `alarm_music` and `night_light` returned empty arrays. This proves
+  the routes and envelopes, not the contents of nonempty collections. The
+  [Mini inventory](HARDWARE.md#offline-codec-library-inventory) records actual
+  library filenames. The speech service accepted `AuthReady` and WAVE phrase
+  initialization. Initial uploads timed out and an Ogg Opus trial returned
+  `InvalidArgument`. Seven prebuffered synthetic WAVE phrases completed.
+  Requests for stopwatch, whisper, Bluetooth enable and disconnect, and a
+  rainbow returned `text`, `tts` and sometimes `listen`. A separate request
+  for Bluetooth pairing timed out during upload.
+  No microphone input, command execution or acoustic playback was tested.
+- Cadence URL playback has host fixtures for decoded PCM, rejected media, replacement,
+  pause, resume, stop, finite seeks, overlays and link loss. A native loopback
+  test checks destination filtering. Host decodes of generated mono and stereo
+  M4A AAC and WebM Opus tones produced PCM. OpenCapsula tests cover streaming
+  capture conversion and reply resampling, including drain versus abort.
+  These checks do not establish dashboard interoperability, codec availability on the
+  target, or audible playback. On a speaker, check a direct audio URL, refuse a web page
+  while it plays, toggle with the circle key and disconnect the link during playback.
+- Daemon host tests cover a night window across midnight, release of the
+  assistant's brightness override, alarm ownership and silent alerts. Marusia
+  tests cover settings response validation, stale profiles, third-party player
+  metadata, phrase progress and LED frames. They do not measure light output
+  or establish live synchronization of a populated vendor alarm table.
+- Host coverage for local assistant Bluetooth commands uses a simulated adapter. Check
+  actual pairing visibility, disconnect without bond loss and BLE continuity on each board.
+  Marusia alarm tests use a scripted vendor response and local lease checks. Live ringtone
+  resolution, audible handoff to Clock and physical dismissal still need device evidence.
+  The [offline codec inventory](HARDWARE.md#offline-codec-library-inventory) records image
+  evidence separately from host FFmpeg and Alpine FDK AAC fixture decoding.
 - Focused host race tests cover false-detection context and mute/enable generation, explicit
   save and replay refusal, per-model retraining input, and activation-scoped speaker commands.
   OpenCapsula has host regressions for ordered alarm snapshots, reconnect and same-origin alarm
@@ -896,7 +942,8 @@ twelve-pixel G/R/B ring (`led1`–`led36`, pixel 0 at `led10`–`led12`); a sepa
 indicator (`led37`–`led39`); and normalized touch `x = rawY`, `y = 1 - rawX`.
 The mappings are assumed for hardware-matched Capsule-15, not device-verified there.
 The framework fails closed on unknown switch state and keeps software mute independent.
-There is no built-in Clock on Fat and no known software-controlled microphone GPIO gate.
+Fat now has a ring-only Clock for timers and alarms. Its alert rendering and sound
+have not been measured on the unit. There is no known software-controlled microphone GPIO gate.
 No published release is claimed.
 
 **Separate indicator sweep (Capsule-14, digital write + operator visual).**

@@ -17,6 +17,93 @@ pre-release) and is frozen within that major version. The stream, UDP, listener 
 points are part of the ABI 1.0 table; a binding built against an earlier revision keeps working
 with its shorter table.
 
+## Optional Go firmware decoders
+
+Use `errors.Is(err, codec.ErrUnsupportedFormat)` for rejected decoder inputs.
+The higher-level `media` package also classifies missing libraries as unsupported.
+
+`capsulad/sdk/codec` provides `DecodeAAC` for ADTS AAC, `StreamFLAC` for
+streaming FLAC and `DecodeFLAC` for bounded in-memory FLAC. Supply a
+`ResamplerFactory` that converts interleaved signed 16-bit little-endian PCM
+at the supplied rate and channel count into the playback format, and an emit
+callback for streamed output. Callback and reader errors terminate decoding.
+`StreamFLAC` takes a maximum encoded body size used by its buffered fallback;
+the streaming libFLAC path does not impose that limit. Callers must bound their
+own input and output and cancel their reader as appropriate.
+
+AAC uses `libavcodec` or, when that decoder cannot open, `libfdk-aac.so.2`
+as shipped on Mini Alpine. FLAC uses `libFLAC` or `libsndfile`. All load at runtime;
+missing libraries fail only the affected format. `FLACStreamingAvailable` reports
+whether libFLAC loaded; otherwise FLAC uses bounded libsndfile buffering. The
+decoder package opens no network connections: obtain bytes through the shared SDK transport.
+The `codec` package itself accepts ADTS AAC and FLAC streams; the `media` package
+demuxes MP4/M4A AAC into ADTS frames for `DecodeAAC` and WebM/Matroska Opus
+packets for the shared Opus decoder. Fragmented (`moof`/fMP4), encrypted,
+HE-AAC/SBR, 960-sample AAC and non-AAC/Opus codecs remain unsupported.
+Library availability and compatibility on each firmware image still require
+device verification.
+
+## Go media playback package
+
+`capsulad/sdk/media` is the reusable fetch-and-decode package for media URLs
+(TTS replies, music clips and playlists). It uses the shared SDK transport for
+every request and emits 16 kHz mono s16le PCM:
+
+```go
+fetch := media.NewFetch()
+defer fetch.Close()
+err := fetch.StreamMedia(ctx, mediaURL, authHeader, func(pcm []byte) error {
+    return playback.Write(pcm)
+})
+```
+
+`NewFetch()` returns a `*Fetch` with `MaxBytes` (default `MaxBody`, 10 MiB),
+`DialTimeout` (zero uses 4 s with a URL policy and 20 s otherwise) and an
+optional `Transport` seam for in-process tests. `Fetch` downloads a raw body
+with a size cap; `FetchMedia` also sends the per-request `Authorization` header
+and returns the response `Content-Type`; `Preload` warms playback; and
+`StreamMedia(ctx, url, auth, emit)` decodes and streams PCM to `emit`. Errors
+never include a signed URL query: only scheme, host and path are reported.
+
+`Fetch.ProbeMedia(ctx, url, auth)` returns `(MediaProbe, error)`. Check
+`Seekable` before offering seek on a finite item or playlist. `Duration` is a
+`time.Duration` and may be zero when unknown. Probing uses the playback URL
+policy and authorization rules. It inspects a preload without consuming it,
+or makes a separate request with a four-second deadline, reading up to 16 KiB
+of a direct item or 1 MiB per HLS playlist. A failed probe does not establish
+that playback will fail. A successful probe does not guarantee decoder
+availability or HTTP range support. `StreamMedia` still starts at the beginning.
+
+Decoders cover RIFF/RF64 WAV (PCM 8/16/24/32-bit, float, extensible),
+`audio/l16`, Ogg Opus, MP3, FLAC, ADTS AAC, MPEG-TS AAC, non-fragmented
+MP4/M4A AAC and WebM/Matroska Opus, plus unencrypted HLS playlists (variants
+and segments). MP4/M4A support covers unencrypted AAC-LC/Main/SSR/LTP tracks
+with an `esds` AudioSpecificConfig (AAC object types 1–4, mono through 7.1);
+the demuxer needs absolute sample offsets, so streaming an MP4 body buffers up
+to `MaxBody` (10 MiB) before decoding. WebM/Matroska streaming demuxes Opus
+tracks incrementally with pre-skip, codec delay, discard padding and Xiph,
+fixed-size and EBML block lacing; encrypted or content-encoded tracks,
+non-Opus audio tracks and unsupported EBML structures are rejected.
+`media.ErrUnsupportedFormat` is an `errors.Is` sentinel for content this build
+cannot decode: HTML or markup, fragmented or encrypted MP4/M4A and
+WebM/Matroska, unsupported audio codecs or AAC profiles (for example HE-AAC and
+Vorbis), unknown or unsupported containers, encrypted, fMP4
+(initialization-map) or byte-range HLS, unsupported WAV layouts, empty bodies,
+and decoders missing at runtime. Transport failures, non-2xx HTTP statuses,
+URL policy rejections, context cancellation and emit callback errors are not
+`ErrUnsupportedFormat`.
+
+`fetch.SetURLPolicy(func(*url.URL, *capsulad.TCPOptions) error)` installs an
+opt-in URL validation hook. It runs before every HTTP request, including
+redirect hops, HLS playlists, variants and segments, and requests sent through
+`Transport`. The callback receives a read-only copy of the URL (mutations are
+discarded) and the `capsulad.TCPOptions` that will be used for a native stream
+dial, so it may set `PublicOnly`, `CAPEM`, `Roots` or `ServerName`. A non-nil
+error aborts the request before any connection is made (wrapped so
+`errors.Is(err, policyErr)` matches), and signed query strings are redacted.
+With a policy installed, automatic HTTP redirects are disabled and the stream
+path re-validates every manual redirect hop; passing `nil` clears the policy.
+
 ## The native SDK model
 
 ### One library, dynamically loaded
@@ -340,7 +427,8 @@ int32_t udp_recv(capsulad_handle udp, size_t max_len, uint32_t timeout_ms,
 int32_t udp_close(capsulad_handle udp);
 ```
 
-`tcp_open` options are `tls`, `roots`, `ca_pem`, `server_name` and `nodelay`; TLS always
+`tcp_open` options are `tls`, `roots`, `ca_pem`, `server_name`, `nodelay` and
+`public_only` (filter resolved destinations before dialing; off by default). TLS always
 verifies a chain with TLS 1.2+ and there is no insecure mode. `stream_read` returns
 `END_OF_STREAM` on a clean remote close, `stream_write` may write fewer bytes than requested and
 rejects an empty buffer, and `max_len` 0 means 64 KiB with a 4 MiB cap. UDP datagrams are capped
@@ -532,11 +620,17 @@ if !authorized {
 | `BeginConversation(ctx, activationID)` → `*Conversation` | assistant turn lifetime |
 | `BeginSpeakerControlConversation(ctx, activationID)` → `*Conversation` | consume an activation's speaker-control grant and keep its turn open |
 | `AudioState`, `ListAudioEndpoints`, `UserSettings` | read-only state helpers |
+| `WatchAudioState(ctx, onState)` | synchronously watch audio state until cancellation or error; calls `onState func(capsulad.AudioState)` with the initial state, then coalesced updates; `WakewordEnabled` is global |
+| `PlayAssistantError(ctx)` | play the standard error cue for the READY selected/bound assistant |
+| `AssistantLights(ctx)`, `WatchAssistantLights(ctx, onState)` | read or follow baseline switches and the configured segment brightness |
+| `SetAssistantLights(ctx, lights, clock *bool)` | switch either baseline as a READY selected or bound assistant. `nil` keeps that switch unchanged. Use `CallJSON` for `clockBrightness`, `clockAutomatic` and `clockNight`. `AssistantLights.ClockAutomatic` reports the saved mode. |
 | `SetMasterVolume(ctx, volume)` → `AudioState` | persist the device master position (0–1, mapped by the mixer's logarithmic taper — not a linear amplitude); local administrators, and only the installed AirPlay 2 receiver's authenticated READY run |
 | `BluetoothMediaState`, `WatchBluetoothMedia`, `BluetoothMediaCommand` | Bluetooth media bridge |
 | `Call`, `CallJSON`, `Stream`, `CallToRun`, `CallJSONToRun`, `StreamToRun`, `OpenStream`, `OpenBidi` | routed calls, run-bound routed calls and framework streams |
 | `RegisterDescriptors(set)` | enable the JSON path for your own messages |
 | `NotifyInvocationResult`, `NotifyActionResult` | acknowledgements |
+
+The Go package `capsulad/sdk/opus` loads libopus at runtime (`CAPSULAD_OPUS_LIBRARY` can override its library path). `NewEncoder` encodes 20 ms, 16 kHz mono s16le frames; `NewDecoder(channels)` decodes to 48 kHz interleaved s16le, and `Conceal(samples)` generates 2.5–60 ms of packet-loss concealment. Decoder output is reused on the next call. `NewOggEncoder(io.Writer)` accepts streaming 16 kHz mono s16le with `Write`; call `Close` to finalize the Ogg stream.
 
 For an assistant speaker command, open `BeginSpeakerControlConversation` with the delivered
 activation ID, then call the generic framework method while that conversation stays open:
@@ -547,7 +641,8 @@ err := client.CallJSON(ctx, "", "capsulad.framework.v1.AssistantService", "Contr
     map[string]any{"conversationId": conversation.ID(), "adjustVolume": 0.1}, &state, 0)
 ```
 
-Use exactly one of `setVolume`, `adjustVolume` or `muted`; propagate any error rather than
+Use exactly one of `setVolume`, `adjustVolume`, `muted` or `bluetooth` (for example
+`"SPEAKER_BLUETOOTH_PAIR"` after a local wake word or touch). Propagate any error rather than
 reporting a command as successful. See [AssistantService](services.md#assistantservice) for
 authorization and range rules.
 
@@ -556,6 +651,8 @@ authorization and range rules.
 backend's capture format, so always read `MicChunk.Format` (`actual_format`) instead of assuming
 the preference was granted. A zero `AudioFormat` selects the default. Both constructors stream
 the same `MicChunk` events: format announcement, PCM chunks and notices.
+After `Mic.Done()` or `Mic.Chunks()` closes, `Mic.Err()` reports the terminal error,
+or `nil` for a clean end. Guarded revocation can end the stream without a notice.
 
 `Call(ctx, targetAppID, service, rpc, request, timeout)` takes serialized protobuf bytes;
 `CallJSON(ctx, targetAppID, service, rpc, request, response, timeout)` takes and returns Go

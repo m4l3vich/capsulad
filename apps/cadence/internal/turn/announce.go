@@ -122,7 +122,7 @@ func (c *Controller) startAnnouncement(gen uint64, st *cadencev2.StreamStart) {
 	streamCtx, streamStop := context.WithCancel(c.runCtx)
 	var conv Conversation
 	if st.GetDuck() && c.d.Audio != nil {
-		conv, err = c.d.Audio.BeginConversation(streamCtx, "announce:"+id)
+		conv, err = c.d.Audio.BeginConversation(streamCtx, "")
 		if err != nil {
 			// Playback still works; the mixer will not duck other streams.
 			c.d.Log.Printf("announce stream=%s: conversation: %v", id, err)

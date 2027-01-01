@@ -5,7 +5,7 @@
 ## Развёртывание сервера Cadence
 Соберите Docker-образы `cadence-server` и `cadence-dashboard` из исходников:
 ```sh
-git clone https://github.com/devilreef/cadence
+git clone https://github.com/devilr33f/cadence
 cd cadence && mkdir ../cadence-src && git archive HEAD | tar -x -C ../cadence-src
 docker build -f server/Dockerfile --build-arg VERSION=$(git rev-parse --short HEAD) -t cadence-server:local ../cadence-src
 docker build -f deploy/dashboard/Dockerfile -t cadence-dashboard:local .
@@ -34,7 +34,7 @@ sh ./setup/make-password.sh
 У `capsulad` есть свой самоподписанный TLS-сертификат, и у `cadence-server` тоже есть такой сертификат. Чтобы всё работало корректно, они должны доверять сертификатам друг друга. Поэтому:
 
 ### Добавьте сертификат `cadence-server` в `capsulad`:
-Возьмите файл `./data/ca.crt` в папке с Cadence, откройте веб-интерфейс `capsulad`, откройте раздел "Файлы" ("Files") и загрузите взятый файл в `/assets/cadence/ca.crt`.
+Возьмите файл `./data/ca.crt` в папке с Cadence, откройте веб-интерфейс `capsulad`, откройте раздел "Файлы" ("Files") и загрузите взятый файл в `/assets/cadence/ca.pem`.
 
 ### Добавьте сертификат `capsulad` в `cadence-server`:
 Откройте раздел "Доступ" ("Access") в веб-интерфейсе `capsulad`, нажмите "Скачать корневой сертификат" ("Download CA certificate") и положите скачанный файл в папку `./data/ca-certs/` в Cadence.
@@ -48,7 +48,7 @@ sh ./setup/make-password.sh
 Проще некуда, просто выполните эти команды еще раз:
 ```sh
 # Снова собрать образы
-git clone https://github.com/devilreef/cadence
+git clone https://github.com/devilr33f/cadence
 cd cadence && mkdir ../cadence-src && git archive HEAD | tar -x -C ../cadence-src
 docker build -f server/Dockerfile --build-arg VERSION=$(git rev-parse --short HEAD) -t cadence-server:local ../cadence-src
 docker build -f deploy/dashboard/Dockerfile -t cadence-dashboard:local .

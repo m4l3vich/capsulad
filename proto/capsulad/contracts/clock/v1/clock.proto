@@ -49,10 +49,45 @@ service ClockService {
   // Disables or re-enables a configured alarm without losing it. Disabling
   // dismisses that alarm's active alert.
   rpc SetAlarmEnabled(SetAlarmEnabledRequest) returns (Alarm);
+  rpc ReplaceManagedAlarms(ReplaceManagedAlarmsRequest) returns (ReplaceManagedAlarmsResponse);
 
   // Stops every current timer/alarm alert. An empty alert_id dismisses all.
   rpc DismissAlert(DismissAlertRequest) returns (DismissAlertResponse);
 }
+
+service ManagedAlarmPlayer {
+  rpc StartManagedAlarm(ManagedAlarmPlaybackRequest) returns (ManagedAlarmPlaybackResponse);
+  rpc StopManagedAlarm(StopManagedAlarmRequest) returns (StopManagedAlarmResponse);
+}
+
+message ManagedAlarm {
+  string alarm_id = 1;
+  uint64 trigger_unix_ms = 2;
+  string label = 3;
+  string music_query = 4;
+  float gain = 5;
+  // Optional weekly recurrence, in device local time. Bit 0 = Sunday.
+  // trigger_unix_ms may specify the first occurrence or be zero for weekly.
+  uint32 weekday_mask = 6;
+  uint32 local_time_seconds = 7;
+  bool silent = 8; // Visual alert only. Gain zero alone still selects the default volume.
+}
+message ReplaceManagedAlarmsRequest {
+  repeated ManagedAlarm alarms = 1;
+  // Replace only IDs beginning with this prefix. Empty replaces all owned IDs.
+  string id_prefix = 2;
+}
+message ReplaceManagedAlarmsResponse {}
+message ManagedAlarmPlaybackRequest {
+  string alert_id = 1;
+  string alarm_id = 2;
+  string music_query = 3;
+  float gain = 4;
+  uint32 lease_ms = 5;
+}
+message ManagedAlarmPlaybackResponse { bool started = 1; }
+message StopManagedAlarmRequest { string alert_id = 1; }
+message StopManagedAlarmResponse {}
 
 message GetStateRequest {}
 message WatchStateRequest {}
@@ -138,6 +173,10 @@ message Alarm {
   // Explicit IANA zone, or empty for the device timezone.
   string timezone = 11;
   string label = 12;
+  string owner_app_id = 13;
+  string managed_alarm_id = 14;
+  string music_query = 15;
+  float gain = 16;
 }
 
 enum AlertKind {

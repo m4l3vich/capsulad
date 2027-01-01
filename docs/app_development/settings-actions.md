@@ -243,8 +243,9 @@ of trying to invoke them.
   runs the same validated exchange as `reauth`, stores `session_id`/`session_secret`, clears
   the one-shot token and writes a short non-secret `last_auth_status`. The page derives the
   session, pending-token and session-file state from redacted snapshot flags, never from the
-  stored secret, and offers a clear-pending control. Every other declared setting is generated
-  from `CapsuladUI.schema` inside a collapsed `<details>` area.
+  stored secret, and offers a clear-pending control. The vendor-managed `alarm_ringtone_id`
+  is not editable here. Other settings are generated from `CapsuladUI.schema` inside a
+  collapsed `<details>` area.
 - **Cadence Client** (`[settings_ui] html = "ui/settings.html"`) walks an unenrolled device
   through server URL, a TLS CA asset path when the URL is `https://` (default
   `/assets/cadence/ca.pem`), the `test_connection` action, the one-time enrollment code, live

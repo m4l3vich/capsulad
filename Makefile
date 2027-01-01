@@ -480,10 +480,7 @@ dumbassistant: $(PACKAGER_TARGET)
 	@rm -f $(APPDIR)/org.capsulad.dumbassistant-*.tar.gz
 	cd $(APPDIR) && $(abspath $(PACKAGER)) app package org.capsulad.dumbassistant
 
-# Marusia is the second optional first-party app. It has no runtime assets
-# beyond its self-contained settings document: the reply is a TTS URL fetched
-# at turn time. The package carries the binary, the manifest, the app-owned
-# settings page and the operator-facing README.md guide. The staged package
+# Marusia ships its settings page and public media descriptor. The staged package
 # directory and its <id>-<version>.tar.gz land side by side in $(APPDIR).
 marusia: $(PACKAGER_TARGET)
 	@test -f apps/marusia/ui/settings.html || { \
@@ -496,6 +493,9 @@ marusia: $(PACKAGER_TARGET)
 	cp apps/marusia/manifest.toml $(APPDIR)/org.capsulad.marusia/manifest.toml
 	cp apps/marusia/README.md $(APPDIR)/org.capsulad.marusia/README.md
 	cp -R apps/marusia/ui/. $(APPDIR)/org.capsulad.marusia/ui/
+	mkdir -p $(APPDIR)/org.capsulad.marusia/proto
+	cp apps/marusia/proto/media.protoset $(APPDIR)/org.capsulad.marusia/proto/
+	cp apps/marusia/proto/clock.protoset $(APPDIR)/org.capsulad.marusia/proto/
 	@$(MAKE) check-target-toolchain
 	@if [ "$(GOOS)" = linux ]; then sh tools/stage-manifest-abi.sh $(APPDIR)/org.capsulad.marusia/manifest.toml "$(TARGET_ABI)"; fi
 	@$(MAKE) check-target-toolchain
@@ -505,14 +505,14 @@ marusia: $(PACKAGER_TARGET)
 
 # Cadence is the third optional first-party assistant: a client for a
 # self-hosted Cadence server. Its own Makefile owns the package contents (the
-# binary, manifest and README.md guide; no runtime assets), and the repository
-# target supplies the output directory and the build-host packager.
+# binary, manifest, README.md guide and the public media descriptor), and the
+# repository target supplies the output directory and the build-host packager.
 cadence: $(PACKAGER_TARGET)
 	$(MAKE) -C apps/cadence package OUT=$(abspath $(APPDIR)) CLI=$(abspath $(PACKAGER))
 
 # OpenCapsula is the fourth optional first-party assistant: a client for a
-# self-hosted OpenCapsula server, with no runtime assets beyond manifest.toml
-# and the README.md guide. Compiled and packaged on the build host like
+# self-hosted OpenCapsula server. It publishes the media and managed alarm
+# descriptors. Compiled and packaged on the build host like
 # dumbassistant; the staged package directory and its <id>-<version>.tar.gz
 # land side by side in $(APPDIR).
 opencapsula: $(PACKAGER_TARGET)
@@ -521,6 +521,8 @@ opencapsula: $(PACKAGER_TARGET)
 	cd apps/opencapsula && CGO_ENABLED=1 $(GOBUILD) -o $(abspath $(APPDIR))/org.capsulad.opencapsula/opencapsula ./cmd/opencapsula
 	cp apps/opencapsula/manifest.toml $(APPDIR)/org.capsulad.opencapsula/manifest.toml
 	cp apps/opencapsula/README.md $(APPDIR)/org.capsulad.opencapsula/README.md
+	mkdir -p $(APPDIR)/org.capsulad.opencapsula/proto
+	cp apps/opencapsula/proto/contracts.protoset $(APPDIR)/org.capsulad.opencapsula/proto/
 	@$(MAKE) check-target-toolchain
 	@if [ "$(GOOS)" = linux ]; then sh tools/stage-manifest-abi.sh $(APPDIR)/org.capsulad.opencapsula/manifest.toml "$(TARGET_ABI)"; fi
 	@$(MAKE) check-target-toolchain

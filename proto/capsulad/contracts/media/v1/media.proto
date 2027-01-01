@@ -20,12 +20,19 @@ service MediaPlayerService {
   rpc Pause(PlayerRequest) returns (PlayerCommandResult);
   rpc SkipNext(PlayerRequest) returns (PlayerCommandResult);
   rpc SkipPrevious(PlayerRequest) returns (PlayerCommandResult);
+  // Optional actions. Call only when advertised by the selected player.
+  rpc Stop(PlayerRequest) returns (PlayerCommandResult);
+  rpc Seek(SeekRequest) returns (PlayerCommandResult);
 }
 
 message ListPlayersRequest {}
 message WatchPlayersRequest {}
 message GetStatusRequest { string player_id = 1; }
 message PlayerRequest { string player_id = 1; }
+message SeekRequest {
+  string player_id = 1;
+  uint64 position_ms = 2; // Absolute position from the start of the item.
+}
 
 // The server acknowledges the command, but actual playback/metadata changes
 // can be asynchronous and are reported by WatchPlayers/GetStatus.
@@ -48,6 +55,8 @@ enum MediaAction {
   MEDIA_PAUSE = 2;
   MEDIA_SKIP_NEXT = 3;
   MEDIA_SKIP_PREVIOUS = 4;
+  MEDIA_STOP = 5;
+  MEDIA_SEEK = 6;
 }
 
 message PlayerStatus {

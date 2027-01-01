@@ -39,9 +39,11 @@ func testDial(ctx context.Context, _ capsulad.Env, host string, port uint16, _ c
 }
 func TestOpenMedia(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/v1/media" || r.URL.Query().Get("q") != "a song" || r.Header.Get("Authorization") != "Bearer secret" {
+		if r.URL.Path != "/proxy/v1/media" || r.URL.Query().Get("q") != "a song" || r.Header.Get("Authorization") != "Bearer secret" {
 			t.Errorf("unexpected request %s", r.URL)
 		}
+		w.Header().Add("Set-Cookie", "a=1")
+		w.Header().Add("Set-Cookie", "b=2")
 		w.Header().Set("X-Media-Title", "A+Song")
 		w.Header().Set("X-Media-Format", "s16le;rate=48000;channels=1")
 		w.Header().Set("X-Media-Duration", "5")
@@ -50,7 +52,7 @@ func TestOpenMedia(t *testing.T) {
 		_, _ = w.Write([]byte{1, 2, 3, 4})
 	}))
 	defer server.Close()
-	track, err := open(context.Background(), capsulad.Env{}, "ws"+strings.TrimPrefix(server.URL, "http")+"/v1/stream", "secret", "q", "a song", time.Time{}, testDial)
+	track, err := open(context.Background(), capsulad.Env{}, "ws"+strings.TrimPrefix(server.URL, "http")+"/proxy/v1/stream", "secret", "q", "a song", time.Time{}, testDial)
 	if err != nil {
 		t.Fatal(err)
 	}

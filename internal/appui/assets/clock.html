@@ -47,12 +47,12 @@
     </div>
   </section>
 
-  <h2 class="mt-2 text-lg font-semibold">Display</h2>
+  <h2 class="mt-2 text-lg font-semibold" id="display-heading">Display</h2>
   <section class="card border border-base-300 bg-base-100">
     <div class="card-body gap-3 p-3">
-      <label class="flex cursor-pointer items-center gap-2 text-sm"><input class="checkbox checkbox-sm" id="blink" type="checkbox" data-immediate="blink"> <span>Blink the colon</span></label>
+      <label class="flex cursor-pointer items-center gap-2 text-sm" id="blink-field"><input class="checkbox checkbox-sm" id="blink" type="checkbox" data-immediate="blink"> <span>Blink the colon</span></label>
 
-      <div class="flex flex-wrap gap-2.5">
+      <div class="flex flex-wrap gap-2.5" id="display-options">
         <div class="flex min-w-36 flex-col gap-1">
           <label class="text-xs text-base-content/70" for="display-mode">Shown when idle</label>
           <select class="select select-bordered select-sm" id="display-mode" data-immediate="display_mode">
@@ -75,13 +75,13 @@
           <label class="text-xs text-base-content/70" for="timer-seconds">Timer duration (seconds)</label>
           <input class="input input-bordered input-sm w-28" id="timer-seconds" type="number" min="1" max="86400" step="1">
         </div>
-        <div class="flex grow flex-col gap-1">
+        <div class="flex grow flex-col gap-1" id="timezone-field">
           <label class="text-xs text-base-content/70" for="clock-timezone">Clock timezone</label>
           <input class="input input-bordered input-sm w-full" id="clock-timezone" type="text" maxlength="64" placeholder="empty follows the device timezone">
         </div>
         <button class="btn btn-sm" type="button" id="save-display">Save display fields</button>
       </div>
-      <small class="text-xs text-base-content/60">Timer duration and timezone are drafts until you save them. Selects and the blink checkbox apply immediately.</small>
+      <small class="text-xs text-base-content/60" id="display-hint">Timer duration and timezone are drafts until you save them. Selects and the blink checkbox apply immediately.</small>
     </div>
   </section>
 </main>
@@ -141,6 +141,15 @@
   function applyState() {
     connection.textContent = 'connected';
     connection.className = 'badge badge-success';
+    const displayAvailable = !!schemaDef('display_mode');
+    $('display-heading').textContent = displayAvailable ? 'Display' : 'Timer';
+    $('blink-field').classList.toggle('hidden', !schemaDef('blink'));
+    $('display-options').classList.toggle('hidden', !displayAvailable);
+    $('timezone-field').classList.toggle('hidden', !schemaDef('timezone'));
+    $('save-display').textContent = displayAvailable ? 'Save display fields' : 'Save timer duration';
+    $('display-hint').textContent = displayAvailable
+      ? 'Timer duration and timezone are drafts until you save them. Selects and the blink checkbox apply immediately.'
+      : 'Timer duration is a draft until you save it.';
     $('blink').checked = jsonValue('blink') !== false;
     setSelect('display-mode', jsonValue('display_mode') || 'clock');
     setSelect('reset-gesture', jsonValue('stopwatch_reset_gesture') || 'hold');

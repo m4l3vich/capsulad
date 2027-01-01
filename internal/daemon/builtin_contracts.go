@@ -77,7 +77,8 @@ snapshot, so a missed transition still converges.
 
 ## StopwatchStart: starts the stopwatch from zero when idle
 
-No-op while already running.
+No-op while already running. All Stopwatch methods return UNIMPLEMENTED on
+a speaker without a segment display.
 
 ## StopwatchPause: pauses a running stopwatch
 
@@ -105,8 +106,15 @@ Timers survive wall-clock and timezone changes.
 
 ## ListAlarms: lists configured alarms
 
-Each entry is a five-field dcron schedule plus optional modifiers and carries
-its next trigger, label and whether it is currently ringing.
+Manual entries use dcron. Managed occurrences have an owner_app_id instead
+of a schedule, and cannot be changed through manual alarm commands.
+
+## ReplaceManagedAlarms: atomically replace this caller's upcoming occurrences
+
+The READY caller owns the snapshot. Supply absolute trigger_unix_ms times,
+alarm_id, label, optional music_query and gain. An empty list clears pending
+occurrences only. The clock owns ringing and dismissal, with local chime
+fallback when the owner's ManagedAlarmPlayer is unavailable.
 
 ## AddAlarm: adds one schedule to the alarms setting
 

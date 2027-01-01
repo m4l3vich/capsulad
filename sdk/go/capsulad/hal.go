@@ -391,6 +391,7 @@ type Mic struct {
 	done    chan struct{}
 	stop    chan struct{}
 	guarded bool
+	err     error // published by closing done, never blocks revocation behind PCM
 
 	closeOnce sync.Once
 }
@@ -474,8 +475,14 @@ func (m *Mic) readLoop() {
 	var streamID string
 	var dropped uint64
 	for {
-		event, status, _ := audioCaptureRecvNative(m.call.value(), waitForever)
+		event, status, detail := audioCaptureRecvNative(m.call.value(), waitForever)
 		if status != statusOK {
+			if status != statusEndOfStream {
+				m.err = nativeError("microphone", status, detail)
+				if detail != "" && errors.Is(m.err, ErrClosed) {
+					m.err = fmt.Errorf("microphone: %s: %w", detail, m.err)
+				}
+			}
 			return
 		}
 
@@ -543,6 +550,7 @@ func (m *Mic) readLoop() {
 			}
 			if m.guarded {
 				if notice.Code != "CLIENT_TOO_SLOW" {
+					m.err = fmt.Errorf("microphone: %s: %s", notice.Code, notice.Detail)
 					return
 				}
 				continue
@@ -561,6 +569,17 @@ func (m *Mic) Chunks() <-chan MicChunk { return m.chunks }
 
 // Done closes when the capture stream ends.
 func (m *Mic) Done() <-chan struct{} { return m.done }
+
+// Err reports the terminal capture error after Done or Chunks closes.
+// It returns nil while capturing and at a clean end of stream.
+func (m *Mic) Err() error {
+	select {
+	case <-m.done:
+		return m.err
+	default:
+		return nil
+	}
+}
 
 // Close cancels the capture and releases the native handle.
 func (m *Mic) Close() error {
@@ -683,6 +702,77 @@ func (c *Client) AudioState(ctx context.Context) (AudioState, error) {
 	var state AudioState
 	err := c.unaryJSON(ctx, audioService, "GetAudioState", struct{}{}, &state)
 	return state, err
+}
+
+// WatchAudioState delivers a snapshot first and coalesced updates thereafter.
+// It runs onState synchronously until the stream ends or ctx is canceled.
+func (c *Client) WatchAudioState(ctx context.Context, onState func(AudioState)) error {
+	return watchSnapshots(ctx, c, audioService, "WatchAudioState", onState)
+}
+
+// AssistantLights reports the baseline switches, not temporary captures.
+type AssistantLights struct {
+	Lights          bool    `json:"lights"`
+	Clock           bool    `json:"clock"`
+	ClockBrightness float32 `json:"clockBrightness"`
+	ClockAutomatic  bool    `json:"clockAutomatic"`
+}
+
+func (c *Client) AssistantLights(ctx context.Context) (AssistantLights, error) {
+	var state AssistantLights
+	err := c.unaryJSON(ctx, assistantService, "GetAssistantLights", struct{}{}, &state)
+	return state, err
+}
+
+// SetAssistantLights preserves any switch passed as nil.
+func (c *Client) SetAssistantLights(ctx context.Context, lights, clock *bool) (AssistantLights, error) {
+	var state AssistantLights
+	err := c.unaryJSON(ctx, assistantService, "SetAssistantLights", struct {
+		Lights *bool `json:"lights,omitempty"`
+		Clock  *bool `json:"clock,omitempty"`
+	}{lights, clock}, &state)
+	return state, err
+}
+
+func (c *Client) WatchAssistantLights(ctx context.Context, onState func(AssistantLights)) error {
+	return watchSnapshots(ctx, c, assistantService, "WatchAssistantLights", onState)
+}
+
+func watchSnapshots[T any](ctx context.Context, c *Client, service, method string, onState func(T)) error {
+	if onState == nil {
+		return errors.New("capsulad: state callback is required")
+	}
+	ctx = orBackground(ctx)
+	call, err := c.startCall(ctx, "", service, method, callKindServerStream, 0)
+	if err != nil {
+		return err
+	}
+	defer call.release()
+	if err := call.sendJSON(struct{}{}); err != nil {
+		return err
+	}
+	if err := call.halfClose(); err != nil {
+		return err
+	}
+	for {
+		payload, err := call.recvJSON()
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return err
+		}
+		var state T
+		if err := unmarshalProtoJSON(payload, &state); err != nil {
+			return err
+		}
+		onState(state)
+	}
+}
+
+// PlayAssistantError requests the framework's terminal failure cue.
+func (c *Client) PlayAssistantError(ctx context.Context) error {
+	return c.unaryJSON(ctx, assistantService, "PlayAssistantError", struct{}{}, nil)
 }
 
 // SetMasterVolume persists the device master volume, in [0,1], and returns the

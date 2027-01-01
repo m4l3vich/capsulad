@@ -134,11 +134,18 @@ The AirPlay receiver's incoming network surface is daemon-mediated.
   without logging the serial value. The `Invalid 'x-device-sn'` rejection remains legible, directs
   operators to the `serial` setting and the framework-reported serial, and preserves the original
   gRPC status; when no source resolves, the warning names that setting. It fetches the HTTPS TTS
-  URL that endpoint returns. Nothing is sent when the app is not selected or idle. With a session
+  URL that endpoint returns. A configured run can maintain an authenticated control socket
+  between turns. At ring time it sends the selected ringtone ID to the vendor and streams
+  the returned media. It does not cache alarm tracks. With a session
   configured the app validates it without an attach; only a device without a session sends the
   provisioning attach, which carries the device serial and the configured `xtoken_id` (empty when
   unset) and whose refusal is logged. A turn with no recognised text and no command is reported as
   a no-answer with the terminal error indication, never as a completed turn.
+- `apps/cadence` accepts `media.url` play requests over the enrolled device link.
+  The speaker fetches HTTP(S) media itself, including HLS segments, without the device
+  token. Only the configured server origin can use the configured CA or private
+  addresses. Other destinations use the native `public_only` filter on every dial.
+  Playback does not require microphone access and stops on disconnect.
 - `apps/opencapsula`, the OpenCapsula client. A configured run keeps one WebSocket
   link to the operator's server. `wss://` uses verified TLS; a deliberately
   configured `ws://` link sends its token and turn audio in clear. A local
@@ -306,7 +313,7 @@ master-volume exception described below. The full method index is in [services.m
 |---|---|
 | `SettingsService` | `GetSettings`, `UpdateSettings`, `WatchSettings` |
 | `RoutingService` | `ForceRelease` |
-| `AudioService` | `SetMasterVolume` (administrator or the installed AirPlay 2 receiver's authenticated READY run), `SetMicrophoneMuted` (`GetAudioState` is readable) |
+| `AudioService` | `SetMasterVolume` (administrator or the installed AirPlay 2 receiver's authenticated READY run), `SetMicrophoneMuted` (`GetAudioState` and `WatchAudioState` are readable) |
 | `AssistantService` | wakeword sample recording/listing/deleting, classifier training |
 | `ApplicationService` | `Launch`, `Stop`, `InstallApplication`, `UninstallApplication` (`ListApplications`, `ListRuntimes`, `GetBinaryProvenance` are readable; run listings are app-scoped) |
 | `SystemService` | `SetBluetoothDiscoverable`, `SetBluetoothIncomingConnections`, `ListPairedDevices`, `UnpairDevice`, `GetWebUiSecurity` |
@@ -322,14 +329,23 @@ host without peer credentials (the simulator) the app path fails closed. The tru
 receiver is the first-party package comes from the administrator installing it; the exception is
 compiled in and no other app ID can obtain it.
 
+Only the READY selected or wakeword-bound assistant may call `SetAssistantLights`
+and `PlayAssistantError`. These do not grant access to the settings store, mute,
+speaker level or another app's captures. Reading the baseline switches is public.
+`clock_night` is a temporary brightness override tied to the calling run.
+Releasing it cannot clear another run's profile. An assistant crash restores the
+saved mode and brightness, including edits made while the profile was active.
+
 `AssistantService.ControlSpeaker` is a separate, narrower exception, not an administrator
 grant. A framework-issued activation can be consumed once by its delivered, peer-authenticated
 READY run when opting in to a conversation. Commands require that live conversation, the same
 current run and the current selected assistant or matching wakeword binding. Closing the stream,
 changing routing or replacing the run revokes access. Pre-roll consumption is independent and
 neither an ordinary ducking conversation nor a caller-chosen activation authorizes a command.
-The only permitted effects are persisted speaker volume set, adjustment and mute; Bluetooth
-pairing, microphone and device settings remain outside this grant.
+The grant covers speaker volume, including output mute. Bluetooth speaker mode, pairing
+and source disconnect additionally require a local touch or wakeword activation. An API
+activation or push alone cannot authorize them. The grant never includes microphone
+control, forgetting bonds, changing the adapter name or general settings access.
 
 `ApplicationConfigurationService.Describe` is readable because it exposes manifest metadata only.
 `Get`, `Update` and `TriggerAction` are app-scoped: an app may address itself, an administrator may

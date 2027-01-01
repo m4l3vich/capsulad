@@ -1,12 +1,6 @@
 // Package link keeps the client's Cadence device link up: it dials through the
-// shared SDK, performs the cadence.v2 hello/welcome handshake, reports the one
-// capability this speaker can honour (audio.output) and its state, then reads
-// envelopes until the link drops and reconnects with jittered backoff.
-//
-// The client is deliberately a voice-only speaker: audio.output lets the server
-// choose reply/announcement audio and the dashboard show the speaker, while
-// media.player, cards, screens and tasks would need implementations this app
-// does not have.
+// shared SDK, performs the cadence.v2 hello/welcome handshake, reports the
+// speaker's capabilities and forwards envelopes until the next reconnect.
 package link
 
 import (
@@ -45,13 +39,14 @@ const (
 
 // Client owns the link. One Client serves one device.
 type Client struct {
-	dialer  Dialer
-	log     *log.Logger
-	handler Handler
-	version string
-	board   string
-	report  *cadencev2.CapabilityReport
-	hash    []byte
+	dialer       Dialer
+	log          *log.Logger
+	handler      Handler
+	version      string
+	board        string
+	report       *cadencev2.CapabilityReport
+	hash         []byte
+	capabilities Capabilities
 
 	now func() time.Time
 	rnd func() float64
@@ -95,11 +90,37 @@ func New(d Dialer, logger *log.Logger, h Handler, version, board string) (*Clien
 	}, nil
 }
 
+type Capabilities interface {
+	Descriptors() []*cadencev2.Descriptor
+	States(context.Context) []*cadencev2.StateDelta
+	Watch(context.Context, func(*cadencev2.Envelope) error)
+	ApplyConfig(context.Context, *cadencev2.ConfigSet) *cadencev2.ConfigApplied
+	DispatchMedia(context.Context, *cadencev2.CapabilityCommand) <-chan *cadencev2.CommandResult
+}
+
+func (c *Client) SetCapabilities(b Capabilities) error {
+	report := &cadencev2.CapabilityReport{Descriptors: b.Descriptors()}
+	hash, err := wire.ReportHash(report)
+	if err != nil {
+		return err
+	}
+	report.Hash = hash
+	c.capabilities, c.report, c.hash = b, report, hash
+	return nil
+}
+
 // Send writes one envelope on the current link. It is safe for concurrent use
 // with the reader; a write blocks the caller, never the read path.
 func (c *Client) Send(env *cadencev2.Envelope) error {
+	return c.SendGeneration(0, env)
+}
+
+func (c *Client) SendGeneration(generation uint64, env *cadencev2.Envelope) error {
 	c.mu.Lock()
 	conn := c.conn
+	if generation != 0 && c.connGen.Load() != generation {
+		conn = nil
+	}
 	c.mu.Unlock()
 	if conn == nil {
 		return ErrOffline
@@ -160,8 +181,26 @@ func (c *Client) Run(ctx context.Context) error {
 	attempt := 0
 	refused := false
 	unconfigured := false
+	lastConfig := c.configGen.Load()
 	for {
+		gen := c.configGen.Load()
+		if gen != lastConfig {
+			refused = false
+			attempt = 0
+			lastConfig = gen
+		}
 		up, reason := c.session(ctx, &refused)
+		if c.configGen.Load() != gen {
+			refused = false
+			attempt = 0
+		}
+		if h, ok := c.handler.(interface{ LinkStatus(string) }); ok {
+			status := "reconnecting"
+			if reason == "unconfigured" || reason == "unauthorized" {
+				status = reason
+			}
+			h.LinkStatus(status)
+		}
 		if ctx.Err() != nil {
 			return nil
 		}
@@ -250,8 +289,11 @@ func (c *Client) session(ctx context.Context, refused *bool) (up time.Duration, 
 
 	c.mu.Lock()
 	c.conn = conn
-	c.mu.Unlock()
 	linkGen := c.connGen.Add(1)
+	c.mu.Unlock()
+	if h, ok := c.handler.(interface{ LinkStatus(string) }); ok {
+		h.LinkStatus("connected")
+	}
 	c.handler.LinkChanged(true, linkGen)
 	defer func() {
 		c.mu.Lock()
@@ -272,6 +314,11 @@ func (c *Client) session(ctx context.Context, refused *bool) (up time.Duration, 
 	upCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	go c.keepalive(upCtx, conn, pongs)
+	if c.capabilities != nil {
+		go c.capabilities.Watch(upCtx, func(env *cadencev2.Envelope) error {
+			return c.SendGeneration(linkGen, env)
+		})
+	}
 
 	start := c.now()
 	for {
@@ -280,8 +327,7 @@ func (c *Client) session(ctx context.Context, refused *bool) (up time.Duration, 
 			return c.now().Sub(start), closureReason(err)
 		}
 		if op != 0x2 {
-			// The device link is binary-only; upstream closes a text frame
-			// with 1007 rather than ignoring it.
+			closeInvalid(upCtx, conn)
 			return c.now().Sub(start), "invalid"
 		}
 		env, derr := wire.Decode(payload)
@@ -296,12 +342,30 @@ func (c *Client) session(ctx context.Context, refused *bool) (up time.Duration, 
 			// reconnect must not retarget the ack and backpressure must not
 			// drop it.
 			ackCtx, cancel := context.WithTimeout(upCtx, writeWait)
-			err := sendOn(ackCtx, conn, configApplied(cs))
+			ack := configApplied(cs)
+			if c.capabilities != nil {
+				ack = &cadencev2.Envelope{Body: &cadencev2.Envelope_ConfigApplied{ConfigApplied: c.capabilities.ApplyConfig(ackCtx, cs)}}
+			}
+			err := sendOn(ackCtx, conn, ack)
 			cancel()
 			if err != nil {
 				return c.now().Sub(start), "ack_failed"
 			}
 			continue
+		}
+		// Reserve URL sessions in wire order, outside the shorter voice turn.
+		// Never block the reader waiting for a network stream to start.
+		if cmd := env.GetCapabilityCommand(); cmd != nil && c.capabilities != nil {
+			if reply := c.capabilities.DispatchMedia(upCtx, cmd); reply != nil {
+				go func() {
+					select {
+					case r := <-reply:
+						_ = c.SendGeneration(linkGen, &cadencev2.Envelope{Body: &cadencev2.Envelope_CommandResult{CommandResult: r}})
+					case <-upCtx.Done():
+					}
+				}()
+				continue
+			}
 		}
 		c.handler.Message(linkGen, env)
 	}
@@ -318,8 +382,7 @@ func closureReason(err error) string {
 	}
 }
 
-// handshake sends Hello, waits for Welcome, then sends this device's full
-// (empty) capability report.
+// handshake sends Hello, waits for Welcome and reports capabilities on request.
 func (c *Client) handshake(ctx context.Context, conn Conn) error {
 	hctx, cancel := context.WithTimeout(ctx, helloWait)
 	defer cancel()
@@ -333,12 +396,14 @@ func (c *Client) handshake(ctx context.Context, conn Conn) error {
 	if err := sendOn(hctx, conn, hello); err != nil {
 		return err
 	}
+	fullReport := false
 	for {
 		op, payload, err := conn.ReadMessage(hctx)
 		if err != nil {
 			return err
 		}
 		if op != 0x2 {
+			closeInvalid(hctx, conn)
 			return errors.New("link: non-binary handshake frame")
 		}
 		env, derr := wire.Decode(payload)
@@ -349,6 +414,7 @@ func (c *Client) handshake(ctx context.Context, conn Conn) error {
 			return derr
 		}
 		if w := env.GetWelcome(); w != nil {
+			fullReport = w.GetSendFullReport()
 			report := ""
 			if w.GetSendFullReport() {
 				report = " full"
@@ -357,10 +423,20 @@ func (c *Client) handshake(ctx context.Context, conn Conn) error {
 			break
 		}
 	}
-	if err := sendOn(hctx, conn, &cadencev2.Envelope{
-		Body: &cadencev2.Envelope_CapabilityReport{CapabilityReport: c.report},
-	}); err != nil {
-		return err
+	if fullReport {
+		if err := sendOn(hctx, conn, &cadencev2.Envelope{
+			Body: &cadencev2.Envelope_CapabilityReport{CapabilityReport: c.report},
+		}); err != nil {
+			return err
+		}
+	}
+	if c.capabilities != nil {
+		for _, state := range c.capabilities.States(hctx) {
+			if err := sendOn(hctx, conn, &cadencev2.Envelope{Body: &cadencev2.Envelope_StateDelta{StateDelta: state}}); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 	// The server stores audio.output's state from this frame; without it the
 	// capability is known but announcements are refused as no_audio.
@@ -370,6 +446,14 @@ func (c *Client) handshake(ctx context.Context, conn Conn) error {
 			Json:       audioOutputState(),
 		}},
 	})
+}
+
+func closeInvalid(ctx context.Context, conn Conn) {
+	if closer, ok := conn.(interface {
+		CloseWithStatus(context.Context, uint16, string) error
+	}); ok {
+		_ = closer.CloseWithStatus(ctx, websocket.CloseInvalidPayload, "")
+	}
 }
 
 func sendOn(ctx context.Context, conn Conn, env *cadencev2.Envelope) error {
@@ -390,6 +474,10 @@ func (c *Client) keepalive(ctx context.Context, conn Conn, pongs <-chan struct{}
 		case <-ctx.Done():
 			return
 		case <-t.C:
+		}
+		select {
+		case <-pongs:
+		default:
 		}
 		pctx, cancel := context.WithTimeout(ctx, pongTimeout)
 		err := conn.WritePing(pctx, nil)

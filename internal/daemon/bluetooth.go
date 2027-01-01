@@ -140,7 +140,10 @@ func (d *Daemon) applyBluetoothSettings(v settings.UserSettings) {
 			d.logs.Warnf("bluetooth", "", "incoming=%v: %v", wantIncoming, err)
 			return
 		}
-		if err := d.bt.SetDiscoverable(ctx, wantDiscoverable); err != nil {
+		if !wantIncoming || wantDiscoverable {
+			d.stopPairTimerLocked()
+		}
+		if err := d.bt.SetDiscoverable(ctx, wantDiscoverable || d.btPairTimer != nil); err != nil {
 			d.logs.Warnf("bluetooth", "", "discoverable=%v: %v", wantDiscoverable, err)
 			// Incoming may already be applied; reflect only that truth so a
 			// later settings update retries the discovery window.
@@ -526,6 +529,9 @@ func (d *Daemon) watchBluetooth() {
 		select {
 		case <-d.ctx.Done():
 			return
+		case <-d.btPairNotice:
+			d.showBluetoothPulse(ring, 2)
+			d.showBluetoothIndicator(display)
 		case <-ringDone:
 			ring.close(d)
 		case <-displayDone:
@@ -623,8 +629,7 @@ func (d *Daemon) watchBluetooth() {
 				volumeRevision = d.syncBluetoothSourceVolume(volumeRevision)
 			case bluetooth.EventDisconnected:
 				d.logs.Infof("bluetooth", "", "source disconnected name=%q address=%s", ev.DeviceName, ev.DeviceAddress)
-				// Every disconnect is a real lifecycle change: the daemon never
-				// disconnects a source itself. It supersedes only this source's
+				// A disconnect supersedes only this source's
 				// pending verdict; another connected peer keeps observing.
 				if cancel := registry.disconnect(ev.DeviceAddress); cancel != nil {
 					cancel()

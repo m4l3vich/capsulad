@@ -153,8 +153,8 @@ with run lifecycle, settings, routing ownership and app-bus endpoints. Their fun
 published as the public contracts `capsulad.contracts.clock.v1.ClockService` and
 `capsulad.contracts.ring.v1.RingService`.
 
-The Clock is registered and starts at normal boot when the segment display capability exists;
-Fat Capsula has no built-in Clock. The Ring runs only while it is the selected ring/display
+The Clock starts at normal boot. It provides timers and alarms even without a segment
+display, but only display-equipped speakers offer a stopwatch. The Ring runs only while it is the selected ring/display
 provider, and neither manifest boot flag nor a restart overrides that rule. `-single-app` is the
 one mode that starts neither unless it names it. See
 [app_development/standard-contracts.md](app_development/standard-contracts.md) and

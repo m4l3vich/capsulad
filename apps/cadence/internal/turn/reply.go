@@ -147,6 +147,8 @@ func (s *replyStream) resultCode() string {
 
 func (s *replyStream) run() {
 	result := streamCanceled
+	var next uint32
+	var haveSeq bool
 	defer func() {
 		s.result.Store(int32(result))
 		close(s.done)
@@ -174,6 +176,36 @@ func (s *replyStream) run() {
 				s.dec.Close()
 				return
 			}
+			if haveSeq {
+				gap := p.seq - next
+				if gap > 0 && gap <= 10 {
+					plc, ok := s.dec.(interface{ Conceal(int) ([]byte, error) })
+					if !ok {
+						s.lost.Store(true)
+						result = streamFailed
+						_ = s.pb.Abort()
+						s.dec.Close()
+						return
+					}
+					for i := uint32(0); i < gap; i++ {
+						pcm, err := plc.Conceal(960)
+						if err != nil || s.pb.Write(pcm) != nil {
+							s.lost.Store(true)
+							result = streamFailed
+							_ = s.pb.Abort()
+							s.dec.Close()
+							return
+						}
+					}
+				} else if gap > 10 {
+					s.lost.Store(true)
+					result = streamFailed
+					_ = s.pb.Abort()
+					s.dec.Close()
+					return
+				}
+			}
+			next, haveSeq = p.seq+1, true
 			pcm, err := s.dec.Decode(p.opus)
 			if err != nil {
 				s.lost.Store(true)

@@ -77,6 +77,7 @@ option can never silently weaken verification.
 | `ca_pem` | string | — | Extra PEM certificates appended to the trusted set; an empty string is ignored. |
 | `server_name` | string | the host | SNI and the name verified in the certificate; must not be empty. |
 | `nodelay` | bool | `true` | Set `TCP_NODELAY`. |
+| `public_only` | bool | `false` | Check each resolved address before dialing. Skip private, loopback, link-local and other special-use ranges, including IPv4 mapped into IPv6. Use `TCPOptions.PublicOnly` in Go or `TcpOptions.public_only` in Rust. Older engines reject unknown options. |
 
 `timeout_ms` bounds DNS + TCP + TLS together; `0` selects the default of **30 s**. Failures are
 `TRANSPORT` (DNS, connect, handshake, certificate verification), `TIMEOUT` (the deadline) and
@@ -100,6 +101,14 @@ the descriptors in the kernel.
 Reads and writes follow the timeout convention above: `0` polls once, `0xFFFFFFFF` waits, and
 anything else bounds that operation in milliseconds. A `TIMEOUT` is not a broken stream — a poll
 loop can keep reading — while a `TRANSPORT` error means the connection is unusable.
+
+### Go WebSocket client
+
+`capsulad/sdk/websocket` runs WebSocket framing over an SDK stream. `SetPingHandler` and
+`SetPongHandler` may be replaced concurrently with the reader; handlers must not block.
+`CloseWithStatus(ctx, code, reason)` sends a close frame and closes the stream. The status must
+be a valid sendable code and the UTF-8 reason must fit within 123 bytes; invalid arguments return
+`ErrProtocol` without closing the stream. The write is bounded and its error is returned.
 
 ## UDP
 

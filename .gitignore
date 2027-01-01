@@ -1,4 +1,6 @@
 build/
+/vabin/
+/ASSISTANT_AUDIT_HANDOFF.md
 .capsulad/
 _capsula-mini-*/
 probe

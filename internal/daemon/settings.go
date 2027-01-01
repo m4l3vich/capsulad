@@ -193,7 +193,12 @@ func (d *Daemon) applySettings(snap settings.UserSnapshot) {
 	for _, info := range d.resources {
 		switch info.Kind {
 		case frameworkv1.ResourceKind_RESOURCE_SEGMENT_DISPLAY, frameworkv1.ResourceKind_RESOURCE_LED_RING:
-			d.router.SetDefault(info.ResourceId, v.DefaultAppByResource[info.ResourceId])
+			id := v.DefaultAppByResource[info.ResourceId]
+			if (info.Kind == frameworkv1.ResourceKind_RESOURCE_LED_RING && v.RingBaselineOff) ||
+				(info.Kind == frameworkv1.ResourceKind_RESOURCE_SEGMENT_DISPLAY && v.ClockBaselineOff) {
+				id = ""
+			}
+			d.router.SetDefault(info.ResourceId, id)
 		}
 	}
 	d.router.SetDefault("role.voice_assistant", v.DefaultAssistantAppID)
@@ -214,7 +219,7 @@ func (d *Daemon) applySettings(snap settings.UserSnapshot) {
 	}
 	timezoneChanged := prev != nil && prev.Timezone != v.Timezone
 	d.applyEffectiveMicMute()
-	d.applyBluetoothSettings(v)
+	d.applyBluetoothSettings(d.user.Get().Values)
 	d.forgetBluetoothGain()
 	// This snapshot may be older than a direct key/Bluetooth/AirPlay change
 	// already committed; apply the durable master, not this queued field.
@@ -241,6 +246,21 @@ func (d *Daemon) applySettings(snap settings.UserSnapshot) {
 	// when the mode changes keeps a re-enabled automatic display from adopting
 	// the level from an earlier automatic period before the next sample.
 	d.resetAutoLevels(prev, &v)
+	d.autoMu.Lock()
+	night := d.night
+	d.autoMu.Unlock()
+	if night.run != "" && d.assistantAppID() != night.app {
+		bound := false
+		for _, b := range v.Wakewords {
+			if b.Enabled && b.AppID == night.app {
+				bound = true
+				break
+			}
+		}
+		if !bound {
+			d.releaseClockNight(night.run)
+		}
+	}
 	d.wakeOutput("")
 
 	d.lastApplied = &v
@@ -701,10 +721,21 @@ func (d *Daemon) writeUserSettings(fields []string, mutate func(*settings.UserSe
 }
 
 func (d *Daemon) audioState() *frameworkv1.AudioState {
-	return &frameworkv1.AudioState{
-		MasterVolume: float32(d.audio.MasterVolume()), MicrophoneMuted: d.audio.Muted(),
-		MicrophoneMuteIsHardware: d.audio.HardwareMute(),
+	state, _, _ := d.watchAudioState()
+	return state
+}
+
+func (d *Daemon) watchAudioState() (*frameworkv1.AudioState, <-chan struct{}, <-chan struct{}) {
+	var wake bool
+	var wakeChanged <-chan struct{}
+	if d.wake != nil {
+		wake, wakeChanged = d.wake.WatchEnabled()
 	}
+	state := d.audio.Controls()
+	return &frameworkv1.AudioState{
+		MasterVolume: state.Volume, MicrophoneMuted: state.Muted,
+		MicrophoneMuteIsHardware: state.Hardware, WakewordEnabled: wake,
+	}, state.Changed, wakeChanged
 }
 
 func (d *Daemon) setMuted(muted bool) {

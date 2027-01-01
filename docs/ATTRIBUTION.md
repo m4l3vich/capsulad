@@ -41,6 +41,8 @@ measurement in this repository.
 - **Canonical** — the `ubuntu-sounds` 0.3 set used for the framework's UI cues
   ([internal/sounds](../internal/sounds)), licensed CC BY-SA. The licence text is
   [internal/sounds/COPYING](../internal/sounds/COPYING) and the files are unmodified.
+- `internal/sounds/error.wav` is an original synthesized woodblock double tap
+  (D4 to A3, 340 ms), separate from the `ubuntu-sounds` recordings.
 - **Material Symbols Rounded** (https://fonts.google.com/icons) — the Web UI serves a
   generated subset of the Material Symbols Rounded variable font (90 glyphs; axes intact),
   Apache-2.0, copyright Google LLC. The font is unmodified apart from subsetting; the source
@@ -66,7 +68,7 @@ No source from that project is vendored here; the detection and training evidenc
 **Cadence** — the voice-assistant platform Cadence Client (`apps/cadence`) speaks to (device link
 protocol `cadence/v2`: WebSocket `GET /v2/device`, protobuf `Envelope` frames, bearer device
 token, Opus 16 kHz mono uplink, Opus reply and announcement streams; enrollment at
-`POST /v2/enroll`). Source: https://github.com/devilreef/cadence/ (self-hosted, GitLab).
+`POST /v2/enroll`). Source: https://github.com/devilr33f/cadence/.
 The client implements the wire protocol against that upstream definition; no upstream source code
 is vendored and no vendor binary is redistributed. Its protobuf files are an independently written
 subset of cadence.v2 (same field numbers and enums), and its `.binpb` test vectors are

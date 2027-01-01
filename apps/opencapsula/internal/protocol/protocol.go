@@ -53,21 +53,22 @@ type AudioFormat struct {
 // DeviceInputFormat is the microphone format this app sends.
 var DeviceInputFormat = AudioFormat{Encoding: EncodingLinear16, SampleRateHertz: 16000, Channels: 1}
 
-// Validate reports whether this app can carry the format.
+// Validate reports whether this app can carry the format, directly or through
+// rate and channel adaptation.
 func (f AudioFormat) Validate() error {
 	if f.Encoding != EncodingLinear16 {
 		return fmt.Errorf("unsupported encoding %q; only LINEAR16 is supported", f.Encoding)
 	}
-	if f.SampleRateHertz != 16000 && f.SampleRateHertz != 24000 {
-		return fmt.Errorf("unsupported sample rate %d Hz; only 16000 and 24000 are supported", f.SampleRateHertz)
+	if f.SampleRateHertz < 7350 || f.SampleRateHertz > 192000 {
+		return fmt.Errorf("unsupported sample rate %d Hz; supported range is 7350 to 192000 Hz", f.SampleRateHertz)
 	}
-	if f.Channels != 1 {
-		return fmt.Errorf("unsupported channel count %d; only mono is supported", f.Channels)
+	if f.Channels < 1 || f.Channels > 32 {
+		return fmt.Errorf("unsupported channel count %d; supported range is 1 to 32", f.Channels)
 	}
 	return nil
 }
 
-// BytesPerSecond is the byte rate of a 16-bit mono stream.
+// BytesPerSecond is the byte rate of a 16-bit stream.
 func (f AudioFormat) BytesPerSecond() int {
 	return f.SampleRateHertz * f.Channels * 2
 }

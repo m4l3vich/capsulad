@@ -26,6 +26,8 @@ const (
 	MediaPlayerService_Pause_FullMethodName        = "/capsulad.contracts.media.v1.MediaPlayerService/Pause"
 	MediaPlayerService_SkipNext_FullMethodName     = "/capsulad.contracts.media.v1.MediaPlayerService/SkipNext"
 	MediaPlayerService_SkipPrevious_FullMethodName = "/capsulad.contracts.media.v1.MediaPlayerService/SkipPrevious"
+	MediaPlayerService_Stop_FullMethodName         = "/capsulad.contracts.media.v1.MediaPlayerService/Stop"
+	MediaPlayerService_Seek_FullMethodName         = "/capsulad.contracts.media.v1.MediaPlayerService/Seek"
 )
 
 // MediaPlayerServiceClient is the client API for MediaPlayerService service.
@@ -41,6 +43,9 @@ type MediaPlayerServiceClient interface {
 	Pause(ctx context.Context, in *PlayerRequest, opts ...grpc.CallOption) (*PlayerCommandResult, error)
 	SkipNext(ctx context.Context, in *PlayerRequest, opts ...grpc.CallOption) (*PlayerCommandResult, error)
 	SkipPrevious(ctx context.Context, in *PlayerRequest, opts ...grpc.CallOption) (*PlayerCommandResult, error)
+	// Optional actions. Call only when advertised by the selected player.
+	Stop(ctx context.Context, in *PlayerRequest, opts ...grpc.CallOption) (*PlayerCommandResult, error)
+	Seek(ctx context.Context, in *SeekRequest, opts ...grpc.CallOption) (*PlayerCommandResult, error)
 }
 
 type mediaPlayerServiceClient struct {
@@ -130,6 +135,26 @@ func (c *mediaPlayerServiceClient) SkipPrevious(ctx context.Context, in *PlayerR
 	return out, nil
 }
 
+func (c *mediaPlayerServiceClient) Stop(ctx context.Context, in *PlayerRequest, opts ...grpc.CallOption) (*PlayerCommandResult, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(PlayerCommandResult)
+	err := c.cc.Invoke(ctx, MediaPlayerService_Stop_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *mediaPlayerServiceClient) Seek(ctx context.Context, in *SeekRequest, opts ...grpc.CallOption) (*PlayerCommandResult, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(PlayerCommandResult)
+	err := c.cc.Invoke(ctx, MediaPlayerService_Seek_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // MediaPlayerServiceServer is the server API for MediaPlayerService service.
 // All implementations must embed UnimplementedMediaPlayerServiceServer
 // for forward compatibility.
@@ -143,6 +168,9 @@ type MediaPlayerServiceServer interface {
 	Pause(context.Context, *PlayerRequest) (*PlayerCommandResult, error)
 	SkipNext(context.Context, *PlayerRequest) (*PlayerCommandResult, error)
 	SkipPrevious(context.Context, *PlayerRequest) (*PlayerCommandResult, error)
+	// Optional actions. Call only when advertised by the selected player.
+	Stop(context.Context, *PlayerRequest) (*PlayerCommandResult, error)
+	Seek(context.Context, *SeekRequest) (*PlayerCommandResult, error)
 	mustEmbedUnimplementedMediaPlayerServiceServer()
 }
 
@@ -173,6 +201,12 @@ func (UnimplementedMediaPlayerServiceServer) SkipNext(context.Context, *PlayerRe
 }
 func (UnimplementedMediaPlayerServiceServer) SkipPrevious(context.Context, *PlayerRequest) (*PlayerCommandResult, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method SkipPrevious not implemented")
+}
+func (UnimplementedMediaPlayerServiceServer) Stop(context.Context, *PlayerRequest) (*PlayerCommandResult, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method Stop not implemented")
+}
+func (UnimplementedMediaPlayerServiceServer) Seek(context.Context, *SeekRequest) (*PlayerCommandResult, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method Seek not implemented")
 }
 func (UnimplementedMediaPlayerServiceServer) mustEmbedUnimplementedMediaPlayerServiceServer() {}
 func (UnimplementedMediaPlayerServiceServer) testEmbeddedByValue()                            {}
@@ -314,6 +348,42 @@ func _MediaPlayerService_SkipPrevious_Handler(srv interface{}, ctx context.Conte
 	return interceptor(ctx, in, info, handler)
 }
 
+func _MediaPlayerService_Stop_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(PlayerRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MediaPlayerServiceServer).Stop(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MediaPlayerService_Stop_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MediaPlayerServiceServer).Stop(ctx, req.(*PlayerRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _MediaPlayerService_Seek_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SeekRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MediaPlayerServiceServer).Seek(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: MediaPlayerService_Seek_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MediaPlayerServiceServer).Seek(ctx, req.(*SeekRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // MediaPlayerService_ServiceDesc is the grpc.ServiceDesc for MediaPlayerService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -344,6 +414,14 @@ var MediaPlayerService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "SkipPrevious",
 			Handler:    _MediaPlayerService_SkipPrevious_Handler,
+		},
+		{
+			MethodName: "Stop",
+			Handler:    _MediaPlayerService_Stop_Handler,
+		},
+		{
+			MethodName: "Seek",
+			Handler:    _MediaPlayerService_Seek_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

@@ -48,11 +48,11 @@ import (
 	"strings"
 	"time"
 
-	"capsulad/apps/marusia/internal/media"
 	"capsulad/apps/marusia/internal/redact"
 	"capsulad/apps/marusia/internal/vkclient"
 	"capsulad/apps/marusia/internal/vkproto/clientpb"
 	"capsulad/sdk/capsulad"
+	"capsulad/sdk/media"
 )
 
 func env(key, fallback string) string {
@@ -251,7 +251,7 @@ func main() {
 		}
 	}
 	if result.phraseID != "" && env("MARUSIA_PROBE_RESULT", "") == "1" {
-		fetchPhraseResult(base, sessionID, secret, deviceID, result.phraseID)
+		fetchPhraseResult(base, sessionID, secret, deviceID, result.phraseID, capabilities)
 	}
 
 	log.Printf("probe: RESULT text=%q finish=%q commands=%v play_url=%q",
@@ -260,7 +260,7 @@ func main() {
 		log.Printf("probe: no play_url; the TTS media type could not be observed")
 		return
 	}
-	fetch(result.playURL)
+	fetch(result.playURL, base, secret)
 }
 
 // writeCaptured creates a new 0600 file for an explicitly requested sensitive
@@ -283,7 +283,7 @@ func writeCaptured(path string, data []byte) error {
 // a completed phrase. The stock agent's phrase_result_getter uses the same
 // endpoint; this probe call exists to test whether the gRPC stream's terminal
 // finish is the whole reply or only a signal to fetch the result separately.
-func fetchPhraseResult(base, sessionID, secret, deviceID, phraseID string) {
+func fetchPhraseResult(base, sessionID, secret, deviceID, phraseID string, capabilities []byte) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	client, err := capsulad.OpenHTTP(capsulad.FromEnv(), capsulad.HTTPOptions{
@@ -301,7 +301,14 @@ func fetchPhraseResult(base, sessionID, secret, deviceID, phraseID string) {
 	defer client.Close()
 	query := url.Values{}
 	query.Set("phrase_id", phraseID)
-	query.Set("capabilities_hex", vkclient.DefaultCapabilitiesHex)
+	var capability struct {
+		CapabilitiesHex string `json:"capabilities_hex"`
+	}
+	_ = json.Unmarshal(capabilities, &capability)
+	if capability.CapabilitiesHex == "" {
+		capability.CapabilitiesHex = vkclient.DefaultCapabilitiesHex
+	}
+	query.Set("capabilities_hex", capability.CapabilitiesHex)
 	query.Set("device_id", deviceID)
 	query.Set("session_id", sessionID)
 	resultURL := strings.TrimRight(base, "/") + "/phrase/result?" + query.Encode()
@@ -352,6 +359,7 @@ func fetchPhraseResult(base, sessionID, secret, deviceID, phraseID string) {
 		streamURL := strings.TrimRight(base, "/") + "/stream?" + query.Encode()
 		fetcher := &media.Fetch{MaxBytes: media.MaxBody}
 		body, contentType, err := fetcher.FetchMedia(ctx, streamURL, "Bearer "+secret)
+		_ = fetcher.Close()
 		if err != nil {
 			log.Printf("probe: stream %s: %s", command.StreamID, redact.ErrorText(err, streamURL))
 			continue
@@ -369,12 +377,12 @@ func fetchPhraseResult(base, sessionID, secret, deviceID, phraseID string) {
 // fetch reports the TTS media header through the same native HTTP client the
 // app uses, so the probe exercises production egress rather than a second
 // stack.
-func fetch(rawURL string) {
+func fetch(rawURL, base, secret string) {
 	client, err := capsulad.OpenHTTP(capsulad.FromEnv(), capsulad.HTTPOptions{
 		Roots:           "system",
 		UserAgent:       "voice-agent/1",
-		MaxBody:         1 << 20,
-		FollowRedirects: 4,
+		MaxBody:         media.MaxBody,
+		FollowRedirects: 0,
 		ConnectTimeout:  20 * time.Second,
 		ReadTimeout:     30 * time.Second,
 	})
@@ -383,9 +391,18 @@ func fetch(rawURL string) {
 		return
 	}
 	defer client.Close()
+	header := map[string]string{}
+	target, targetErr := url.Parse(rawURL)
+	origin, originErr := url.Parse(base)
+	if targetErr == nil && originErr == nil && target.Path == "/stream" &&
+		strings.EqualFold(target.Scheme, origin.Scheme) &&
+		strings.EqualFold(target.Host, origin.Host) {
+		header["Authorization"] = "Bearer " + secret
+	}
 	resp, err := client.Do(context.Background(), capsulad.HTTPRequest{
 		Method:  "GET",
 		URL:     rawURL,
+		Header:  header,
 		Timeout: 30 * time.Second,
 	})
 	if err != nil {

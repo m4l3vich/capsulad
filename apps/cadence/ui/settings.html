@@ -33,7 +33,7 @@
             <div class="form-control" id="ca-step" hidden>
               <span class="label-text">2. TLS CA certificate (asset path or pasted PEM)</span>
               <input id="ca-pem" type="text" class="input input-bordered w-full font-mono" spellcheck="false" placeholder="/assets/cadence/ca.pem">
-              <span class="label-text-alt">Upload the server's CA to the Assets page as <span class="font-mono">cadence/ca.pem</span>. The default is <span class="font-mono">/assets/cadence/ca.pem</span>; leave empty to trust the system store only.</span>
+              <span class="label-text-alt">Upload the server's CA to the Assets page as <span class="font-mono">cadence/ca.pem</span>. Enter <span class="font-mono">/assets/cadence/ca.pem</span> after uploading it; leave empty to trust the system store only.</span>
             </div>
 
             <div class="alert alert-warning" id="plaintext-warning" hidden>This URL uses plain <span class="font-mono">http://</span>. The device token, enrollment code and microphone audio will travel unencrypted on this network.</div>
@@ -65,8 +65,8 @@
 
             <div class="card bg-base-200 border border-base-300">
               <div class="card-body gap-2 p-3">
-                <h3 class="font-semibold">6. Connect an MCP client</h3>
-                <p class="text-sm text-base-content/60">In the Cadence dashboard, create an API key. Copy capsulad's CA certificate into the cadence-server deployment's <span class="font-mono">./data/ca-certs/</span>, then add the MCP server in the dashboard with that key and the server's CA.</p>
+                <h3 class="font-semibold">Optional: connect an MCP client</h3>
+                <p class="text-sm text-base-content/60">For additional capsulad-only controls, create an assistant-scoped API key in capsulad. MCP is not required for the Cadence device link. Copy capsulad's CA certificate into the cadence-server deployment's <span class="font-mono">./data/ca-certs/</span>, then add the MCP server in the dashboard with that key and the server's CA.</p>
               </div>
             </div>
           </div>
@@ -89,12 +89,10 @@
           <div id="enrolled-rows" class="grid grid-cols-1 gap-2 sm:grid-cols-2"></div>
 
           <div class="divider"></div>
+          <label class="form-control"><span class="label-text">Cadence server URL</span><input id="edit-server" class="input input-bordered w-full" type="text"></label>
+          <label class="form-control"><span class="label-text">TLS CA certificate (asset path or PEM)</span><input id="edit-ca" class="input input-bordered w-full" type="text"></label>
+          <button id="edit-connection" type="button" class="btn btn-ghost btn-sm">Save server URL and CA</button>
 
-          <div class="form-control">
-            <span class="label-text">Cadence board</span>
-            <select id="board" class="select select-bordered select-sm w-full"></select>
-            <span class="label-text-alt">Automatic reports VK Capsula Mini on the speaker and Simulator on the simulator. Match the dashboard's choice if a speaker was enrolled as Simulator.</span>
-          </div>
 
           <div class="form-control">
             <span class="label-text">Hold-release silence tail</span>
@@ -111,7 +109,7 @@
           </label>
           <span class="label-text-alt">Keep the microphone and indication open after a complete reply when the server offers a follow-up.</span>
 
-          <div class="alert" id="control-status" role="status" aria-live="polite" hidden></div>
+
         </div>
       </div>
 
@@ -132,6 +130,18 @@
         </div>
       </div>
     </section>
+              <details><summary>Advanced</summary>
+          <label class="form-control"><span class="label-text">Device token (leave empty to keep)</span><input id="edit-token" class="input input-bordered w-full" type="password" autocomplete="new-password"></label>
+          <button id="save-token" type="button" class="btn btn-ghost btn-sm">Replace token</button>
+          <button id="clear-token" type="button" class="btn btn-ghost btn-sm">Clear token</button>
+          <label class="form-control"><span class="label-text">Device token file</span><input id="edit-token-file" class="input input-bordered w-full" type="text"></label>
+          <button id="save-token-file" type="button" class="btn btn-ghost btn-sm">Save token file</button>
+          <div class="form-control" id="advanced-board" hidden>
+            <span class="label-text">Cadence board</span>
+            <select id="board" class="select select-bordered select-sm w-full"></select>
+            <span class="label-text-alt">Automatic reports VK Capsula Mini on the speaker and Simulator on the simulator. Match the dashboard's choice if a speaker was enrolled as Simulator.</span>
+          </div></details>
+    <div class="alert" id="control-status" role="status" aria-live="polite" hidden></div>
   </div>
 </main>
 <script>
@@ -282,9 +292,6 @@
     var secure = isSecureURL(url);
     caStep.hidden = !secure;
     plaintextWarning.hidden = secure || url === '';
-    if (secure && !lastSecureURL && !caTouched && caInput.value === '') {
-      caInput.value = '/assets/cadence/ca.pem';
-    }
     lastSecureURL = secure;
   }
 
@@ -348,6 +355,10 @@
       return;
     }
 
+    if (pending && storedText(values.enrollment_status) === 'refused') {
+      setAlert(enrollStatus, 'Enrollment was refused. Create a new code for the correct board and try again.', 'err');
+      return;
+    }
     if (pending) {
       enrollmentConfirmed = false;
       var waiting = Date.now() - enrollWaitStart > 15000;
@@ -429,6 +440,7 @@
     followUp.checked = follow;
 
     enrolledRows.replaceChildren();
+    enrolledRows.appendChild(infoRow('Connection', storedText(values.connection_status) || 'unconfigured', ''));
     enrolledRows.appendChild(infoRow('Server', server || 'not set', ''));
     enrolledRows.appendChild(infoRow('Device credential',
       tokenFile !== '' ? 'token file: ' + tokenFile : (token ? 'device token stored' : 'not set'),
@@ -448,6 +460,12 @@
     var server = storedText(values.server_url);
     if (document.activeElement !== serverInput) serverInput.value = server;
 
+    var editServer = document.getElementById('edit-server');
+    var editCA = document.getElementById('edit-ca');
+    var editTokenFile = document.getElementById('edit-token-file');
+    if (document.activeElement !== editServer) editServer.value = server;
+    if (document.activeElement !== editCA) editCA.value = storedText(values.ca_pem);
+    if (document.activeElement !== editTokenFile) editTokenFile.value = storedText(values.device_token_file);
     var ca = storedText(values.ca_pem);
     if (document.activeElement !== caInput && !caTouched) {
       caInput.value = ca;
@@ -466,6 +484,7 @@
     var token = Boolean(values.device_token && values.device_token.hasValue);
     var tokenFile = storedText(values.device_token_file).trim();
     var enrolled = token || tokenFile !== '';
+    document.getElementById('advanced-board').hidden = !enrolled;
     if (enrolled) {
       notEnrolledView.hidden = true;
       enrolledView.hidden = false;
@@ -495,9 +514,27 @@
       var ca = String(caInput.value || '').trim();
       if (ca === '') changes.push({ key: 'ca_pem', clear: true });
       else changes.push({ key: 'ca_pem', valueJson: JSON.stringify(ca) });
-    }
+    } else { changes.push({ key: 'ca_pem', clear: true }); }
     setAlert(setupStatus, 'Saving the server URL and trust roots…', '');
     sendPatch(changes, 'connection');
+  });
+
+  document.getElementById('edit-connection').addEventListener('click', function () {
+    var url = document.getElementById('edit-server').value.trim();
+    var ca = document.getElementById('edit-ca').value.trim();
+    if (!looksLikeURL(url)) { setAlert(controlStatus, 'Enter a valid server URL.', 'err'); return; }
+    sendPatch([{ key: 'server_url', valueJson: JSON.stringify(url) }, isSecureURL(url) && ca ? { key: 'ca_pem', valueJson: JSON.stringify(ca) } : { key: 'ca_pem', clear: true }], 'control');
+  });
+  document.getElementById('save-token').addEventListener('click', function () {
+    var input = document.getElementById('edit-token');
+    if (!input.value.trim()) { setAlert(controlStatus, 'Enter a token to replace it.', 'err'); return; }
+    sendPatch([{ key: 'device_token', valueJson: JSON.stringify(input.value.trim()) }], 'control');
+    input.value = '';
+  });
+  document.getElementById('clear-token').addEventListener('click', function () { sendPatch([{ key: 'device_token', clear: true }], 'control'); });
+  document.getElementById('save-token-file').addEventListener('click', function () {
+    var value = document.getElementById('edit-token-file').value.trim();
+    sendPatch([value ? { key: 'device_token_file', valueJson: JSON.stringify(value) } : { key: 'device_token_file', clear: true }], 'control');
   });
 
   saveEnroll.addEventListener('click', function () {
@@ -577,13 +614,13 @@
 
     if (kind === 'connection') {
       caTouched = false;
-      setAlert(setupStatus, 'Saved. Run the connection test from Actions below.', 'ok');
+      setAlert(setupStatus, 'Settings saved. Run Test connection from Actions; an unavailable CA leaves the previous connection active.', 'ok');
     } else if (kind === 'enroll') {
       setAlert(setupStatus, 'Code saved. Waiting for the app to exchange it…', '');
     } else if (kind === 'clear-code') {
       setAlert(setupStatus, 'Pending enrollment code cleared.', 'ok');
     } else if (kind === 'control') {
-      setAlert(controlStatus, 'Saved.', 'ok');
+      setAlert(controlStatus, 'Settings saved. Test the connection; an unavailable CA leaves the previous connection active.', 'ok');
     } else if (kind === 'reset') {
       setAlert(noticeEl, 'All declared settings were cleared on this speaker. The Cadence server was not changed.', 'ok');
     }

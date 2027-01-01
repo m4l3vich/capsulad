@@ -46,6 +46,7 @@ func Dial(ctx context.Context, env capsulad.Env, cfg config.Config, hello *proto
 	stream, err := capsulad.OpenTCP(dialCtx, env, endpoint.Host, endpoint.Port, capsulad.TCPOptions{
 		TLS:        endpoint.TLS,
 		Roots:      "system",
+		CAPEM:      []byte(cfg.CAPEM),
 		ServerName: endpoint.Host,
 	})
 	if err != nil {

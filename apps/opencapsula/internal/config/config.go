@@ -19,6 +19,7 @@ import (
 const (
 	KeyServerURL           = "server_url"
 	KeyToken               = "token"
+	KeyCAPEM               = "ca_pem"
 	KeyDeviceID            = "device_id"
 	KeyLanguage            = "language"
 	KeyLocation            = "location"
@@ -44,6 +45,7 @@ const (
 type Config struct {
 	ServerURL           string
 	Token               string
+	CAPEM               string
 	DeviceID            string
 	Language            string
 	Location            string
@@ -74,6 +76,7 @@ func Apply(current Config, changed *capsulad.SettingsChanged) (Config, []string)
 	if changed == nil {
 		return next, nil
 	}
+	next.Token = ""
 	for _, setting := range changed.Values {
 		if setting.ValueJSON == "" {
 			// An empty document means "no stored value". A cleared masked
@@ -98,6 +101,7 @@ func Apply(current Config, changed *capsulad.SettingsChanged) (Config, []string)
 			}
 			next.ServerURL = endpoint.String()
 		case KeyToken:
+			next.Token = current.Token
 			text, ok := jsonString(setting.ValueJSON)
 			if !ok {
 				rejected = append(rejected, KeyToken+": expected a JSON string")
@@ -109,6 +113,18 @@ func Apply(current Config, changed *capsulad.SettingsChanged) (Config, []string)
 				continue
 			}
 			next.Token = text
+		case KeyCAPEM:
+			text, ok := jsonString(setting.ValueJSON)
+			if !ok {
+				rejected = append(rejected, KeyCAPEM+": expected a JSON string")
+				continue
+			}
+			text = strings.TrimSpace(text)
+			if text != "" && !strings.Contains(text, "-----BEGIN CERTIFICATE-----") {
+				rejected = append(rejected, KeyCAPEM+": expected PEM certificates")
+				continue
+			}
+			next.CAPEM = text
 		case KeyDeviceID:
 			text, ok := jsonString(setting.ValueJSON)
 			if !ok {

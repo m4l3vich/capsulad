@@ -19,6 +19,8 @@ func TestSettingsDocumentContract(t *testing.T) {
 		"[settings_ui]",
 		`html = "ui/settings.html"`,
 		`key = "last_test_status"`,
+		`key = "connection_status"`,
+		`key = "enrollment_status"`,
 		`id = "test_connection"`,
 	} {
 		if !strings.Contains(text, want) {
@@ -38,6 +40,12 @@ func TestSettingsDocumentContract(t *testing.T) {
 		"CapsuladUI",
 		`type="password"`,
 		"last_test_status",
+		"connection_status",
+		"enrollment_status",
+		`id="edit-token"`,
+		`id="edit-token-file"`,
+		`id="edit-server"`,
+		`id="advanced-board"`,
 		"device_token",
 		"server_url",
 		"hold_release_tail_ms",

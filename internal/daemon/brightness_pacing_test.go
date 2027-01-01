@@ -38,6 +38,26 @@ func drainWake(ch <-chan struct{}) bool {
 // toward its target. A step reports that, wakes the writer for every level it
 // moves, and samples the sensor no more often than the poll interval.
 func TestAutoBrightnessStepReportsFadeAndWakesWriter(t *testing.T) {
+	t.Run("night boundaries", func(t *testing.T) {
+		n := clockNight{run: "current", start: 22 * 3600, stop: 7 * 3600}
+		for _, tc := range []struct {
+			hour   int
+			zone   string
+			active bool
+		}{{21, "UTC", false}, {22, "UTC", true}, {0, "UTC", true}, {6, "UTC", true}, {7, "UTC", false}, {21, "Europe/Moscow", true}} {
+			n.update(time.Date(2026, 1, 1, tc.hour, 0, 0, 0, time.UTC), tc.zone)
+			if n.active != tc.active {
+				t.Fatalf("%+v: active %v", tc, n.active)
+			}
+		}
+		n.start, n.stop = 9*3600, 17*3600
+		for _, hour := range []int{8, 9, 16, 17} {
+			n.update(time.Date(2026, 1, 1, hour, 0, 0, 0, time.UTC), "UTC")
+			if n.active != (hour >= 9 && hour < 17) {
+				t.Fatalf("day window at %d: %v", hour, n.active)
+			}
+		}
+	})
 	const ring = "light.ring.main"
 	clock := ids.NewClock()
 	logs, err := logbus.New(clock, 1000, "")

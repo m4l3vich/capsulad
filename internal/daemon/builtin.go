@@ -2,6 +2,8 @@ package daemon
 
 import (
 	"encoding/json"
+	"slices"
+	"strings"
 
 	frameworkv1 "capsulad/gen/go/capsulad/framework/v1"
 	"capsulad/internal/manifest"
@@ -55,12 +57,25 @@ func newBuiltins(d *Daemon) *builtinProviders {
 			}
 		}
 	}
+	if out.clock == nil && out.ring != nil {
+		out.clock = newBuiltinClock(d, "")
+	}
 	if out.clock != nil {
 		d.RegisterAppSettingsValidator(clockAppID, validateClockSettings)
 		app := out.clock
-		manifest := clockManifest()
+		m := clockManifest()
+		if app.segmentID == "" {
+			m.Provides = nil
+			m.Description = "Built-in timers and alarms with ring alerts."
+			m.Settings = slices.DeleteFunc(m.Settings, func(s manifest.Setting) bool {
+				return s.Key != "timer_seconds" && s.Key != "alarms" && s.Key != "alarm_labels"
+			})
+			m.Actions = slices.DeleteFunc(m.Actions, func(a manifest.Action) bool {
+				return strings.HasPrefix(a.ID, "stopwatch_")
+			})
+		}
 		if err := d.RegisterSystemApp(SystemApp{
-			Manifest:       manifest,
+			Manifest:       m,
 			FrameworkOwned: true,
 			Interfaces:     []registry.Interface{clockInterface()},
 			Start:          app.start,

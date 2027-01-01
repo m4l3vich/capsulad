@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	playbackQueue = 32
+	playbackQueue = 8192
 	writeWait     = 250 * time.Millisecond
 )
 
@@ -25,12 +25,19 @@ var (
 	errPlaybackClosed       = errors.New("playback sink closed")
 )
 
+type playbackStream interface {
+	Write(pcm []byte) error
+	Close() error
+	Abort() error
+}
+
 // playbackSink paces server PCM at real time and writes it through one
 // framework playback stream. Pacing keeps the mixer queue small and makes the
 // final drain wait the length of what the caller actually heard.
 type playbackSink struct {
-	playback *capsulad.Playback
-	format   protocol.AudioFormat
+	playback playbackStream
+	format   capsulad.AudioFormat
+	adapter  *replyAdapter
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -41,6 +48,7 @@ type playbackSink struct {
 
 	aborted atomic.Bool
 	closing atomic.Bool
+	queued  atomic.Int64
 	drainIn sync.Once
 	abortIn sync.Once
 
@@ -50,22 +58,25 @@ type playbackSink struct {
 
 func newPlaybackSink(parent context.Context, client *capsulad.Client,
 	format protocol.AudioFormat, conversationID string) (*playbackSink, error) {
-	if err := format.Validate(); err != nil {
+	adapter, err := newReplyAdapter(format)
+	if err != nil {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(parent)
-	playback, err := client.OpenPlayback(ctx, "audio.output.speaker", capsulad.AudioFormat{
-		SampleFormat: capsulad.SampleFormatPCM16LE,
-		SampleRateHz: uint32(format.SampleRateHertz),
-		Channels:     uint32(format.Channels),
-	}, conversationID)
+	playback, err := client.OpenPlayback(ctx, "audio.output.speaker", adapter.playbackFormat(), conversationID)
 	if err != nil {
 		cancel()
 		return nil, err
 	}
+	return startPlaybackSink(ctx, cancel, playback, adapter), nil
+}
+
+func startPlaybackSink(ctx context.Context, cancel context.CancelFunc,
+	stream playbackStream, adapter *replyAdapter) *playbackSink {
 	s := &playbackSink{
-		playback: playback,
-		format:   format,
+		playback: stream,
+		format:   adapter.playbackFormat(),
+		adapter:  adapter,
 		ctx:      ctx,
 		cancel:   cancel,
 		input:    make(chan []byte, playbackQueue),
@@ -73,12 +84,16 @@ func newPlaybackSink(parent context.Context, client *capsulad.Client,
 		done:     make(chan struct{}),
 	}
 	go s.writeLoop()
-	return s, nil
+	return s
 }
 
 func (s *playbackSink) Write(pcm []byte) error {
 	if s.aborted.Load() || s.closing.Load() {
 		return errPlaybackClosed
+	}
+	if s.queued.Add(int64(len(pcm))) > 8<<20 {
+		s.queued.Add(-int64(len(pcm)))
+		return errPlaybackBackpressure
 	}
 	timer := time.NewTimer(writeWait)
 	defer timer.Stop()
@@ -86,8 +101,16 @@ func (s *playbackSink) Write(pcm []byte) error {
 	case s.input <- pcm:
 		return nil
 	case <-s.ctx.Done():
+		s.queued.Add(-int64(len(pcm)))
+		return errPlaybackClosed
+	case <-s.done:
+		s.queued.Add(-int64(len(pcm)))
+		if err := s.getErr(); err != nil {
+			return err
+		}
 		return errPlaybackClosed
 	case <-timer.C:
+		s.queued.Add(-int64(len(pcm)))
 		return errPlaybackBackpressure
 	}
 }
@@ -95,6 +118,14 @@ func (s *playbackSink) Write(pcm []byte) error {
 func (s *playbackSink) writeLoop() {
 	defer close(s.done)
 	var next time.Time
+	consume := func(pcm []byte) bool {
+		defer s.queued.Add(-int64(len(pcm)))
+		pcm = s.adapter.process(pcm)
+		if len(pcm) == 0 {
+			return true
+		}
+		return s.writePaced(pcm, &next)
+	}
 	for {
 		select {
 		case <-s.ctx.Done():
@@ -103,15 +134,20 @@ func (s *playbackSink) writeLoop() {
 			for {
 				select {
 				case pcm := <-s.input:
-					if !s.writePaced(pcm, &next) {
+					if !consume(pcm) {
 						return
 					}
 				default:
+					if tail := s.adapter.flush(); len(tail) > 0 {
+						if !s.writePaced(tail, &next) {
+							return
+						}
+					}
 					return
 				}
 			}
 		case pcm := <-s.input:
-			if !s.writePaced(pcm, &next) {
+			if !consume(pcm) {
 				return
 			}
 		}
@@ -119,6 +155,9 @@ func (s *playbackSink) writeLoop() {
 }
 
 func (s *playbackSink) writePaced(pcm []byte, next *time.Time) bool {
+	if s.ctx.Err() != nil {
+		return false
+	}
 	if !next.IsZero() {
 		if wait := time.Until(*next); wait > 0 {
 			timer := time.NewTimer(wait)
@@ -134,7 +173,11 @@ func (s *playbackSink) writePaced(pcm []byte, next *time.Time) bool {
 		s.setErr(err)
 		return false
 	}
-	*next = time.Now().Add(s.duration(len(pcm)))
+	now := time.Now()
+	if next.IsZero() || now.Sub(*next) > 100*time.Millisecond {
+		*next = now
+	}
+	*next = next.Add(s.duration(len(pcm)))
 	return true
 }
 
@@ -180,7 +223,7 @@ func (s *playbackSink) Abort() {
 }
 
 func (s *playbackSink) duration(bytes int) time.Duration {
-	rate := s.format.BytesPerSecond()
+	rate := int(s.format.SampleRateHz) * int(s.format.Channels) * 2
 	if rate <= 0 {
 		return 0
 	}

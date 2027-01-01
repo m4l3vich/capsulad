@@ -89,7 +89,11 @@ func TestFetchPhraseResultMapsCommands(t *testing.T) {
 	body := []byte(`{"result":{"commands":[
 		{"type":"text","text":"hello"},
 		{"type":"tts","text":"hello","stream_id":"stream-1"},
-		{"type":"listen"}
+		{"type":"listen","callback_data":"opaque"},
+		{"type":"volume_control","level":4},
+		{"type":"play_urls_preload","urls":["a","b"]},
+		{"type":"enter_flowmode","callback_data":{"k":1}},
+		{"type":"pause_control"}
 	]}}`)
 	speech, transport := newResultSpeech(t, body)
 	events, err := speech.Result(context.Background())
@@ -102,7 +106,7 @@ func TestFetchPhraseResultMapsCommands(t *testing.T) {
 	if events[0].Kind != EventTextSoFar || events[0].Text != "hello" {
 		t.Fatalf("text event = %+v", events[0])
 	}
-	if events[1].Kind != EventCommands || len(events[1].Commands) != 3 {
+	if events[1].Kind != EventCommands || len(events[1].Commands) != 7 {
 		t.Fatalf("commands = %+v", events[1])
 	}
 	commands := events[1].Commands
@@ -112,8 +116,12 @@ func TestFetchPhraseResultMapsCommands(t *testing.T) {
 	if commands[1].Kind != CommandPlayURL || !strings.Contains(commands[1].URL, "/stream?stream_id=stream-1") {
 		t.Fatalf("tts = %+v", commands[1])
 	}
-	if commands[2].Kind != CommandListen {
+	if commands[2].Kind != CommandListen || string(commands[2].CallbackData) != "opaque" {
 		t.Fatalf("listen = %+v", commands[2])
+	}
+	if commands[3].Kind != CommandDevice || !strings.Contains(string(commands[3].Payload), `"level":4`) ||
+		len(commands[4].URLs) != 2 || commands[4].URLs[1] != "b" || string(commands[5].CallbackData) != `{"k":1}` || !commands[6].Media {
+		t.Fatalf("device command fields lost: %+v", commands)
 	}
 	if transport.request.Method != "GET" || !strings.Contains(transport.request.URL, "/phrase/result?") {
 		t.Fatalf("request = %s %s", transport.request.Method, transport.request.URL)
@@ -138,6 +146,24 @@ func TestFetchPhraseResultMapsCommands(t *testing.T) {
 	}
 	if got := transport.request.Header["Authorization"]; got != "Bearer secret-1" {
 		t.Fatalf("Authorization = %q", got)
+	}
+}
+
+func TestPlaylistCommands(t *testing.T) {
+	s, transport := newResultSpeech(t, []byte(`{"result":{"commands":[{"type":"playlist","tracks":[{"url":"https://example.org/song"}]}]}}`))
+	for _, token := range []string{"", "private"} {
+		commands, err := s.client.PlaylistCommands(context.Background(), "lazy", token)
+		if err != nil || len(commands) != 1 || commands[0].PhraseID != "lazy" || !commands[0].Media {
+			t.Fatalf("playlist: %v, %v", commands, err)
+		}
+		r := transport.request
+		u, err := url.Parse(r.URL)
+		if err != nil || u.Query().Get("phrase_id") != "lazy" || u.Query().Has("page_token") || !r.NoRedirects {
+			t.Fatal("invalid playlist request")
+		}
+		if token == "" && (r.Method != "GET" || u.Path != "/phrase/result") || token != "" && (r.Method != "POST" || u.Path != "/phrase/commands" || string(r.Body) != `{"page_token":"private"}`) {
+			t.Fatalf("invalid playlist page: %s %s", r.Method, u.Path)
+		}
 	}
 }
 

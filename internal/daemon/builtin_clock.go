@@ -19,6 +19,7 @@ import (
 	"capsulad/internal/dcron"
 	"capsulad/internal/presets"
 	"capsulad/internal/settings"
+	"capsulad/internal/uichanges"
 )
 
 const (
@@ -87,6 +88,7 @@ const (
 )
 
 type clockAlert struct {
+	managed   *managedAlarm
 	id        string
 	kind      clockAlertKind
 	sourceID  string
@@ -137,13 +139,16 @@ type builtinClock struct {
 		startedMS uint64
 	}
 
-	timers     map[string]*clockTimer
-	timerOrder []string
-	alarms     map[string]*clockAlarm
-	alarmOrder []string
-	alerts     map[string]*clockAlert
-	alertOrder []string
-	nextID     int
+	timers          map[string]*clockTimer
+	timerOrder      []string
+	alarms          map[string]*clockAlarm
+	alarmOrder      []string
+	managedMu       sync.Mutex // serializes persisted snapshots, never held across bus calls
+	managed         []managedAlarm
+	managedRevision uint64
+	alerts          map[string]*clockAlert
+	alertOrder      []string
+	nextID          int
 
 	applied   clockDisplay
 	appliedOK bool
@@ -279,7 +284,11 @@ func (c *builtinClock) start() error {
 
 	// Open the internal streams outside lifecycle/settings locks. A slow
 	// daemon endpoint must not block Launch/Stop, RPCs or settings updates.
-	pres, openErr := client.OpenPresentation(ctx, c.segmentID)
+	var pres *appPresentation
+	var openErr error
+	if c.segmentID != "" {
+		pres, openErr = client.OpenPresentation(ctx, c.segmentID)
+	}
 	format, formatErr := client.PlaybackFormat(ctx)
 
 	c.mu.Lock()
@@ -310,6 +319,7 @@ func (c *builtinClock) start() error {
 		return openErr
 	}
 
+	c.loadManaged(gen)
 	c.d.markSystemHealthy(clockAppID)
 	c.loadSettings(ctx, gen)
 	c.publish()
@@ -651,9 +661,11 @@ func alarmLocation(a *clockAlarm, device *time.Location) *time.Location {
 // timezone uses it. Each alarm's next trigger is recomputed because the same
 // wall-clock hour is a different instant in a different zone.
 func (c *builtinClock) setDeviceTimezone(name string) {
+	c.managedMu.Lock()
 	c.mu.Lock()
 	if name == c.deviceTZ {
 		c.mu.Unlock()
+		c.managedMu.Unlock()
 		return
 	}
 	c.deviceTZ = name
@@ -666,7 +678,9 @@ func (c *builtinClock) setDeviceTimezone(name string) {
 		}
 		a.next = a.sched.Next(now, alarmLocation(a, device))
 	}
+	c.rezoneManagedLocked(now.In(device))
 	c.mu.Unlock()
+	c.managedMu.Unlock()
 	c.publish()
 }
 
@@ -714,6 +728,7 @@ func loadLocationOrDefault(name string) *time.Location {
 // --- scheduling -------------------------------------------------------------
 
 func (c *builtinClock) tick() {
+	c.advanceManaged()
 	c.mu.Lock()
 	if !c.running {
 		c.mu.Unlock()
@@ -854,6 +869,7 @@ func (c *builtinClock) dismissAlertCount(id string) uint32 {
 		}
 		c.mu.Unlock()
 		c.d.logs.Infof(clockAppID, "", "%d active alert(s) dismissed", count)
+		c.d.publishUI(uichanges.AppSettings)
 		c.reconcileAlertAudio()
 		c.publish()
 		return count
@@ -867,6 +883,9 @@ func (c *builtinClock) dismissAlertCount(id string) uint32 {
 	c.removeAlertLocked(id)
 	c.mu.Unlock()
 	c.d.logs.Infof(clockAppID, "", "%s alert %s (%s) dismissed", clockAlertKindName(kind), id, sourceID)
+	if alert.managed != nil {
+		c.d.publishUI(uichanges.AppSettings)
+	}
 	c.reconcileAlertAudio()
 	c.publish()
 	return 1
@@ -985,7 +1004,7 @@ func (c *builtinClock) publishAlert(display clockDisplay, active bool, gen uint6
 		return
 	}
 
-	if segment == nil {
+	if segment == nil && c.segmentID != "" {
 		p, err := client.OpenPresentation(ctx, c.segmentID)
 		if err != nil {
 			c.logAlertFailure("alert segment presentation", err)
@@ -1481,6 +1500,9 @@ func (c *builtinClock) handleCall(ctx context.Context, service, rpc string, requ
 		}
 		return c.watchState(ctx, emit)
 	case "StopwatchStart", "StopwatchPause", "StopwatchResume", "StopwatchReset":
+		if c.segmentID == "" {
+			return status.Error(codes.Unimplemented, "stopwatch is unavailable without a segment display")
+		}
 		if err := decodeClockRequest(request, &clockv1.StopwatchCommandRequest{}); err != nil {
 			return err
 		}
@@ -1523,6 +1545,22 @@ func (c *builtinClock) handleCall(ctx context.Context, service, rpc string, requ
 			return err
 		}
 		resp = c.listAlarms()
+	case "ReplaceManagedAlarms":
+		req := &clockv1.ReplaceManagedAlarmsRequest{}
+		if err := decodeClockRequest(request, req); err != nil {
+			return err
+		}
+		appID, runID, ok := c.d.callerIdentity(ctx)
+		if !ok {
+			return status.Error(codes.PermissionDenied, "managed alarms require an application identity")
+		}
+		if current, ready := c.d.bus.ReadyApp(appID); !ready || current != runID {
+			return status.Error(codes.PermissionDenied, "managed alarms require a ready application")
+		}
+		if err := c.replaceManaged(ctx, appID, req.IdPrefix, req.Alarms); err != nil {
+			return err
+		}
+		resp = &clockv1.ReplaceManagedAlarmsResponse{}
 	case "AddAlarm":
 		req := &clockv1.AddAlarmRequest{}
 		if err := decodeClockRequest(request, req); err != nil {
@@ -1727,7 +1765,7 @@ func (c *builtinClock) watchSignatureLocked() string {
 		granularity = "2006-01-02T15:04:05"
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s|%s|%d|%d", now.Format(granularity), loc, sw.Status, sw.ElapsedMs)
+	fmt.Fprintf(&b, "%s|%s|%d|%d|%d", now.Format(granularity), loc, sw.Status, sw.ElapsedMs, c.managedRevision)
 	for _, t := range c.timersLocked(c.mono()) {
 		fmt.Fprintf(&b, "|t:%s:%d:%d", t.TimerId, t.Status, t.RemainingMs)
 	}
@@ -2244,6 +2282,17 @@ func (c *builtinClock) alarmsLocked() []*clockv1.Alarm {
 		}
 		out = append(out, alarmInfo(a, alarmLocation(a, device), c.alertForAlarmLocked(id)))
 	}
+	for i := range c.managed {
+		m := &c.managed[i]
+		if !m.Fired {
+			out = append(out, m.info(device, nil))
+		}
+	}
+	for _, id := range c.alertOrder {
+		if a := c.alerts[id]; a != nil && a.managed != nil {
+			out = append(out, a.managed.info(device, a))
+		}
+	}
 	return out
 }
 
@@ -2415,10 +2464,13 @@ func synthAlertPCM(kind clockAlertKind, format backend.AudioFormat) []byte {
 // active alert. Repeated publishes while the same alert rings are no-ops, so a
 // 200 ms tick never accumulates goroutines or overlapping clips.
 func (c *builtinClock) reconcileAlertAudio() {
+	c.audioMu.Lock()
+	defer c.audioMu.Unlock()
 	c.mu.Lock()
 	var (
 		alertID string
 		kind    clockAlertKind
+		managed *managedAlarm
 		pcm     []byte
 		format  backend.AudioFormat
 		client  *builtinAppClient
@@ -2429,6 +2481,7 @@ func (c *builtinClock) reconcileAlertAudio() {
 		if alert := c.activeAlertLocked(); alert != nil {
 			alertID = alert.id
 			kind = alert.kind
+			managed = alert.managed
 			pcm = c.alertAudioLocked(alert.kind)
 			format = c.audioFormat
 			client = c.client
@@ -2438,8 +2491,6 @@ func (c *builtinClock) reconcileAlertAudio() {
 	}
 	c.mu.Unlock()
 
-	c.audioMu.Lock()
-	defer c.audioMu.Unlock()
 	if alertID == "" {
 		c.stopAlertAudioLocked()
 		return
@@ -2448,7 +2499,7 @@ func (c *builtinClock) reconcileAlertAudio() {
 		return
 	}
 	c.stopAlertAudioLocked()
-	if client == nil || ctx == nil || pcm == nil {
+	if client == nil || ctx == nil || pcm == nil || managed != nil && managed.Silent {
 		return
 	}
 	if play == nil {
@@ -2469,7 +2520,16 @@ func (c *builtinClock) reconcileAlertAudio() {
 	c.audioAlertID = alertID
 	c.audioCancel = cancel
 	c.d.logs.Infof(clockAppID, "", "%s alert %s audio repeating until dismissed", clockAlertKindName(kind), alertID)
-	go alertAudioLoop(audioCtx, format, pcm, gap, wrapped)
+	go func() {
+		if managed != nil {
+			client.managedPlayback(audioCtx, alertID, managed)
+			if audioCtx.Err() != nil {
+				return
+			}
+			pcm = managed.attenuate(pcm)
+		}
+		alertAudioLoop(audioCtx, format, pcm, gap, wrapped)
+	}()
 }
 
 func (c *builtinClock) stopAlertAudio() {

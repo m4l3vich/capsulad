@@ -25,6 +25,8 @@ type mediaPlayer struct {
 	Artist        string `json:"artist"`
 	Album         string `json:"album"`
 	AppName       string `json:"appName"`
+	MediaName     string `json:"mediaName"`
+	SourceName    string `json:"sourceName"`
 }
 
 type selectedPlayer struct {
@@ -64,7 +66,7 @@ func selectMediaPlayer(ctx context.Context, caller jsonCaller) (*selectedPlayer,
 			}
 			candidate := &selectedPlayer{appID: iface.AppID, mediaPlayer: player}
 			switch player.PlaybackState {
-			case "PLAYBACK_PLAYING":
+			case "PLAYBACK_PLAYING", "PLAYBACK_BUFFERING":
 				return candidate, nil
 			case "PLAYBACK_PAUSED":
 				if paused == nil {
@@ -77,7 +79,7 @@ func selectMediaPlayer(ctx context.Context, caller jsonCaller) (*selectedPlayer,
 }
 
 func (p *selectedPlayer) data() map[string]any {
-	return map[string]any{"present": true, "playing": p.PlaybackState == "PLAYBACK_PLAYING", "title": p.Title, "artist": p.Artist, "album": p.Album, "source": p.AppName}
+	return map[string]any{"present": true, "playing": p.PlaybackState == "PLAYBACK_PLAYING" || p.PlaybackState == "PLAYBACK_BUFFERING", "title": p.Title, "artist": p.Artist, "album": p.Album, "media_name": p.MediaName, "source_name": p.SourceName, "source": p.AppName}
 }
 
 func (p *selectedPlayer) command(ctx context.Context, caller jsonCaller, operation string) (map[string]any, error) {
@@ -88,11 +90,13 @@ func (p *selectedPlayer) command(ctx context.Context, caller jsonCaller, operati
 	case "pause":
 		method = "Pause"
 	case "toggle":
-		if p.PlaybackState == "PLAYBACK_PLAYING" {
+		if p.PlaybackState == "PLAYBACK_PLAYING" || p.PlaybackState == "PLAYBACK_BUFFERING" {
 			method = "Pause"
 		} else {
 			method = "Play"
 		}
+	case "stop":
+		method = "Stop"
 	case "next":
 		method = "SkipNext"
 	case "previous":
@@ -120,15 +124,30 @@ type serverPlayer struct {
 	current  *serverPlayback
 	stopping bool
 	wg       sync.WaitGroup
+	notify   func()
+	revision uint64
+}
+
+func (p *serverPlayer) notifyLocked() {
+	p.revision++
+	if p.current != nil {
+		p.current.revision = p.revision
+	}
+	if p.notify != nil {
+		p.notify()
+	}
 }
 
 type serverPlayback struct {
-	ctx    context.Context
-	cancel context.CancelFunc
-	title  string
-	paused bool
-	wake   chan struct{}
-	done   chan struct{}
+	ctx       context.Context
+	cancel    context.CancelFunc
+	title     string
+	duration  time.Duration
+	paused    bool
+	buffering bool
+	revision  uint64
+	wake      chan struct{}
+	done      chan struct{}
 }
 
 func (p *serverPlayer) status() (map[string]any, bool) {
@@ -142,7 +161,7 @@ func (p *serverPlayer) status() (map[string]any, bool) {
 
 // data requires the player mutex.
 func (p *serverPlayback) data() map[string]any {
-	return map[string]any{"present": true, "playing": !p.paused, "title": p.title, "source": "OpenCapsula"}
+	return map[string]any{"present": true, "playing": !p.paused, "title": p.title, "duration_ms": p.duration.Milliseconds(), "source": "OpenCapsula"}
 }
 
 func (p *serverPlayer) control(operation string) (map[string]any, bool, error) {
@@ -161,10 +180,12 @@ func (p *serverPlayer) control(operation string) (map[string]any, bool, error) {
 		cur.paused = !cur.paused
 	case "stop":
 		cur.cancel()
+		p.notifyLocked()
 		return map[string]any{"present": false, "playing": false}, true, nil
 	default:
 		return nil, true, fmt.Errorf("unsupported OpenCapsula media operation %q", operation)
 	}
+	p.notifyLocked()
 	select {
 	case cur.wake <- struct{}{}:
 	default:
@@ -174,7 +195,7 @@ func (p *serverPlayer) control(operation string) (map[string]any, bool, error) {
 
 func (s *session) startServerMedia(commandCtx context.Context, key, value string) (map[string]any, error) {
 	ctx, cancel := context.WithCancel(s.ctx)
-	cur := &serverPlayback{ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), done: make(chan struct{})}
+	cur := &serverPlayback{ctx: ctx, cancel: cancel, wake: make(chan struct{}, 1), done: make(chan struct{}), buffering: true}
 	s.media.mu.Lock()
 	if s.media.stopping {
 		s.media.mu.Unlock()
@@ -186,6 +207,8 @@ func (s *session) startServerMedia(commandCtx context.Context, key, value string
 		previous.cancel()
 	}
 	s.media.current = cur
+	s.media.notify = s.a.notifyMedia
+	s.media.notifyLocked()
 	s.media.wg.Add(1)
 	s.media.mu.Unlock()
 	transferred := false
@@ -195,14 +218,19 @@ func (s *session) startServerMedia(commandCtx context.Context, key, value string
 		}
 	}()
 	if previous != nil {
-		// Preserve replacement order even when this request is canceled while waiting.
-		<-previous.done
+		select {
+		case <-previous.done:
+		case <-commandCtx.Done():
+			return nil, commandCtx.Err()
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
 	stopCommandWatch := context.AfterFunc(commandCtx, cancel)
 	if commandCtx.Err() != nil {
 		cancel()
 	}
-	track, err := servermedia.Open(ctx, s.a.env, s.dialConfig.ServerURL, s.dialConfig.Token, key, value)
+	track, err := servermedia.OpenWithCA(ctx, s.a.env, s.dialConfig.ServerURL, s.dialConfig.Token, key, value, s.dialConfig.CAPEM, time.Time{})
 	if !stopCommandWatch() || commandCtx.Err() != nil {
 		cancel()
 	}
@@ -222,6 +250,8 @@ func (s *session) startServerMedia(commandCtx context.Context, key, value string
 		return nil, context.Canceled
 	}
 	cur.title = track.Title
+	cur.duration = track.Duration
+	s.media.notifyLocked()
 	data := cur.data()
 	s.media.mu.Unlock()
 	transferred = true
@@ -233,6 +263,7 @@ func (p *serverPlayer) finish(cur *serverPlayback) {
 	p.mu.Lock()
 	if p.current == cur {
 		p.current = nil
+		p.notifyLocked()
 	}
 	p.mu.Unlock()
 	cur.cancel()
@@ -262,6 +293,12 @@ func (s *session) playServerMedia(cur *serverPlayback, track *servermedia.Track)
 		return
 	}
 	defer playback.Abort()
+	s.media.mu.Lock()
+	if s.media.current == cur {
+		cur.buffering = false
+		s.media.notifyLocked()
+	}
+	s.media.mu.Unlock()
 	buf := make([]byte, 1920) // 20 ms, mono S16LE
 	var next time.Time
 	for {

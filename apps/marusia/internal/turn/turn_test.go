@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"capsulad/apps/marusia/internal/vkclient"
+	"capsulad/sdk/speech"
 )
 
 type fakeEndpoint struct {
@@ -158,12 +159,12 @@ func (i *fakeIndicator) seen() []State {
 	return append([]State(nil), i.states...)
 }
 
-// loudFrame is a 20 ms 16 kHz mono square wave well above the voice threshold.
+// loudFrame is an 80 ms, 1 kHz mono signal in the speech band.
 func loudFrame() []byte {
 	pcm := make([]byte, vkclient.FrameBytes)
 	for i := 0; i < vkclient.FrameSamples; i++ {
 		value := int16(12000)
-		if i%2 == 0 {
+		if i%16 < 8 {
 			value = -12000
 		}
 		pcm[i*2] = byte(uint16(value))
@@ -184,6 +185,64 @@ func playingFrames(playURL string) []*vkclient.Event {
 	}
 }
 
+type recordingPlayer struct{ events *[]string }
+
+func (p recordingPlayer) Play(_ context.Context, url string) error {
+	*p.events = append(*p.events, "play:"+url)
+	return nil
+}
+
+func TestTurnExecutesCommandsInOrderAndListens(t *testing.T) {
+	stream := newFakeStream(nil)
+	stream.events <- &vkclient.Event{Kind: vkclient.EventInit, PhraseID: "phrase"}
+	var steps []bool
+	stream.onEOS = func() {
+		stream.events <- &vkclient.Event{Kind: vkclient.EventCommands, Commands: []vkclient.Command{
+			{Kind: vkclient.CommandPlayURL, URL: "first"},
+			{Kind: vkclient.CommandSendEvent, Event: "next"},
+			{Kind: vkclient.CommandPlayURL, URL: "second"},
+			{Kind: vkclient.CommandListen},
+		}}
+		stream.events <- &vkclient.Event{Kind: vkclient.EventFinish, Finish: vkclient.FinishResult}
+	}
+	chunks := make(chan []byte, 1)
+	chunks <- loudFrame()
+	close(chunks)
+	var events []string
+	captureClosed := false
+	result := Run(context.Background(), Options{
+		Endpoint: &fakeEndpoint{stream: stream}, Chunks: chunks,
+		CaptureDone: func() { captureClosed = true },
+		Player:      recordingPlayer{events: &events},
+		CommandProgress: func(id string, done, left int, tts bool) {
+			if id == "" {
+				if len(steps) != 4 {
+					t.Fatal("progress cleared early")
+				}
+			} else if id != "phrase" || done != len(steps) || left != 3-done {
+				t.Fatalf("progress: %s %d %d", id, done, left)
+			}
+			steps = append(steps, tts)
+		},
+		Execute: func(_ context.Context, cmd vkclient.Command) error {
+			if !captureClosed {
+				return errors.New("command ran while microphone was open")
+			}
+			events = append(events, cmd.Kind.String())
+			return nil
+		},
+	})
+	if result.Outcome != Completed || !result.Listen {
+		t.Fatalf("result = %+v", result)
+	}
+	if got := strings.Join(events, ","); got != "play:first,send_event,play:second,listen" {
+		t.Fatalf("command order = %q", got)
+	}
+	if len(steps) != 5 || !steps[0] || steps[1] || !steps[2] || steps[3] || steps[4] {
+		t.Fatalf("wrong TTS state: %v", steps)
+	}
+}
+
 func TestTurnStreamsAudioThenPlaysReply(t *testing.T) {
 	stream := newFakeStream(nil)
 	stream.onEOS = func() {
@@ -197,6 +256,7 @@ func TestTurnStreamsAudioThenPlaysReply(t *testing.T) {
 	chunks <- loudFrame()
 	chunks <- loudFrame()
 	chunks <- loudFrame()
+	close(chunks)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -295,6 +355,7 @@ func TestTurnServerAbortFails(t *testing.T) {
 	for range 8 {
 		chunks <- loudFrame()
 	}
+	close(chunks)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	result := Run(ctx, Options{
@@ -308,6 +369,53 @@ func TestTurnServerAbortFails(t *testing.T) {
 	}
 	if player.called {
 		t.Fatal("player must not run after a server abort")
+	}
+}
+
+func TestHoldToTalkWaitsForReleaseAfterSilence(t *testing.T) {
+	stream := newFakeStream(nil)
+	stream.onEOS = func() {
+		stream.events <- &vkclient.Event{Kind: vkclient.EventTextSoFar, Text: "answer"}
+		stream.events <- &vkclient.Event{Kind: vkclient.EventFinish, Finish: vkclient.FinishResult}
+	}
+	sent := make(chan struct{})
+	stream.onSend = func(n int32) {
+		if n == 20 {
+			close(sent)
+		}
+	}
+	chunks := make(chan []byte, 20)
+	for range 8 {
+		chunks <- loudFrame()
+	}
+	for range 12 {
+		chunks <- make([]byte, vkclient.FrameBytes)
+	}
+	release := make(chan struct{})
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	done := make(chan Result, 1)
+	go func() {
+		done <- Run(ctx, Options{Endpoint: &fakeEndpoint{stream: stream}, Chunks: chunks, Release: release, HoldToTalk: true})
+	}()
+	select {
+	case <-sent:
+	case <-ctx.Done():
+		t.Fatal("capture did not drain")
+	}
+	for _, event := range stream.pushes() {
+		if event == "eos" {
+			t.Fatal("silence ended hold-to-talk before release")
+		}
+	}
+	close(release)
+	select {
+	case result := <-done:
+		if result.Outcome != Completed {
+			t.Fatalf("result = %+v", result)
+		}
+	case <-ctx.Done():
+		t.Fatal("release did not end capture")
 	}
 }
 
@@ -372,6 +480,7 @@ func TestTurnPlayerFailure(t *testing.T) {
 			})
 			chunks := make(chan []byte, 4)
 			chunks <- loudFrame()
+			close(chunks)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			player := &fakePlayer{err: errors.New(tc.err)}
@@ -486,29 +595,37 @@ func TestTurnRejectsUnimplementedFormat(t *testing.T) {
 }
 
 func TestEndpointerDetectsSpeechAndSilence(t *testing.T) {
-	gate := newEndpointer(40 * time.Millisecond)
+	gate := newEndpointer(700 * time.Millisecond)
 	start := time.Now()
-	gate.frame(loudFrame(), start)
+	for range 8 {
+		gate.frame(loudFrame(), start)
+	}
 	if !gate.state(start).speechSeen {
-		t.Fatal("loud frame was not detected as speech")
+		t.Fatal("speech-band signal was not detected")
 	}
-	if gate.state(start.Add(10 * time.Millisecond)).endOfSpeech {
-		t.Fatal("end of speech before the hangover window")
+	if gate.state(start).endOfSpeech {
+		t.Fatal("end of speech before silence")
 	}
-	if !gate.state(start.Add(50 * time.Millisecond)).endOfSpeech {
-		t.Fatal("end of speech was not detected after the hangover window")
+	for range 12 {
+		gate.frame(make([]byte, vkclient.FrameBytes), start)
+	}
+	if !gate.state(start).endOfSpeech {
+		t.Fatal("end of speech was not detected after silence")
 	}
 
 	quiet := newEndpointer(time.Millisecond)
 	silence := make([]byte, vkclient.FrameBytes)
 	for range 10 {
+		quiet.frameFeed(silence, start, speech.FeedCalibrate)
+	}
+	for range 6 {
+		quiet.frameFeed(loudFrame(), start, speech.FeedWarm)
+	}
+	for range 10 {
 		quiet.frame(silence, start)
 	}
 	if quiet.state(start.Add(time.Second)).speechSeen {
 		t.Fatal("silence was detected as speech")
-	}
-	if math.Abs(quiet.noiseDB) > 1000 {
-		t.Fatalf("noise floor diverged: %v", quiet.noiseDB)
 	}
 }
 
@@ -617,6 +734,7 @@ func TestTurnDismissDuringPlaybackIsDismissed(t *testing.T) {
 	indicator := &fakeIndicator{}
 	chunks := make(chan []byte, 4)
 	chunks <- loudFrame()
+	close(chunks)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -767,6 +885,7 @@ func TestTurnLogsAudioSummary(t *testing.T) {
 	for range 3 {
 		chunks <- loudFrame()
 	}
+	close(chunks)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	result := Run(ctx, Options{
@@ -892,6 +1011,7 @@ func TestTurnCompletesOnTerminalFrameWithTextAndCommands(t *testing.T) {
 	chunks := make(chan []byte, 8)
 	chunks <- loudFrame()
 	chunks <- loudFrame()
+	close(chunks)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -902,6 +1022,12 @@ func TestTurnCompletesOnTerminalFrameWithTextAndCommands(t *testing.T) {
 		Indicator:  &fakeIndicator{},
 		EndSilence: 40 * time.Millisecond,
 		MaxSpeech:  2 * time.Second,
+		Execute: func(_ context.Context, cmd vkclient.Command) error {
+			if cmd.Kind != vkclient.CommandSendEvent || cmd.Event != "music_started" {
+				return fmt.Errorf("unexpected command: %+v", cmd)
+			}
+			return nil
+		},
 	})
 	if result.Outcome != Completed {
 		t.Fatalf("outcome = %v (%s), want completed", result.Outcome, result.Detail)
@@ -928,6 +1054,7 @@ func TestTurnNoAnswerNamesTheInitFacts(t *testing.T) {
 	for range 3 {
 		chunks <- loudFrame()
 	}
+	close(chunks)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	result := Run(ctx, Options{

@@ -12,6 +12,7 @@ import (
 
 	"capsulad/sdk/capsulad"
 
+	"capsulad/apps/cadence/internal/device"
 	"capsulad/apps/cadence/internal/link"
 	cadencev2 "capsulad/apps/cadence/internal/proto/cadencev2"
 	"capsulad/apps/cadence/internal/redact"
@@ -58,14 +59,23 @@ func main() {
 		logger.Printf("link: %v", err)
 		os.Exit(1)
 	}
+	bridge := device.New(client)
+	bridge.ConfigureMedia(dialer.Config)
+	bridge.ServeMedia()
+	defer bridge.CloseMedia()
+	if err := linkClient.SetCapabilities(bridge); err != nil {
+		logger.Printf("capabilities: %v", err)
+		os.Exit(1)
+	}
 	controller := turn.New(turn.Deps{
-		Link:     linkClient,
-		Audio:    frameworkAudio{client: client},
-		Ring:     newRingIndicator(sdkRing{client}, logger),
-		Codecs:   opusCodecs{},
-		Log:      logger,
-		Settings: func() settings.Config { return currentConfig(holder) },
-		NewID:    capsulad.UUIDv4,
+		Link:         linkClient,
+		Capabilities: bridge,
+		Audio:        frameworkAudio{client: client},
+		Ring:         newRingIndicator(sdkRing{client}, logger),
+		Codecs:       opusCodecs{},
+		Log:          logger,
+		Settings:     func() settings.Config { return currentConfig(holder) },
+		NewID:        capsulad.UUIDv4,
 	})
 	holder.ctrl = controller
 
@@ -93,12 +103,13 @@ func main() {
 			case "dismiss":
 				logger.Printf("dismiss")
 				controller.Dismiss()
+				_ = client.NotifyActionResult(a.ID, true, "dismissed")
 			case "test_connection":
 				go func() {
 					ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 					defer cancel()
 					if err := runtime.testConnection(ctx); err != nil {
-						_ = client.NotifyActionResult(a.ID, false, err.Error())
+						_ = client.NotifyActionResult(a.ID, false, redactor.Error(err))
 						return
 					}
 					_ = client.NotifyActionResult(a.ID, true, "the Cadence server is reachable")
@@ -133,6 +144,12 @@ func (h *linkHandler) LinkChanged(up bool, generation uint64) {
 		return
 	}
 	h.ctrl.LinkChanged(up, generation)
+}
+
+func (h *linkHandler) LinkStatus(status string) {
+	if h.runtime != nil {
+		h.runtime.queueStatus("connection_status", status)
+	}
 }
 
 func (h *linkHandler) Message(generation uint64, env *cadencev2.Envelope) {

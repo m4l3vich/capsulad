@@ -231,6 +231,7 @@ type Daemon struct {
 	user       *settings.UserStore
 	autoMu     sync.Mutex
 	autoLvl    map[string]float64
+	night      clockNight
 	autoWake   chan struct{} // wakes autoBrightnessLoop on a brightness-mode change
 	appCfg     *settings.AppStore
 	reg        *registry.Registry
@@ -392,6 +393,8 @@ type Daemon struct {
 	btDiscoverable bool
 	btApplyGen     uint64
 	btApplyMu      sync.Mutex
+	btPairTimer    *time.Timer // protected by btApplyMu; never persisted
+	btPairNotice   chan struct{}
 	btRouteMu      sync.Mutex
 	btRoutes       map[string]string
 	btNative       bool
@@ -572,6 +575,7 @@ func New(parent context.Context, cfg Config) (*Daemon, error) {
 		pending:          map[string][]*invocationRecord{},
 		delivery:         map[string]runDelivery{},
 		activations:      map[string]activationGrant{},
+		btPairNotice:     make(chan struct{}, 1),
 		lastSel:          map[string]string{},
 		runSubs:          map[int]chan supervisor.Run{},
 		closing:          make(chan struct{}),
@@ -732,6 +736,10 @@ func New(parent context.Context, cfg Config) (*Daemon, error) {
 		}
 		return run.AppID, run.PID, true
 	}, bus.Hooks{
+		ValidateCaller: func(ctx context.Context, runID string) bool {
+			_, current, ok := d.callerIdentity(ctx)
+			return ok && current == runID
+		},
 		OnReady:            d.onAppReady,
 		OnDisconnect:       d.onAppDisconnect,
 		OnInvocationResult: d.onInvocationResult,
@@ -852,55 +860,27 @@ func (d *Daemon) dismissAssistantTurn() bool {
 	return true
 }
 
-// voiceTurnOwner names the app that currently owns a turn: the one holding a
-// capture or playback stream, else the one holding a ring/segment presentation.
-// Candidates are the selected assistant and every app a wake word is bound to,
-// because a bound word can start a turn the selected assistant never sees.
+// A live microphone or conversation takes precedence over a different
+// assistant's standalone audio or temporary display. Media alone must leave
+// the circle key available to the system player controller.
 func (d *Daemon) voiceTurnOwner() string {
 	candidates := d.voiceAppIDs()
-	if d.audio != nil {
-		for _, st := range d.audio.ActiveStreams() {
-			for _, appID := range candidates {
-				if st.AppID == appID {
+	if id := d.voiceAudioOwner(candidates); id != "" {
+		return id
+	}
+	for _, appID := range candidates {
+		for resourceID, info := range d.resources {
+			switch info.Kind {
+			case frameworkv1.ResourceKind_RESOURCE_SEGMENT_DISPLAY,
+				frameworkv1.ResourceKind_RESOURCE_LED_RING:
+				sel := d.router.Current(resourceID)
+				if sel.SelectedCaptureID != "" && sel.SelectedAppID == appID {
 					return appID
 				}
 			}
 		}
 	}
-	for _, appID := range candidates {
-		if d.assistantTurnOwned(appID) {
-			return appID
-		}
-	}
 	return ""
-}
-
-// assistantTurnOwned reports whether the assistant currently owns a visible or
-// audible resource. The ring presentation is the stable marker for the whole
-// turn; streams cover a turn whose presentation failed to open.
-func (d *Daemon) assistantTurnOwned(appID string) bool {
-	if appID == "" || d.router == nil {
-		return false
-	}
-	if d.audio != nil {
-		for _, st := range d.audio.ActiveStreams() {
-			if st.AppID == appID {
-				return true
-			}
-		}
-	}
-	for resourceID, info := range d.resources {
-		switch info.Kind {
-		case frameworkv1.ResourceKind_RESOURCE_SEGMENT_DISPLAY,
-			frameworkv1.ResourceKind_RESOURCE_LED_RING:
-		default:
-			continue
-		}
-		if sel, _ := d.router.State(resourceID); sel.SelectedAppID == appID {
-			return true
-		}
-	}
-	return false
 }
 
 // clockPrimaryActive reports whether a running stopwatch owns the primary
@@ -1255,7 +1235,12 @@ func (d *Daemon) shutdown() {
 		d.stopBluetoothStream()
 		d.resetBluetoothRoutes()
 		if d.bt != nil {
+			d.btApplyMu.Lock()
+			if d.btPairTimer != nil {
+				d.hideVoicePairingLocked()
+			}
 			_ = d.bt.Close()
+			d.btApplyMu.Unlock()
 		}
 		if err := d.user.FlushMasterVolume(); err != nil {
 			d.logs.Warnf("settings", "", "saving master volume at shutdown: %v", err)

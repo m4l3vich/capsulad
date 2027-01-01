@@ -33,9 +33,8 @@ recovered evidence for maintainers.
   - **"keyword not confirmed":** keep *Keyword policy* at `no_kw`. `kw_params`
     is only valid when the captured phrase really begins with the wake word.
   - **A turn produces no audio:** check the logs for the phrase result, the
-    returned `tts` stream URL, HTTP status and decode. WAV and `audio/l16` are
-    supported; Ogg Opus, MP3, AAC, FLAC, 24/32-bit and float WAV replies are
-    refused with one actionable line.
+    HTTP status and decoder error. Opus, AAC and FLAC need runtime libraries
+    on the speaker; see the format table below.
   - **A plaintext endpoint warning appears:** that is deliberate; the service
     and credentials are not protected on `http://`.
   - **It never starts:** installing and launching need a compatible native
@@ -49,7 +48,7 @@ activation → visible ring indication → resolve session (settings → vendor 
            → Phrase/Speech bidi stream: init → 80 ms WAV chunks → eos → terminal finish
            → GET /phrase/result (phrase_id, capabilities_hex, device_id, session_id)
            → commands (text, tts stream_id, listen) → GET /stream?stream_id=...
-           → decode (WAV or audio/l16) → playback → release everything
+           → decode → playback → follow-up or release
 ```
 
 It claims `voice_assistant` like `apps/dumbassistant`, but performs real
@@ -64,7 +63,7 @@ A turn sends the following to the configured vendor endpoint:
 |---|---|---|
 | Microphone PCM, 16 kHz mono, reframed into 80 ms chunks | the `Phrase/Speech` gRPC stream only | recognition; the attach body carries no audio |
 | SoC serial: the `serial` setting, else `CAPSULAD_DEVICE_SERIAL`, framework `hardware_serial`, then `/proc/cpuinfo` | attach `serial`, gRPC `x-device-sn`, `DeviceInfo.serial` | device identity the vendor expects |
-| Device id: the `device_id` setting, else the framework's `DeviceService.GetInfo` `device_id`, else a per-process UUID | gRPC `x-device-id` | the identity the vendor expects |
+| Device id: explicit `device_id`, else the loaded vendor session's device id, then `DeviceService.GetInfo`, finally a per-process UUID | gRPC `x-device-id` | the identity the vendor expects |
 | Client version (`44.91` by default) | gRPC `x-device-ver`, `DeviceInfo.version` | client identity |
 | `xtoken_id` (the configured value, possibly empty) | attach body `{"serial", "with_secret", "xtoken_id"}` | provisioning credential; only used when no session is configured or readable |
 | `vk_access_token`, when set for reauthorization | VK `users.get` and the configured vendor `/registration/by_vk` and `/registration/get_session` endpoints | exchanges the one-shot token for a session; never logged and cleared after use |
@@ -75,6 +74,8 @@ A turn sends the following to the configured vendor endpoint:
 | Timezone name and the keyword policy | `SpeechRequestInit` | vendor's own init surface |
 | Phrase id, capability token, device id and session id | `GET /phrase/result` query, with the session bearer | retrieve the text/tts/listen commands the gRPC stream announces only with its terminal finish |
 | The TTS `stream_id` from the phrase result | `GET /stream?stream_id=…`, with the session bearer | download the speech body the result command names |
+| Device id, version and session id | `GET /device/settings/v1/{device_id}/{group}` with the session bearer on connection and reconnect | refresh clock, night light and alarm settings |
+| Selected player's metadata and playback position, current phrase progress | speech requests and skill callbacks | tell the service what is playing, including media from another app |
 
 The attach reply's account id is decoded for the log and is never sent, and
 `DeviceService.GetInfo` is a local framework call over the Unix socket, not
@@ -83,9 +84,8 @@ egress; only the `device_id` it reports can be forwarded as the identity above.
 The gRPC stream's terminal `finish result` does not carry the answer. The app
 follows the shipped agent's `phrase_result_getter` path: `GET /phrase/result`
 with the phrase id and identity, then `GET /stream?stream_id=…` for the `tts`
-command's body. Both use `User-Agent: voice-agent/1`; the stream body also
-carries the session bearer. Those URLs are chosen by the server; the app does
-not contact any other host. The bearer is read when the stream body is
+command's body. A playlist, media command or preload can contact another host.
+The bearer is read when the stream body is
 requested, so a first-turn provisioning attach is visible to the media fetch.
 It is scoped to the exact configured scheme/host/port and the generated
 `/stream` path: a server-chosen `play_url` on another origin (for example a
@@ -175,7 +175,8 @@ does not hold.
 | `xtoken_id` | empty | manufacturing/provisioning credential, masked; only used by the attach path, i.e. when no session exists |
 | `serial` | empty | optional override for the SoC serial; an explicit value wins over `CAPSULAD_DEVICE_SERIAL`, framework `hardware_serial`, and `/proc/cpuinfo`. If none is available, `x-device-sn` is empty and the vendor rejects the turn with a message naming this setting |
 | `device_id` | empty | stable `x-device-id`, masked; also the HTTP identity |
-| `audio_format` | `wave` | upload framing; `ogg_opus` is declared but refused |
+| `audio_format` | `wave` | upload framing; `ogg_opus` requires the runtime Opus library |
+| `latitude`, `longitude` | empty | optional decimal degrees, supplied together; sent in request coordinates and `x-geo-lat`/`x-geo-lon` |
 | `client_version` | `44.91` | advertised client/firmware version |
 | `keyword_mode` | `no_kw` | `no_kw` asks the service to transcribe the command directly; `kw_params` is applied to wake-word activations only, the one origin whose capture starts with the spoken keyword (touch and API turns always send `no_kw`) |
 | `keyword` | `marusya` | keyword name used when `keyword_mode=kw_params` |
@@ -192,16 +193,14 @@ must be an absolute `http(s)://` URL without a path, query or fragment;
 `kw_params`; `capabilities_json` must be non-empty valid JSON (an empty value
 falls back to the model default, a malformed one is rejected and the previous
 configuration is kept), and `capabilities_hex`, when present, must be an even
-number of hex digits. Nothing is trimmed into a credential: the values are used
-exactly as stored.
+number of hex digits. Leading and trailing whitespace is removed from credentials.
 
 The sandbox has no writable filesystem and the SDK does not write app settings,
-so an empty `device_id` cannot be persisted by the app. The stable device id
-comes from the framework instead: the app reads `DeviceService.GetInfo`
-(app-readable, over the local socket) and uses its `device_id` for
-`x-device-id`. Only if that call fails or reports nothing does the app fall
-back to one UUID per process; restarting then changes the identity. The
-`device_id` setting always wins and is masked: the app never logs its value.
+so the app cannot persist a generated `device_id`. The masked `device_id`
+setting always wins. Otherwise, when using a vendor session file, the app
+uses the device id in that file. If neither source supplies an id, it uses
+`DeviceService.GetInfo` over the local socket, falling back to one UUID per
+process only if that call fails or reports nothing.
 
 The device serial is separate. It is resolved once per process in this order:
 a non-empty `serial` setting, `CAPSULAD_DEVICE_SERIAL`, framework
@@ -244,19 +243,26 @@ Playback (`play_url` and `tts` bodies):
 
 | Format | Support |
 |---|---|
-| RIFF/WAVE, linear PCM, 16-bit, mono or stereo, 8–192 kHz | yes; mixed to mono and resampled to 16 kHz |
+| RIFF/WAVE and RF64 PCM or float, 8–192 kHz | streamed, mixed to mono and resampled to 16 kHz |
 | `audio/l16`, linear 16-bit, mono or stereo, 8–192 kHz, big- or little-endian | yes; converted to mono s16le and resampled. The live 2026-11-21 TTS stream returned `audio/l16;rate=24000;channels=1;endianness=big-endian` |
-| Ogg Opus, MP3, AAC, FLAC, 24/32-bit or float WAV, RF64 | no; the turn fails with one actionable log line and the ring shows the error state |
-| `http`/`https` only, ≤ 10 MiB, ≤ 4 redirects, 30 s total | enforced |
+| Ogg and WebM/Matroska Opus, MP3, AAC ADTS, FLAC, clear HLS | supported with the runtime requirements below |
+| Nonfragmented MP4/M4A AAC | up to 10 MiB, buffered before playback |
+| Encrypted media, fragmented MP4, fMP4 HLS | not supported |
+
+MP3 uses `go-mp3`. Ogg Opus requires runtime `libopus`; AAC ADTS and HLS
+MPEG-TS AAC use the shared SDK decoder with `libavcodec` or `libfdk-aac.so.2`.
+HLS MP3 is supported. FLAC streams through `libFLAC`. Without it, the `libsndfile`
+fallback buffers up to 10 MiB. See the [firmware inventory](../../docs/HARDWARE.md#offline-codec-library-inventory)
+for the observed versions and limits of the offline evidence.
 
 Upload:
 
 | Format | Support |
 |---|---|
 | `wave` — one self-contained RIFF/WAVE file per 80 ms chunk, 16 kHz mono s16le | yes, the default |
-| `ogg_opus` — Opus packets in Ogg | no encoder is shipped; the setting is refused instead of silently sending another format |
+| `ogg_opus` — Opus packets in Ogg | supported with runtime `libopus`; live service acceptance remains unverified |
 
-Upload framing is fixed by live service behaviour, not by preference:
+WAV upload framing is based on live service behavior:
 
 | Rule | Evidence |
 |---|---|
@@ -277,10 +283,9 @@ and the app keeps reading until `finish`. The terminal `finish result` is a
 signal, not the answer. After it, the app fetches `GET /phrase/result`; the
 returned `text` command is logged
 and used as the turn text, `tts` is played through `/stream?stream_id=…`,
-`play_url` is played directly, `listen` is logged as unsupported (this build
-does not open a follow-up turn), `send_event` is logged as unsupported, and
-preload/background-music commands are ignored. The result fetch has its own
-deadline after the terminal finish, so a slow result request is reported as a
+`play_url` is played directly, and `listen` opens a guarded default-assistant
+microphone for a follow-up. Commands execute in their received order. The result
+fetch has its own deadline after the terminal finish, so a slow result request is reported as a
 result-fetch failure, not as a missing terminal frame; its failures log only
 the failure class and HTTP status, never the response body or a redirect
 `Location`. If the result fetch fails or is empty, the turn is reported as
@@ -288,9 +293,62 @@ the failure class and HTTP status, never the response body or a redirect
 stayed below the silence floor, it is reported as **no audio** instead.
 `Phrase/GetResult` remains `Unimplemented`; the HTTP
 result endpoint is the recovered path the stock agent's `phrase_result_getter`
-uses. Interactive skills, flowmode, music providers and VK account linking are
-out of scope; the direct GENERAL init plus the result fetch works without the
-stock control-plane `grpc_flowmode`/`grpc_mainflow` toggles.
+uses. Stock command and control-plane behavior is based on recovered schemas;
+unrecovered commands are not assigned speculative wire IDs.
+
+The authenticated `/connect` socket receives control pushes between turns. A push
+cannot open the microphone or change master volume. Skills can post a callback to
+`/phrase/create/event`. Music uses a separate media player, so dismissing speech
+does not stop a track. The queue accepts at most 256 tracks across 16 pages
+(`/phrase/commands`); lazy playlists fetch `/phrase/result` after the requested delay.
+Seeking requires a provider that advertises seek. Marusia can reopen a finite
+track and decode up to the requested position. The limit is 10 MiB of
+discarded PCM (about 5 minutes 28 seconds). Live streams are not seekable.
+The next phrase and skill callbacks can include the selected player's title,
+artist, album, duration and elapsed time, even when another app owns playback.
+
+Each authenticated connection starts a settings refresh. Marusia reads
+`general`, `night_mode`, `alarms`, `alarm_music` and `night_light` from
+`/device/settings/v1/{device_id}/{group}`. A newer push wins over a pending
+read. The refresh leaves your saved daytime brightness and master volume alone.
+For clock commands, `-1` selects automatic brightness and `0` turns brightness
+down to zero. A night schedule follows local time, including across midnight.
+When it ends, the clock returns to the current daytime brightness.
+
+Night lights support static and breathing colors. Stock LED and digit animations
+use a temporary capture for at most 30 seconds and 4096 frame writes. Ring size
+comes from the device. Digit channels are on or off, not individually dimmable.
+
+Timer updates go to Clock. Alarm tables and `/account/settings/v1/reminders`
+snapshots replace separate groups of Marusia alarms. Weekly times follow the device
+timezone. Marusia saves the first `alarm_ringtones[].id` from `alarm_music_settings_v1`,
+not a track or playback URL. When Clock rings an alarm, Marusia requests
+`get_alarm_media_url` for that ID and streams the returned `alarm_media_url`. Clock
+renews the six-second lease every three seconds. Dismissal cancels pending work.
+Missing settings, timeouts, playback failure or failed renewal leave Clock in charge
+of the offline chime. `alarm_volume` attenuates either source; zero means a
+visual alarm only. Reminders always use the chime at their normal volume.
+
+## Remaining stock parity gaps
+
+| Area | Current behavior | What would close the gap |
+|---|---|---|
+| Lighting | The built-in breathing effect approximates stock speed. Digit masks cannot reproduce channel intensities. | Compare on-device brightness and timing with stock firmware. |
+| Stopwatch and whisper mode | No standalone command was identified in the supplied builds. | Obtain a redacted example of the service response to each request before assigning command names or fields. Fat has no stopwatch service. |
+| Playback | Live streams and encrypted or fragmented containers cannot seek. | Check the seek behavior of real service playlists. |
+| Client state | A stored stereo configuration does not prove a connected peer. There is no source for unread VK notifications. | Report these fields only when a live source exists. |
+
+**Bluetooth:** During a local voice turn, `bluetooth_pair` with `turn_on: true`
+opens pairing. `false` turns off speaker mode and disconnects the source. The framework
+also supports enabling without pairing and disconnecting without disabling. Separate
+Marusia commands for those actions have not been identified. A control push alone cannot
+authorize Bluetooth changes. Microphone mute remains a hardware control.
+
+**Live verification:** check control reconnect and acknowledgements, follow-up and
+flow-mode callbacks, playlist continuation, shuffle and repeat against an authenticated
+service. Verify codec availability, cue timing and physical output on each target.
+The [stock binary evidence](../../docs/VERIFICATION.md) does not establish that the
+older Amlogic client uses the same speech protocol as the Rockchip builds.
 
 ## Turn audio evidence
 
@@ -328,10 +386,11 @@ that uploaded no chunk at all says so explicitly instead of blaming the vendor.
 
 ## Networking and build footprint
 
-The application links no TLS, HTTP or gRPC stack. `internal/vkclient` and
-`internal/media` define a small transport seam (HTTP `Do`, unary call, bidi
-stream) and their production implementation is the shared `libcapsulad` SDK:
-`capsulad.OpenHTTP` for the attach and media fetches, `capsulad.OpenGRPC` for
+The application links no TLS, HTTP or gRPC stack. `internal/vkclient` and the
+shared `capsulad/sdk/media` package define small transport seams (HTTP `Do`,
+unary call, bidi stream) and their production implementation is the shared
+`libcapsulad` SDK: `capsulad.OpenHTTP` for the attach, the SDK transport for
+media playback, `capsulad.OpenGRPC` for
 `Phrase/Speech` and `ClientProbe/AuthReady`. Protobuf-go still marshals messages;
 grpc-go, net/http and crypto/tls appear only in `_test.go` files, which build a
 throwaway in-process TLS server over that same seam. The opt-in `marusia-probe`
@@ -550,22 +609,17 @@ Unproven, and therefore not claimed by the app:
   `registration/get_session` calls. No live vendor registration was run from
   this tree.
 - **Opus TTS.** The stock log's `tts` command carried `encoder:"opus"`; the
-  2026-11-21 result used `encoder:null` and `/stream` returned `audio/l16`. This
-  build plays WAV and `audio/l16`; an Opus body remains undecoded and fails with
-  the Ogg line. The app does not send an encoder preference yet.
-- **Follow-up listen.** The result's `listen` command (`forced_listen`,
-  `listen_previous_intent`, `min_waiting_time`) is logged but not acted on; the
-  app returns to idle instead of opening the follow-up turn.
+  2026-11-21 result used `encoder:null` and `/stream` returned `audio/l16`.
+  Ogg Opus decoding has not been verified against a live vendor response.
+- **Follow-up listen.** The app opens a guarded follow-up microphone for
+  `listen`; behavior of its optional timing and intent fields remains unverified.
 - The service accepting an attach with an empty `xtoken_id`: it does not (4002
   "xtoken_id is required"). The attach path therefore exists only for a
   provisioned unit.
-- `brand`, `activation_type` and `player_data` are not populated; the live
-  GENERAL path did not need them, but their effect on other skills is
-  unverified. `client_data` is only sent when `client_data_json` is set.
+- The effect of device and player state on skills is unverified.
+  `client_data` is sent only when `client_data_json` is set.
 - Port 443 for `https` bases.
-- Local end-of-speech is an energy gate (learned noise floor, 700 ms hangover,
-  6 s no-speech, 15 s cap). Server `status_num` values are logged in the turn
-  audio line but not interpreted.
-- A failed or empty playback is terminal; `CommandSendEvent` is not sent back.
-- Coordinates and the `x-geo-lat`/`x-geo-lon` metadata are omitted (there is no
-  location source), as is `x-splits`.
+- Local end-of-speech uses the shared speech-band endpointer, a 6 s no-speech
+  timeout and a 15 s capture cap. Server `status_num` values are logged but not
+  interpreted.
+- `x-splits` is omitted.

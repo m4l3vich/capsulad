@@ -5,8 +5,8 @@ import (
 
 	"capsulad/sdk/capsulad"
 
-	"capsulad/apps/cadence/internal/opus"
 	"capsulad/apps/cadence/internal/turn"
+	"capsulad/sdk/opus"
 )
 
 // frameworkAudio adapts the SDK's audio helpers to the turn engine's seams.
@@ -24,6 +24,9 @@ func (a frameworkAudio) OpenPlayback(ctx context.Context, endpoint string, forma
 }
 
 func (a frameworkAudio) BeginConversation(ctx context.Context, activationID string) (turn.Conversation, error) {
+	if activationID != "" {
+		return a.client.BeginSpeakerControlConversation(ctx, activationID)
+	}
 	return a.client.BeginConversation(ctx, activationID)
 }
 

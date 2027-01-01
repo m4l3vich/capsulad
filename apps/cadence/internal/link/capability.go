@@ -1,6 +1,7 @@
 package link
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -52,8 +53,11 @@ func configApplied(cs *cadencev2.ConfigSet) *cadencev2.Envelope {
 	switch {
 	case cs.GetCapability() != audioOutputCapability:
 		code = "unknown_capability"
-	case strings.TrimSpace(cs.GetJson()) != "" && strings.TrimSpace(cs.GetJson()) != "{}":
-		code = "unsupported"
+	case strings.TrimSpace(cs.GetJson()) != "":
+		var config map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(cs.GetJson()), &config); err != nil || config == nil || len(config) != 0 {
+			code = "unsupported"
+		}
 	}
 	return &cadencev2.Envelope{Body: &cadencev2.Envelope_ConfigApplied{
 		ConfigApplied: &cadencev2.ConfigApplied{

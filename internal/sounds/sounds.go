@@ -2,7 +2,8 @@
 // startup jingle, the volume-change tick, the microphone mute/unmute cues and
 // the Bluetooth source-connected cue.
 //
-// The files are the Ubuntu ubuntu-sounds 0.3 set, licensed CC BY-SA (see
+// error.wav is an original synthesized cue. The other files are from the
+// Ubuntu ubuntu-sounds 0.3 set, licensed CC BY-SA (see
 // COPYING beside them). They are compiled into the daemon rather than installed
 // as operator data because they are framework feedback, not application
 // content: the cues must exist on every device and must not be editable,
@@ -34,11 +35,12 @@ type Clip struct {
 }
 
 var (
-	_         = mustClip(startupName) // validated at start, not retained
-	volume    = mustClip("generic.wav")
-	microMute = mustClip("warning.wav")
-	microLive = mustClip("info.wav")
-	btConnect = mustClip("question.wav")
+	_              = mustClip(startupName) // validated at start, not retained
+	volume         = mustClip("generic.wav")
+	microMute      = mustClip("warning.wav")
+	microLive      = mustClip("info.wav")
+	assistantError = mustClip("error.wav")
+	btConnect      = mustClip("question.wav")
 )
 
 // Startup is the installation/startup jingle. Each call decodes a fresh copy
@@ -53,6 +55,9 @@ func MicrophoneMuted() Clip { return microMute }
 
 // MicrophoneLive is the cue for a microphone that just became live.
 func MicrophoneLive() Clip { return microLive }
+
+// AssistantError marks a failed voice turn, never microphone admission.
+func AssistantError() Clip { return assistantError }
 
 // BluetoothConnected is the cue for a source that just connected while the
 // speaker accepts inbound links (speaker mode). It is the authored

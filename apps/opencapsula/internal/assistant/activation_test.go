@@ -52,8 +52,18 @@ func TestRejectedRemoteHeaderClosesLinkWithoutMixingAudio(t *testing.T) {
 			s.seenRemote["remote"] = struct{}{}
 		}
 		s.acceptRemote(&protocol.Message{Type: protocol.TypeRemoteTurn, TurnID: "remote"})
+		if ctx.Err() != nil {
+			t.Fatalf("duplicate=%v closed before audio conflict", duplicate)
+		}
+		if !duplicate {
+			s.dispatch(inboundFrame{op: websocket.OpText, payload: []byte(`{"type":"turn_complete","turn_id":"remote"}`)})
+			if ctx.Err() != nil || s.wireAmbiguous {
+				t.Fatal("completed overlapping remote turn left link ambiguous")
+			}
+			s.acceptRemote(&protocol.Message{Type: protocol.TypeRemoteTurn, TurnID: "next"})
+		}
 		s.dispatch(inboundFrame{op: websocket.OpBinary, payload: []byte{1, 2}})
-		if ctx.Err() == nil || !s.wireBlocked {
+		if ctx.Err() == nil || !s.wireAmbiguous {
 			t.Fatalf("duplicate=%v did not close the unsafe boundary", duplicate)
 		}
 		select {

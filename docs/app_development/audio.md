@@ -132,6 +132,33 @@ The framework keeps a rolling **1 second** of capture history.
   `discontinuity`/`dropped_frames_before` on the next chunk; the daemon does not pretend the
   whole history was delivered.
 
+### Go speech endpointer
+
+`capsulad/sdk/speech` provides a zero-value `Endpointer` for mono `PCM_S16LE`.
+Pass the actual sample rate to `Observe(pcm, rate, feed)`; use a stable rate above
+6800 Hz so the 3400 Hz speech-band cutoff is below Nyquist. It analyzes fixed
+20 ms frames, independent of chunk boundaries. It does not resample or downmix.
+Pass complete 16-bit samples.
+
+Use `speech.FeedCalibrate` for the oldest pre-roll, at least 420 ms before the
+activation timestamp, `speech.FeedWarm` for the remaining pre-activation audio
+(including the wakeword), and `speech.FeedLive` for audio at or after activation
+or when timestamps are unavailable. Calibration learns a low-percentile room
+floor; warm samples update filter state without learning or detecting speech.
+Call `Gap()` before feeding a chunk marked discontinuous or reporting dropped
+frames. It clears filter and partial-frame state without counting missing audio
+as silence, while preserving the learned floor and any confirmed utterance.
+`Reset()` also clears the current hypothesis but retains the floor and pending
+calibration; use a new zero-value endpointer for a new turn.
+
+`Observe` returns `Events` with `Started`, `Ended`, and `Rejected` flags.
+`Started` is a hypothesis, not proof of speech; `ConfirmedSpeech()` reports
+confirmation while active, and `Ended` signals a confirmed utterance after a
+700 ms level drop. `Active()` includes unconfirmed hypotheses. A steady tone
+can be indistinguishable from a sustained vowel. Apply independent no-speech and
+maximum-duration limits, and for hold-to-talk use the input release rather than
+automatic end-of-speech.
+
 ### Buffering and backpressure
 
 - Each capture has a bounded event queue (64 entries, enough for the 1-second pre-roll plus
@@ -185,6 +212,10 @@ reflected in the next delivered chunk's discontinuity fields. `Done` does not
 depend on draining `Chunks`. Revocation ends the guarded RPC with `CANCELLED`
 rather than an in-band notice, and the native SDK stops delivering queued
 events once it observes terminal status.
+Read `Mic.Err()` after closure in Go. Treat revocation as a failed or cancelled
+capture, not as the user finishing their sentence. Capture admission plays the
+framework listening cue; do not add another beep. An eligible assistant can call
+`PlayAssistantError` for a failed turn, not for intentional dismissal.
 
 ## Playback
 
@@ -291,14 +322,21 @@ With the opt-in it consumes a separate one-shot activation grant; see
 [AssistantService](services.md#assistantservice). Treat the ID as the ducking handle and do not
 keep a conversation open longer than the actual turn.
 
+The selected, bound READY assistant may call `AssistantService.PlayAssistantError`
+for best-effort failure feedback. It is not an additional activation cue.
+
 ## Volume and mute
 
 | Operation | App access |
 |---|---|
-| `GetAudioState` | Readable. Returns `master_volume` (0–1 control position), `microphone_muted`, `microphone_mute_is_hardware`. |
+| `GetAudioState` | Readable. Returns `master_volume` (0–1 control position), `microphone_muted`, `microphone_mute_is_hardware`, and `wakeword_enabled`. |
+| `WatchAudioState` | Readable. Streams an initial snapshot followed by coalesced updates of the same fields. |
 | `SetMasterVolume` | Administrator, plus the installed AirPlay 2 receiver's authenticated READY run. Every other supervised app gets `PERMISSION_DENIED`. |
 | `SetMicrophoneMuted` | Administrator only; a supervised app gets `PERMISSION_DENIED`. |
-| `AssistantService.ControlSpeaker` | The authenticated READY run that owns an opted-in live activation conversation; speaker volume only. |
+| `AssistantService.ControlSpeaker` | The authenticated READY run that owns an opted-in live activation conversation; speaker volume and, for local activations only, Bluetooth speaker controls. Never microphone mute. |
+
+`wakeword_enabled` is the global wakeword setting, independent of effective
+microphone mute.
 
 `master_volume` is a **ceiling per app**, not a post-sum gain shared by everyone. The mixer
 starts at the `0.6` position and follows the persisted device setting; physical volume keys and the

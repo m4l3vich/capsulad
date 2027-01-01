@@ -301,7 +301,7 @@ func (a *app) recordAuthStatus(ok bool, detail string) {
 		if revision == 0 {
 			return
 		}
-		callErr := a.putAuthStatus(base, strconv.FormatUint(revision, 10), valueJSON)
+		callErr := a.putTextSetting(base, settings.KeyLastAuthStatus, strconv.FormatUint(revision, 10), valueJSON)
 		if callErr == nil {
 			a.mu.Lock()
 			a.lastStatusWrite = text
@@ -322,12 +322,12 @@ func (a *app) recordAuthStatus(ok bool, detail string) {
 	log.Printf("marusia: could not record the auth status; a newer settings revision won")
 }
 
-func (a *app) putAuthStatus(base context.Context, expectedRevision string, valueJSON []byte) error {
+func (a *app) putTextSetting(base context.Context, key, expectedRevision string, valueJSON []byte) error {
 	request := map[string]any{
 		"appId":            a.env.AppID,
 		"expectedRevision": expectedRevision,
 		"changes": []any{
-			map[string]any{"key": settings.KeyLastAuthStatus, "valueJson": string(valueJSON)},
+			map[string]any{"key": key, "valueJson": string(valueJSON)},
 		},
 	}
 	callCtx, cancel := context.WithTimeout(base, 10*time.Second)
@@ -337,8 +337,11 @@ func (a *app) putAuthStatus(base context.Context, expectedRevision string, value
 		return err
 	}
 	a.mu.Lock()
-	if revision, ok := revisionOf(response["revision"]); ok && revision > a.revision {
+	if revision, ok := revisionOf(response["revision"]); ok && revision >= a.revision {
 		a.revision = revision
+		if key == settings.KeyAlarmRingtone {
+			_ = json.Unmarshal(valueJSON, &a.values.AlarmRingtone)
+		}
 	}
 	a.mu.Unlock()
 	return nil
@@ -476,9 +479,9 @@ func provisionVK(ctx context.Context, env capsulad.Env, baseURL, raw, deviceID s
 	}
 	var body struct {
 		Result struct {
-			SessionID     string `json:"session_id"`
-			SessionSecret string `json:"session_secret"`
-			AccountID     any    `json:"account_id"`
+			SessionID     string          `json:"session_id"`
+			SessionSecret string          `json:"session_secret"`
+			AccountID     json.RawMessage `json:"account_id"`
 		} `json:"result"`
 	}
 	if err := vkPost(ctx, client, base+"/registration/get_session", sessionParams, &body); err != nil {
@@ -487,10 +490,19 @@ func provisionVK(ctx context.Context, env capsulad.Env, baseURL, raw, deviceID s
 	if body.Result.SessionID == "" || body.Result.SessionSecret == "" {
 		return vkSession{}, errors.New("marusia: registration/get_session returned an incomplete session")
 	}
+	accountID := strings.TrimSpace(string(body.Result.AccountID))
+	if accountID == "null" {
+		accountID = ""
+	} else if strings.HasPrefix(accountID, "\"") {
+		var value string
+		if json.Unmarshal(body.Result.AccountID, &value) == nil {
+			accountID = value
+		}
+	}
 	return vkSession{
 		ID:        body.Result.SessionID,
 		Secret:    body.Result.SessionSecret,
-		AccountID: fmt.Sprint(body.Result.AccountID),
+		AccountID: accountID,
 	}, nil
 }
 
@@ -501,7 +513,7 @@ func lookupVKUser(ctx context.Context, client *capsulad.HTTPClient, token string
 	}.Encode()
 	response, err := client.Do(ctx, capsulad.HTTPRequest{
 		Method: "GET", URL: endpoint,
-		Header: map[string]string{"Accept": "application/json"},
+		Header:  map[string]string{"Accept": "application/json"},
 		Timeout: vkExchangeTimeout,
 	})
 	if err != nil {
@@ -533,7 +545,7 @@ func lookupVKUser(ctx context.Context, client *capsulad.HTTPClient, token string
 func vkPost(ctx context.Context, client *capsulad.HTTPClient, endpoint string, params url.Values, target any) error {
 	response, err := client.Do(ctx, capsulad.HTTPRequest{
 		Method: "POST", URL: endpoint + "?" + params.Encode(),
-		Header: map[string]string{"Accept": "application/json"},
+		Header:  map[string]string{"Accept": "application/json"},
 		Timeout: vkExchangeTimeout,
 	})
 	if err != nil {

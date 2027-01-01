@@ -90,7 +90,7 @@ func pluginTools(hardware surfaceHardware) []protocol.PluginTool {
 				Params: []protocol.PluginParam{
 					{Name: "mode", Type: "string", Description: "One of text, clock, face, sleep, wake, off.", Enum: []string{"text", "clock", "face", "sleep", "wake", "off"}},
 					{Name: "text", Type: "string", Description: "Latin letters, digits and signs for mode=text."},
-					{Name: "seconds", Type: "integer", Description: "How long to keep it, default 600; 5 to 43200.", Minimum: numberPtr(5), Maximum: numberPtr(43200)},
+					{Name: "seconds", Type: "integer", Description: "How long to keep it, default 600; 0 to 43200.", Minimum: numberPtr(0), Maximum: numberPtr(43200)},
 				},
 			},
 			protocol.PluginTool{
@@ -126,15 +126,12 @@ func normalizePluginCommand(c *protocol.Command) *protocol.Command {
 	switch c.Action {
 	case toolDisplayShow:
 		action = commands.ActionDisplayShow
-		args = map[string]any{"brightness": 0, "seconds": float64(600)}
-		if mode, ok := c.Args["mode"].(string); ok {
-			args["mode"] = mode
+		args = make(map[string]any, len(c.Args)+1)
+		for key, value := range c.Args {
+			args[key] = value
 		}
-		if text, ok := c.Args["text"].(string); ok {
-			args["text"] = text
-		}
-		if seconds, ok := numericArg(c.Args["seconds"]); ok {
-			args["seconds"] = seconds
+		if _, ok := args["seconds"]; !ok {
+			args["seconds"] = float64(600)
 		}
 	case toolDisplayReset:
 		action = commands.ActionDisplayReset
@@ -305,9 +302,11 @@ func listApplications(ctx context.Context, caller jsonCaller) (map[string]any, e
 }
 
 type appMethod struct {
-	RPCName           string `json:"rpcName"`
-	Summary           string `json:"summary"`
-	SemanticsMarkdown string `json:"semanticsMarkdown"`
+	RPCName             string `json:"rpcName"`
+	Summary             string `json:"summary"`
+	SemanticsMarkdown   string `json:"semanticsMarkdown"`
+	RequestExampleJSON  string `json:"requestExampleJson"`
+	ResponseExampleJSON string `json:"responseExampleJson"`
 }
 
 type describedInterface struct {
@@ -380,7 +379,7 @@ func describeApplication(ctx context.Context, caller jsonCaller, appID, service 
 		if i == maxAppMethods {
 			break
 		}
-		entry := map[string]any{"method": method.RPCName, "summary": method.Summary, "semantics": method.SemanticsMarkdown}
+		entry := map[string]any{"method": method.RPCName, "summary": method.Summary, "semantics": method.SemanticsMarkdown, "request_example_json": method.RequestExampleJSON, "response_example_json": method.ResponseExampleJSON}
 		methods = append(methods, entry)
 	}
 	result := map[string]any{

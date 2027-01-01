@@ -242,11 +242,16 @@ that becomes a swipe, or movement recognised as a circle, cancels the pending ho
 capture emits no `hold`; it forwards raw reports and the touchdown key edges without stitching.
 
 **Fat uncaptured hold.** With no app capture, the same continuous 700 ms hold activates the
-selected assistant during the hold, or drives the stopwatch's hold gesture when it owns the
-button. In hold-to-talk the matching lift ends the turn; in hold-to-summon it leaves the turn
+selected assistant during the hold. In hold-to-talk the matching lift ends the turn;
+in hold-to-summon it leaves the turn
 open. A press that dismisses a sounding alert or an assistant turn is consumed with its hold
 and release and never activates. A short contact remains a media tap. None of this changes the
 Mini contract above.
+
+On both panels, publish `MediaPlayerService` for standalone music. When there is no
+active voice conversation, microphone stream or turn capture, playing that music does
+not consume the media key as assistant dismissal. Associate reply audio with its
+conversation, not with the standalone player.
 
 For `touch.panel.main`, capability advertisement and delivered evidence are backend-specific.
 Mini advertises partial gestures without raw coordinates; it does not emit raw coordinate

@@ -6,8 +6,8 @@ from routing to driver submission; acoustics and photons are separate, explicitl
 
 ## Fat Capsula notes
 
-Fat Capsula has no segment display or built-in Clock; the built-in timers, alarms and
-stopwatch are not available. It has no `/dev/topleds` and no known software-controlled
+Fat Capsula has no segment display. Clock provides timers and alarms, with ring and
+sound alerts until dismissal, but no stopwatch. It has no `/dev/topleds` and no known software-controlled
 microphone GPIO gate. Capsule-14 operator observations establish EV_SW bit 4 = 0 muted
 and 1 unmuted, a clockwise G/R/B ring and the
 touch transform `x = rawY`, `y = 1 - rawX`. Unknown switch state fails closed, and physical mute
@@ -203,8 +203,26 @@ feedback.
   conversation; mute sets the durable master to zero and unmute restores the preceding nonzero
   level only if no intervening volume write superseded it. At volume zero the normal microphone
   audio admission gate still applies, so a spoken unmute cannot bypass that gate; use a physical
-  volume control or the administrator UI to restore sound. Assistant Bluetooth pairing is not
-  exposed: the administrator's discoverability and incoming-connection preferences remain in force.
+  volume control or the administrator UI to restore sound. The assistant cannot mute or
+  unmute the hardware microphone on Mini or Fat.
+- Only the assistant handling a local wakeword or touch turn may enable Bluetooth speaker
+  mode, open pairing, turn speaker mode off or disconnect the phone. Pairing gives two blue
+  pulses and a `bt` indication where available. Its two-minute window outlasts the turn;
+  repeating the request restarts it. Speaker mode stays on afterward. An administrator can
+  change discoverability independently. Turning speaker mode off closes pairing and drops
+  the source without powering down BLE. Disconnect alone retains the bond and preferences.
+- On connection and reconnection Marusia refreshes its alarm table and light
+  settings. A refresh does not change master volume or the saved daytime clock.
+  Night brightness follows the device timezone, including windows across midnight.
+  Turning night mode off, ending the window or stopping the assistant restores the
+  current daytime setting. A stock animation uses a temporary capture, not a
+  saved effect. Dismissal, interruption or completion releases it.
+- Clock owns Marusia alarm timing, the ringing indication and dismissal. When an alarm
+  rings, Marusia resolves the current ringtone and streams it under a renewable lease.
+  If startup or renewal fails, Clock plays its local chime while the alert remains active.
+  Dismissal cancels resolution or playback. Marusia alarm volume applies to
+  the stream and the chime. At zero the alarm is visual only. Reminders use
+  the local chime independently of alarm volume.
   The assistants present named framework ring states through the normal ring
   capture. Listening remains visibly lit at zero level. RK3308 Mini stock
   optionally replays the installed listening intro once, then selects a stock
@@ -217,6 +235,9 @@ feedback.
   output writer; capture loss, dismissal, cancellation and terminal completion
   release the presentation to the chosen baseline. This is software behavior,
   not optical parity evidence.
+  OpenCapsula converts supported PCM16 microphone formats to 16 kHz mono.
+  Replies at 16 or 24 kHz mono play directly. Other supported LINEAR16 formats
+  are downmixed and resampled; cancellation discards buffered samples.
   OpenCapsula keeps a touch hold-to-talk turn open through ordinary pauses and
   ends it on the matching release (or its safety limit); release without speech
   produces the error indication. Its volume commands use the live
@@ -308,9 +329,19 @@ feedback.
   snapshots of contact IDs only; default subscribers are unchanged. The
   indication releases to black when no contacts remain. Partial-capture circles
   continue to control framework volume.
+- **Cadence URL audio.** A linked server can start a direct audio URL as a standalone
+  media session. Now Playing shows buffering, then playing or paused. A replacement
+  must produce audio before it takes over. Unsupported content is refused without
+  stopping an existing track. A voice turn can duck the session; dismissing that turn
+  does not stop it. Stop, link loss and app shutdown cancel the stream. Normal completion
+  drains the output and removes the player. Cadence can seek within bounded
+  finite media, not live streams. An overlay plays once without replacing
+  the session or claiming Now Playing. A new overlay interrupts the old one.
 - **Media control.** A short circle tap toggles current media and left/right swipes skip
-  previous/next. Priority after alert/turn dismissal and the stopwatch contract: a standard provider
-  that is playing, then one that is paused, then a connected Bluetooth source via the public
+  previous/next. A standalone stream from an assistant that publishes a media player
+  does not count as a voice turn. Its active conversation, microphone or turn capture
+  still takes dismissal priority. After alert/turn dismissal and the stopwatch contract,
+  the order is a playing or buffering provider, a paused provider, a connected Bluetooth source via the public
   `BluetoothMediaService`, then another standard provider. No Bluetooth provider app is bundled and
   no app id is reserved for one: when no media app is playing or paused — the normal case for a
   connected phone — the circle key and swipes drive the source through that public service, and the
@@ -350,6 +381,16 @@ feedback.
   `BluetoothMediaService.Command` for the framework-owned source — and there is no private
   daemon→hardware path. Works with no media app installed; commands are serialized; full capture
   suppresses them.
+- **Assistant feedback.** The framework plays `info.wav` when it admits capture,
+  including guarded follow-ups. Apps do not add another listening beep. A failed
+  activation or reply can request the short `error.wav` double tap. Dismissal,
+  ordinary end of speech and idle link loss are silent. Switching off a ring or
+  clock baseline preserves its provider and does not hide a microphone or alarm.
+- **Server alarms.** Clock stores absolute occurrences separately for each app.
+  Replacing a schedule does not edit manual alarms or dismiss an alert already
+  ringing. OpenCapsula resolves requested music while Clock owns the alert.
+  If the app or music stream is unavailable, Clock plays its local chime at
+  the requested gain. The normal alert dismissal stops both paths.
 - **Listening.** Teal tracks the framework's processed application microphone tap; blue chase covers
   the post-speech delay and reply. Onset and end are measured in sample time against a learned
   room-noise floor. An utterance ends after 700 ms in which the 300–3400 Hz band level has fallen
@@ -570,8 +611,8 @@ feedback.
   control characters, persisted by BlueZ as the adapter alias and advertised without a power cycle.
   The provisioning AP SSID is derived from this name only when the AP is (re)started, and uses its
   first 32 UTF-8 bytes on a rune boundary (a Wi-Fi SSID cannot carry more), so a rename while the
-  AP is up takes effect on the next raise. Apps cannot change adapter exposure or the advertised name:
-  there is no framework RPC for either.
+  AP is up takes effect on the next raise. Apps cannot rename the adapter. Only the local
+  assistant grant described above allows an app to change Bluetooth exposure.
   A source PulseAudio is actively streaming is not torn down
   to switch owners; the switch completes after it disconnects, while an idle PulseAudio module set is
   retired as soon as the native sink is armed even if a source is merely connected or paused. A

@@ -77,8 +77,12 @@ func TestNormalizePluginCommandsPreservesActionSurface(t *testing.T) {
 		Args: map[string]any{"mode": "text", "text": "AIR", "seconds": float64(30), "brightness": float64(90)},
 	})
 	if got.Action != commands.ActionDisplayShow || got.Args["mode"] != "text" ||
-		got.Args["text"] != "AIR" || got.Args["seconds"] != float64(30) || got.Args["brightness"] != 0 {
+		got.Args["text"] != "AIR" || got.Args["seconds"] != float64(30) || got.Args["brightness"] != float64(90) {
 		t.Fatalf("normalized = %+v", got)
+	}
+	invalid := normalizePluginCommand(&protocol.Command{Action: toolDisplayShow, Args: map[string]any{"mode": 123}})
+	if invalid.Args["mode"] != 123 {
+		t.Fatal("invalid mode was silently discarded")
 	}
 	if got := normalizePluginCommand(&protocol.Command{ID: "c", Action: toolSensorsGet}); got.Action != commands.ActionSensorsGet {
 		t.Fatalf("sensors action = %q", got.Action)
@@ -136,8 +140,8 @@ func TestAppsDescribeReturnsMethodsAndExamples(t *testing.T) {
 
 func TestFrameworkCallUsesAllowlistAndObjectArgs(t *testing.T) {
 	f := &pluginFake{replies: map[string]string{
-		"/capsulad.framework.v1.SystemService/GetStatus": `{"uptimeMs":"1","daemonVersion":"v"}`,
-		"/capsulad.framework.v1.ApplicationService/ListRuns": `{"runs":[]}`,
+		"/capsulad.framework.v1.SystemService/GetStatus":       `{"uptimeMs":"1","daemonVersion":"v"}`,
+		"/capsulad.framework.v1.ApplicationService/ListRuns":   `{"runs":[]}`,
 		"/capsulad.framework.v1.BluetoothMediaService/Command": `{"connected":true}`,
 	}}
 	data, err := callFramework(context.Background(), f, &protocol.Command{Action: toolFrameworkCall, Args: map[string]any{

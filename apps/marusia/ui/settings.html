@@ -230,12 +230,119 @@
   function buildAdvanced() {
     advanced.replaceChildren();
     controls = {};
+    advanced.appendChild(buildSessionPair());
+    advanced.appendChild(buildCoordinates());
     (schema.settings || []).forEach(function (def) {
-      if (!def || !def.key || def.key === 'vk_access_token' || def.key === 'last_auth_status') return;
+      if (!def || !def.key || def.key === 'vk_access_token' || def.key === 'last_auth_status' || def.key === 'alarm_ringtone_id' || def.key === 'session_id' || def.key === 'session_secret' || def.key === 'latitude' || def.key === 'longitude') return;
       advanced.appendChild(buildField(def));
     });
     advancedBuilt = true;
     refreshAdvanced();
+  }
+
+  function buildSessionPair() {
+    var wrapper = document.createElement('div');
+    wrapper.className = 'form-control gap-2';
+    var label = document.createElement('span');
+    label.className = 'label-text';
+    label.textContent = 'Vendor session ID and secret';
+    wrapper.appendChild(label);
+    var state = document.createElement('span');
+    state.className = 'badge badge-sm badge-ghost';
+    wrapper.appendChild(state);
+    var inputs = ['Session ID', 'Session secret'].map(function (name) {
+      var input = document.createElement('input');
+      input.type = 'password';
+      input.autocomplete = 'new-password';
+      input.className = 'input input-bordered input-sm w-full';
+      input.placeholder = name;
+      wrapper.appendChild(input);
+      return input;
+    });
+    var row = document.createElement('div');
+    row.className = 'flex flex-wrap gap-2';
+    var save = document.createElement('button');
+    save.type = 'button';
+    save.className = 'btn btn-ghost btn-sm';
+    save.textContent = 'Replace both';
+    save.addEventListener('click', function () {
+      var id = inputs[0].value.trim();
+      var secret = inputs[1].value.trim();
+      if (!id || !secret) {
+        setControlStatus('Enter both the session ID and secret.', 'err');
+        return;
+      }
+      sendPatch([{ key: 'session_id', valueJson: JSON.stringify(id) },
+        { key: 'session_secret', valueJson: JSON.stringify(secret) }], 'advanced');
+      inputs.forEach(function (input) { input.value = ''; });
+    });
+    var clear = document.createElement('button');
+    clear.type = 'button';
+    clear.className = 'btn btn-ghost btn-sm';
+    clear.textContent = 'Clear both';
+    clear.addEventListener('click', function () {
+      sendPatch([{ key: 'session_id', clear: true }, { key: 'session_secret', clear: true }], 'advanced');
+    });
+    row.appendChild(save);
+    row.appendChild(clear);
+    wrapper.appendChild(row);
+    controls.session_id = { refresh: function () {
+      var id = values.session_id && values.session_id.hasValue;
+      var secret = values.session_secret && values.session_secret.hasValue;
+      state.textContent = id && secret ? 'stored — never shown' : (id || secret ? 'incomplete' : 'not set');
+      clear.hidden = !id && !secret;
+    } };
+    return wrapper;
+  }
+
+  function buildCoordinates() {
+    var wrapper = document.createElement('div');
+    wrapper.className = 'form-control gap-2';
+    var label = document.createElement('span');
+    label.className = 'label-text';
+    label.textContent = 'Location (optional)';
+    wrapper.appendChild(label);
+    var inputs = ['Latitude', 'Longitude'].map(function (name) {
+      var input = document.createElement('input');
+      input.type = 'number';
+      input.step = 'any';
+      input.min = name === 'Latitude' ? '-90' : '-180';
+      input.max = name === 'Latitude' ? '90' : '180';
+      input.placeholder = name;
+      input.className = 'input input-bordered input-sm w-full';
+      wrapper.appendChild(input);
+      return input;
+    });
+    var row = document.createElement('div');
+    row.className = 'flex flex-wrap gap-2';
+    var save = document.createElement('button');
+    save.type = 'button';
+    save.className = 'btn btn-ghost btn-sm';
+    save.textContent = 'Save location';
+    save.addEventListener('click', function () {
+      var lat = inputs[0].value.trim(), lon = inputs[1].value.trim();
+      if (!lat || !lon || !inputs[0].checkValidity() || !inputs[1].checkValidity()) {
+        setControlStatus('Enter a latitude from -90 to 90 and longitude from -180 to 180.', 'err');
+        return;
+      }
+      sendPatch([{key: 'latitude', valueJson: JSON.stringify(lat)},
+        {key: 'longitude', valueJson: JSON.stringify(lon)}], 'advanced');
+    });
+    var clear = document.createElement('button');
+    clear.type = 'button';
+    clear.className = 'btn btn-ghost btn-sm';
+    clear.textContent = 'Clear location';
+    clear.addEventListener('click', function () {
+      sendPatch([{key: 'latitude', valueJson: '""'}, {key: 'longitude', valueJson: '""'}], 'advanced');
+    });
+    row.appendChild(save);
+    row.appendChild(clear);
+    wrapper.appendChild(row);
+    controls.latitude = { refresh: function () {
+      if (document.activeElement !== inputs[0]) inputs[0].value = storedText(values.latitude);
+      if (document.activeElement !== inputs[1]) inputs[1].value = storedText(values.longitude);
+    } };
+    return wrapper;
   }
 
   function buildField(def) {

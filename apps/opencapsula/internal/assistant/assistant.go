@@ -6,11 +6,13 @@ package assistant
 import (
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"math/rand/v2"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -48,12 +50,13 @@ const agentVersion = "0.2.0"
 
 // Assistant is the process-wide state. One instance serves one supervised run.
 type Assistant struct {
-	ctx    context.Context
-	env    capsulad.Env
-	client *capsulad.Client
-	log    *log.Logger
-	ring   *ring.View
-	alarms alarmClock
+	ctx           context.Context
+	env           capsulad.Env
+	client        *capsulad.Client
+	log           *log.Logger
+	ring          *ring.View
+	managedAlarms managedAlarmState
+	mediaWatches  mediaWatchState
 
 	activations chan activationItem
 	actions     chan actionItem
@@ -66,14 +69,13 @@ type Assistant struct {
 	cfg                config.Config
 	revision           uint64
 	cancelAnnouncement context.CancelFunc
+	cancelDial         context.CancelFunc
 	frameworkID        string
 	fallbackID         string
 	lastRingLog        time.Time
 	releases           map[string]chan struct{}
 
-	alarmSession     *session           // guarded by mu
-	cancelAlarmMusic context.CancelFunc // guarded by mu
-	alarmRingMu      sync.Mutex         // serializes alarm and disconnect ring acquisition
+	alarmSession *session // guarded by mu
 
 	// disconnected marks that this outage already showed the amber indication,
 	// so repeated dial failures during backoff do not re-claim the ring.
@@ -175,13 +177,6 @@ func (a *Assistant) onActivation(activation *capsulad.Activation) {
 		a.log.Printf("opencapsula: activation without an id dropped origin=%s", activation.Origin.String())
 		return
 	}
-	if activation.Origin == capsulad.ActivationOriginTouch {
-		if a.alarms.dismiss() {
-			return
-		}
-	} else if a.alarms.active() {
-		return
-	}
 	item := activationItem{activation: activation, queuedAt: time.Now()}
 	if activation.ExpiresMonotonicNS > activation.MonotonicTimeNS {
 		item.expiresAfter = time.Duration(activation.ExpiresMonotonicNS-activation.MonotonicTimeNS) * time.Nanosecond
@@ -226,11 +221,15 @@ func (a *Assistant) forgetRelease(id string) {
 }
 
 func (a *Assistant) onAction(invocation *capsulad.ActionInvoked) {
-	if invocation == nil || invocation.ActionID != dismissAction {
+	if invocation == nil {
 		return
 	}
-	if a.alarms.dismiss() {
-		go a.notifyAction(invocation, true, "alarm dismissed")
+	if invocation.ActionID == "test_connection" {
+		go a.testConnection(invocation)
+		return
+	}
+	if invocation.ActionID != dismissAction {
+		go a.notifyAction(invocation, false, "unknown action")
 		return
 	}
 	select {
@@ -244,7 +243,6 @@ func (a *Assistant) onSettings(changed *capsulad.SettingsChanged) {
 	if changed == nil {
 		return
 	}
-	a.settingsOnce.Do(func() { close(a.settingsReady) })
 	a.mu.Lock()
 	if changed.Revision != 0 && changed.Revision < a.revision {
 		current := a.revision
@@ -255,8 +253,8 @@ func (a *Assistant) onSettings(changed *capsulad.SettingsChanged) {
 	old := a.cfg
 	next, rejected := config.Apply(a.cfg, changed)
 	a.cfg = next
-	if a.cancelAlarmMusic != nil && alarmSourceFor(old) != alarmSourceFor(next) {
-		a.cancelAlarmMusic()
+	if old != next && a.cancelDial != nil {
+		a.cancelDial()
 	}
 	if a.cancelAnnouncement != nil && (old.AnnouncementReplies != next.AnnouncementReplies ||
 		old.ServerURL != next.ServerURL || old.Token != next.Token || old.DeviceID != next.DeviceID) {
@@ -266,11 +264,21 @@ func (a *Assistant) onSettings(changed *capsulad.SettingsChanged) {
 		a.revision = changed.Revision
 	}
 	a.mu.Unlock()
+	a.settingsOnce.Do(func() { close(a.settingsReady) })
 	for _, reason := range rejected {
 		a.log.Printf("opencapsula: setting rejected: %s", reason)
 	}
-	if old.ServerURL != next.ServerURL || old.Token != next.Token {
-		a.log.Printf("opencapsula: server URL or token changed; the next connection uses it")
+	if old != next {
+		a.mu.Lock()
+		session := a.alarmSession
+		a.mu.Unlock()
+		if session != nil && session.cancel != nil {
+			session.cancel()
+		}
+		select {
+		case a.wake <- struct{}{}:
+		default:
+		}
 	}
 	if old.FollowUp != next.FollowUp || old.Earcons != next.Earcons {
 		a.log.Printf("opencapsula: follow_up=%t earcons=%t", next.FollowUp, next.Earcons)
@@ -307,8 +315,6 @@ func (a *Assistant) nextTurnID(cfg config.Config) string {
 // immediately failing dial still backs off before the next attempt.
 func (a *Assistant) Run() {
 	defer a.ring.Release()
-	a.alarms.start(a.ctx, a.playAlarm)
-	defer a.alarms.close()
 	// The framework sends the initial settings snapshot right after AppReady.
 	// Waiting briefly avoids a first connection to the manifest default when
 	// the operator configured another server. A missing snapshot still starts
@@ -326,17 +332,40 @@ func (a *Assistant) Run() {
 			return
 		}
 		cfg := a.Config()
+		a.setConnectionStatus("reconnecting")
 		hardware := a.discoverSurfaceHardware(a.ctx)
 		hello := a.hello(cfg, hardware)
-		link, err := remote.Dial(a.ctx, a.env, cfg, hello)
+		dialCtx, dialCancel := context.WithCancel(a.ctx)
+		a.mu.Lock()
+		if a.cfg != cfg {
+			a.mu.Unlock()
+			dialCancel()
+			continue
+		}
+		a.cancelDial = dialCancel
+		a.mu.Unlock()
+		link, err := remote.Dial(dialCtx, a.env, cfg, hello)
+		a.mu.Lock()
+		a.cancelDial = nil
+		changed := a.cfg != cfg
+		a.mu.Unlock()
+		dialCancel()
+		if changed {
+			if link != nil {
+				link.CloseNow()
+			}
+			continue
+		}
 		if err != nil {
 			if a.ctx.Err() != nil {
 				return
 			}
 			if IsAuthError(err) {
+				a.setConnectionStatus("unauthorized")
 				a.log.Printf("opencapsula: the server refused the device token; check the token setting")
 			}
 			a.log.Printf("opencapsula: connect failed: %v", err)
+			a.failOfflineActivations()
 			a.showDisconnected()
 			if !a.wait(backoff) {
 				return
@@ -345,6 +374,7 @@ func (a *Assistant) Run() {
 			continue
 		}
 		backoff = minBackoff
+		a.setConnectionStatus("connected")
 		a.mu.Lock()
 		a.disconnected = false
 		a.mu.Unlock()
@@ -370,6 +400,76 @@ func (a *Assistant) Run() {
 	}
 }
 
+func (a *Assistant) failOfflineActivations() {
+	for {
+		select {
+		case item := <-a.activations:
+			a.forgetRelease(item.activation.ID)
+			if !item.expired() {
+				ctx, cancel := context.WithTimeout(a.ctx, 4*time.Second)
+				_ = a.client.PlayAssistantError(ctx)
+				cancel()
+			}
+		default:
+			return
+		}
+	}
+}
+
+func (a *Assistant) testConnection(invocation *capsulad.ActionInvoked) {
+	ctx, cancel := context.WithTimeout(a.ctx, 20*time.Second)
+	defer cancel()
+	cfg := a.Config()
+	link, err := remote.Dial(ctx, a.env, cfg, a.hello(cfg, a.discoverSurfaceHardware(ctx)))
+	if err != nil {
+		a.notifyAction(invocation, false, "connection failed")
+		return
+	}
+	link.CloseNow()
+	a.notifyAction(invocation, true, "connection successful")
+}
+
+func (a *Assistant) setConnectionStatus(status string) {
+	if a.env.AppID == "" {
+		return
+	}
+	a.mu.Lock()
+	revision := a.revision
+	a.mu.Unlock()
+	if revision == 0 {
+		return
+	}
+	value, _ := json.Marshal(status)
+	ctx, cancel := context.WithTimeout(a.ctx, 5*time.Second)
+	defer cancel()
+	for range 3 {
+		request := map[string]any{
+			"appId":            a.env.AppID,
+			"expectedRevision": strconv.FormatUint(revision, 10),
+			"changes":          []any{map[string]any{"key": "connection_status", "valueJson": string(value)}},
+		}
+		var response struct {
+			Revision string `json:"revision"`
+		}
+		err := a.client.CallJSON(ctx, "", "capsulad.framework.v1.ApplicationConfigurationService", "Update", request, &response, 5*time.Second)
+		if err == nil {
+			return
+		}
+		if !strings.Contains(strings.ToLower(err.Error()), "aborted") && !strings.Contains(strings.ToLower(err.Error()), "stale") {
+			a.log.Printf("opencapsula: connection status update: %v", err)
+			return
+		}
+		if err := a.client.CallJSON(ctx, "", "capsulad.framework.v1.ApplicationConfigurationService", "Get", map[string]any{"appId": a.env.AppID}, &response, 5*time.Second); err != nil {
+			a.log.Printf("opencapsula: connection status revision: %v", err)
+			return
+		}
+		revision, err = strconv.ParseUint(response.Revision, 10, 64)
+		if err != nil {
+			return
+		}
+	}
+}
+
 func (a *Assistant) wait(delay time.Duration) bool {
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
@@ -384,11 +484,6 @@ func (a *Assistant) wait(delay time.Duration) bool {
 }
 
 func (a *Assistant) showDisconnected() {
-	a.alarmRingMu.Lock()
-	defer a.alarmRingMu.Unlock()
-	if a.alarms.active() {
-		return
-	}
 	a.mu.Lock()
 	if a.disconnected {
 		a.mu.Unlock()

@@ -39,7 +39,7 @@ controlling the speaker's physical level. It is not a manifest permission; see
 | `PresentationService` | full, app identity required |
 | `AudioService` | full for streams and state reads; `SetMasterVolume` administrator or the installed AirPlay 2 receiver's authenticated READY run; `SetMicrophoneMuted` administrator only |
 | `InputService` | own selected touch capture only |
-| `AssistantService` | `ListWakewordModels`, `BeginConversation`; `ControlSpeaker` requires an explicitly granted live assistant conversation; wakeword sample/training RPCs administrator only |
+| `AssistantService` | `ListWakewordModels`, `BeginConversation` and light reads; the READY selected or bound assistant may switch lights and request error feedback. `ControlSpeaker` requires an explicitly granted live assistant conversation. Wakeword sample/training RPCs are administrator only. |
 | `ApplicationService` | `ListApplications`, `ListRuntimes`, `GetBinaryProvenance`, own runs; `Launch`/`Stop`/`InstallApplication`/`UninstallApplication` administrator only |
 | `ApplicationConfigurationService` | `Describe` public; `Get`/`Update`/`TriggerAction` own app |
 | `AppInterfaceService` | full |
@@ -209,7 +209,8 @@ presentations but has no presets; its response is an empty list.
 | `ListEndpoints` | unary `ListAudioEndpointsResponse` | any local caller | Advertised endpoints and formats. |
 | `Capture` | request then server stream `CaptureAudioEvent` | app identity, indication required | Microphone PCM. |
 | `Playback` | bidi `PlaybackRequest` → `PlaybackEvent` | app identity | Speaker PCM. |
-| `GetAudioState` | unary `AudioState` | any local caller | Mixer and mute state. |
+| `GetAudioState` | unary `AudioState` | any local caller | Master volume, effective microphone mute, hardware mute and global wakeword enablement. |
+| `WatchAudioState` | stream `AudioState` | any local caller | Send `WatchAudioStateRequest{}` for a full initial snapshot and coalesced changes. `wakeword_enabled` is independent of mute. |
 | `SetMasterVolume` | unary `AudioState` | administrator; also the installed AirPlay 2 receiver's authenticated READY run | Persisted device volume position; the mixer applies the tapered gain. |
 | `SetMicrophoneMuted` | unary `AudioState` | administrator | Persisted mute. |
 
@@ -258,12 +259,27 @@ Details, including the five panel keys and gesture names, are in
 |---|---|---|---|
 | `ListWakewordModels` | unary | any local caller | Installed wakeword models. |
 | `BeginConversation` | unary request → server stream `ConversationEvent` | any local caller | Marks a conversation lifetime for audio ducking. |
-| `ControlSpeaker` | unary `AudioState` | authenticated READY activation-owning assistant conversation | Set, adjust or mute speaker volume. |
+| `ControlSpeaker` | unary `AudioState` | authenticated READY activation-owning assistant conversation | Set, adjust or mute speaker volume. Local activation also permits Bluetooth speaker controls. |
+| `PlayAssistantError` | unary `PlayAssistantErrorResponse{}` | READY selected or bound assistant | Send `PlayAssistantErrorRequest{}` once for a failed activation or reply, never on cancellation. |
+| `GetAssistantLights` | unary `AssistantLights` | any local caller | `GetAssistantLightsRequest{}` returns the baseline switches (`lights`, `clock`), configured `clock_brightness` (0–1) and `clock_automatic`. It excludes temporary night overrides. Absent outputs report off. |
+| `WatchAssistantLights` | stream `AssistantLights` | any local caller | Same request; initial state, then coalesced changes. |
+| `SetAssistantLights` | unary `AssistantLights` | READY selected or bound assistant | Supply at least one of `lights`, `clock`, `clock_brightness`, `clock_automatic`, `clock_night`. Omitted values and providers are preserved. Brightness and night profiles require a segment display. A numeric brightness alone does not disable automatic mode. |
 | `RecordWakewordSample` | unary | administrator | Record a training take. |
 | `ListWakewordSamples` | unary | administrator | List takes. |
 | `DeleteWakewordSample` | unary | administrator | Delete a take. |
 | `TrainWakewordClassifier` | server stream `TrainWakewordEvent` | administrator | On-device training with quality gates, for a new word or one existing word in place. |
 | `DeleteWakewordClassifier` | unary | administrator | Remove one trained word's artifact and settings entry. Recordings are kept. |
+
+`SetAssistantLights` accepts `{"clockAutomatic":true}` to follow the ambient
+sensor or `{"clockAutomatic":false,"clockBrightness":0.4}` to save a constant.
+For a temporary brightness, send `{"clockNight":{"enabled":true,"brightness":0.15}}`.
+To schedule it instead, send `{"clockNight":{"startSeconds":79200,"stopSeconds":25200,"brightness":0.15}}`.
+Supply both times in device-local seconds since midnight (0–86399). The start is
+inclusive, the stop exclusive, and different times can span midnight. A schedule
+takes precedence over `enabled`. Omit `brightness` inside `clockNight` for
+automatic night brightness. A new profile replaces the prior profile. Send
+`{"clockNight":{"enabled":false}}` to release your run's profile. The profile
+does not switch the clock on, change the saved settings or outlive the run.
 
 `BeginConversation` normally remains a ducking marker only. To request speaker control, send
 `{"activationId":"…","speakerControl":true}` before capture and keep its stream open.
@@ -274,8 +290,18 @@ or `{"conversationId":"…","muted":true}` (one command only). Set accepts finit
 adjust accepts finite [-1,1] and clamps the result to [0,1]. The response is `AudioState`.
 Mute sets master volume to zero; unmute restores the last nonzero volume only while no other
 master-volume write has superseded the mute. A zero master level means muted. The run, peer,
-conversation lifetime and current selected/bound routing are checked at commit. Commands
-cannot control the microphone or Bluetooth pairing.
+conversation lifetime and current selected/bound routing are checked at commit. No command
+controls the microphone.
+
+For local touch or wakeword activations only, the command can instead be
+`{"conversationId":"…","bluetooth":"SPEAKER_BLUETOOTH_PAIR"}`. API activations do not qualify.
+
+- `SPEAKER_BLUETOOTH_ON` enables incoming audio connections.
+- `SPEAKER_BLUETOOTH_PAIR` also opens discoverability for two minutes. Repeating it
+  restarts the window. It does not persist discoverability or shorten an administrator's setting.
+- `SPEAKER_BLUETOOTH_OFF` disables incoming connections and discoverability and disconnects
+  the current source. The radio remains powered for BLE.
+- `SPEAKER_BLUETOOTH_DISCONNECT` drops only the current source, keeping its bond and policy.
 
 `WakewordModelInfo` = `{model_id, display_name, language, engine_id, available, metrics[],
 threshold, enabled, app_id, detail}`. `metrics` is the gate certificate recorded when that model was
@@ -553,6 +579,7 @@ Details are in [settings-actions.md](settings-actions.md).
 | RPC | Shape | Access | Purpose |
 |---|---|---|---|
 | `ListInterfaces` | unary | any local caller | Declared interfaces across apps. |
+| `WatchInterfaces` | server stream | any local caller | Same `ListAppInterfacesRequest` filters and `ListAppInterfacesResponse` as `ListInterfaces`. Replace your view with each snapshot, starting with the first. Rebind player streams on a new `run_id`. |
 | `DescribeInterface` | unary `AppInterfaceDescription` | any local caller | Descriptor and documentation. |
 
 `ListAppInterfacesRequest` = `{app_id?, running_only}`.

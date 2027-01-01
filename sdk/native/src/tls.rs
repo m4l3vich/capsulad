@@ -180,6 +180,35 @@ impl AsyncWrite for NetStream {
     }
 }
 
+// Validate the exact address passed to connect, not a separate DNS lookup.
+// Exclude special-use IPv4, mapped IPv4 and non-global IPv6 destinations.
+fn public_destination(ip: std::net::IpAddr) -> bool {
+    match ip.to_canonical() {
+        std::net::IpAddr::V4(v) => {
+            !v.is_private()
+                && !v.is_loopback()
+                && !v.is_link_local()
+                && !v.is_documentation()
+                && !matches!(
+                    v.octets(),
+                    [0 | 224..=255, ..]
+                        | [100, 64..=127, ..]
+                        | [192, 0, 0, _]
+                        | [192, 88, 99, _]
+                        | [198, 18..=19, ..]
+                )
+        }
+        std::net::IpAddr::V6(v) => {
+            let [first, second, ..] = v.segments();
+            (0x2000..=0x3fff).contains(&first)
+                && !matches!(
+                    (first, second),
+                    (0x2001, 0..=0x1ff | 0xdb8) | (0x2002, _) | (0x3fff, 0..=0xfff)
+                )
+        }
+    }
+}
+
 /// Connects one bounded TCP (and optional TLS) stream. DNS, TCP and handshake
 /// share one deadline; any timeout is reported as `TIMEOUT`.
 pub async fn connect(
@@ -188,6 +217,7 @@ pub async fn connect(
     tls: Option<Arc<ClientConfig>>,
     name: Option<&str>,
     deadline: Duration,
+    public_only: bool,
 ) -> SdkResult<NetStream> {
     if deadline.is_zero() {
         return Err(SdkError::new(INVALID_ARGUMENT, "connect timeout is zero"));
@@ -204,6 +234,9 @@ pub async fn connect(
         let mut last_error = None;
         let mut tcp = None;
         for address in addresses {
+            if public_only && !public_destination(address.ip()) {
+                continue;
+            }
             match TcpStream::connect(address).await {
                 Ok(stream) => {
                     tcp = Some(stream);
@@ -281,6 +314,29 @@ mod tests {
         )
         .expect_err("malformed PEM must be rejected");
         assert_eq!(err.status, INVALID_ARGUMENT);
+    }
+
+    #[test]
+    fn public_media_destinations() {
+        for addr in [
+            "127.0.0.1",
+            "10.1.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "192.168.1.1",
+            "::ffff:172.16.0.1",
+            "::1",
+            "fe80::1",
+            "fd00::1",
+            "64:ff9b::7f00:1",
+            "2002:7f00:1::1",
+            "ff02::1",
+        ] {
+            assert!(!public_destination(addr.parse().unwrap()), "{addr}");
+        }
+        for addr in ["1.1.1.1", "::ffff:8.8.8.8", "2606:4700:4700::1111"] {
+            assert!(public_destination(addr.parse().unwrap()), "{addr}");
+        }
     }
 
     #[test]

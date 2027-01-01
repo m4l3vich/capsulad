@@ -63,8 +63,8 @@ The library also implements the outbound pieces apps otherwise bundle:
   remote client also caps one decoded message at 4 MiB.
 - `src/stream.rs` — outbound TCP/TLS streams (`tcp_open`, `stream_read`,
   `stream_write`, `stream_shutdown`, `stream_close`, `stream_info`). TLS reuses
-  `tls.rs` (verified, no insecure mode); `nodelay` and `server_name` are
-  options. Reads cap at 4 MiB (`0` = 64 KiB), writes may be partial, clean EOF
+  `tls.rs` (verified, no insecure mode); `public_only` filters private and special-use
+  destinations before dialing. Reads cap at 4 MiB (`0` = 64 KiB), writes may be partial, clean EOF
   is `END_OF_STREAM`, and the ABI timeout convention is `0` poll /
   `0xFFFFFFFF` wait / milliseconds. The connection is split into independent
   read and write halves with separate mutexes: one logical reader, but a read

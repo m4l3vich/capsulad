@@ -8,10 +8,9 @@ UI, at `https://<host>:8443/mcp`.
 The MCP frontend exposes **allowlisted operations from the Web UI**. The `operator` scope
 gets administrative tools, never browser-session management. The `assistant` scope gets
 only [speaker controls](#tools) and reduced snapshots; `status` gets two reads. MCP does
-not create a second control plane and has no private endpoints: every tool either dispatches one
-typed `capsulad.web.v1.Command` through the daemon's allowlisted operation layer, or
-performs one administrative file/read operation the browser performs over its own
-routes. The shared boundary is documented in the source as `opSink`
+not create a second control plane: tools dispatch typed `capsulad.web.v1.Command` operations,
+call narrowly fixed framework and built-in ring RPCs, or perform administrative file
+operations. The shared command boundary is documented in the source as `opSink`
 (`internal/webui/ops.go`): the WebSocket frontend encodes the outcome as protobuf
 frames and the MCP frontend collects it into a tool-call reply, but both drive the same
 `dispatch` and operation validation, with separate scope checks before dispatch.
@@ -175,6 +174,10 @@ same descriptors through a positive allowlist, including nested fields and oneof
 | `delete_wakeword` | operator | `Command.delete_wakeword`. |
 | `dismiss_detection` | operator | `Command.false_detection`. |
 | `clock_command` | assistant, operator | Stopwatch, timers, alarms and active-alert dismissal through `Command.clock` (`app_id` must be `capsulad.clock`). |
+| `ring_get_settings` | assistant, operator | Read `capsulad.ring` settings and their revision. |
+| `ring_update_settings` | assistant, operator | Update `capsulad.ring` settings using `expected_revision`, `values` and a nonempty `update_fields` mask; each named field requires an explicit value. |
+| `list_sensors`, `read_sensor` | assistant, operator | List sensor IDs and units, or read a single sensor snapshot by `sensor_id`. |
+| `dismiss` | assistant, operator | Trigger only the `dismiss` action of the currently selected assistant; use `clock_command` to dismiss clock alerts. |
 | `create_api_key` | operator | `websecurity.Store.CreateAPIKeyWithScopes`; returns the secret once. |
 | `revoke_api_key` | operator | `Command.revoke_api_key`. |
 | `install_app` | operator | the same `InstallApplication` stream as `POST /api/apps` (one-call form, archive in a single POST), including unattested-native consent via `confirmed_unattested_sha256`. |
@@ -357,10 +360,15 @@ curl -sk -X DELETE https://capsula.local:8443/mcp \
 ```
 
 For a self-hosted Cadence server, a Cadence administrator registers this endpoint as a
-[`mcp-http` provider](https://github.com/devilreef/cadence/-/blob/9a6b257fd6e21b8f0e725461af332489fb11e383/deploy/server/README.md#L1301-L1339)
+[`mcp-http` provider](https://github.com/devilr33f/cadence/blob/9a6b257fd6e21b8f0e725461af332489fb11e383/deploy/server/README.md#L1301-L1339)
 with an `Authorization: Bearer <assistant-key>` header, adds the provider to the server's
 `mcp` list, and explicitly enables the desired tools for the device. A Cadence device-link
 token does not register providers, and the speaker client does not register one on enrollment.
+MCP is optional for Cadence's native device-link controls; use an assistant-scoped key only
+when the additional MCP tools are wanted. Start direct audio URLs with Cadence's
+`media.url` capability, not MCP. While the URL player is active, `media_command`
+can pause or resume it. Use Cadence's `media.player` command to stop it or seek
+on a supported finite track. An overlay does not register a player.
 
 ## Proof level and limits
 

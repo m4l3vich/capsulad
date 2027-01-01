@@ -8,8 +8,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"capsulad/apps/marusia/internal/vkclient"
@@ -28,6 +30,7 @@ const (
 	KeySessionSecret  = "session_secret"
 	KeySessionFile    = "session_file"
 	KeyLastAuthStatus = "last_auth_status"
+	KeyAlarmRingtone  = "alarm_ringtone_id"
 	KeyAudioFormat    = "audio_format"
 	KeyClientVersion  = "client_version"
 	KeyKeyword        = "keyword"
@@ -35,6 +38,8 @@ const (
 	KeyKeywordMode    = "keyword_mode"
 	KeyCapabilities   = "capabilities_json"
 	KeyClientData     = "client_data_json"
+	KeyLatitude       = "latitude"
+	KeyLongitude      = "longitude"
 )
 
 // Defaults mirror manifest.toml.
@@ -92,6 +97,7 @@ type Values struct {
 	SessionSecret  string
 	SessionFile    string
 	LastAuthStatus string
+	AlarmRingtone  string
 	AudioFormat    string
 	ClientVersion  string
 	Keyword        string
@@ -99,6 +105,8 @@ type Values struct {
 	KeywordMode    string
 	Capabilities   string
 	ClientData     string
+	Latitude       string
+	Longitude      string
 }
 
 // Default returns the manifest defaults for a fresh app instance.
@@ -151,6 +159,8 @@ func Read(changed *capsulad.SettingsChanged) (Values, error) {
 			values.SessionFile = text
 		case KeyLastAuthStatus:
 			values.LastAuthStatus = text
+		case KeyAlarmRingtone:
+			values.AlarmRingtone = text
 		case KeyAudioFormat:
 			values.AudioFormat = text
 		case KeyClientVersion:
@@ -165,6 +175,10 @@ func Read(changed *capsulad.SettingsChanged) (Values, error) {
 			values.Capabilities = text
 		case KeyClientData:
 			values.ClientData = text
+		case KeyLatitude:
+			values.Latitude = text
+		case KeyLongitude:
+			values.Longitude = text
 		}
 	}
 	return values, nil
@@ -249,21 +263,24 @@ func LoadVendorSession(path string) (VendorSession, error) {
 
 // Config is the validated configuration for one turn.
 type Config struct {
-	BaseURL  string
-	XTokenID string
-	Serial   string
+	BaseURL   string
+	XTokenID  string
+	Serial    string
+	Latitude  string
+	Longitude string
 	// SerialSource labels where Serial came from (SerialSourceSettings,
 	// SerialSourceEnv, SerialSourceFramework or SerialSourceCPUInfo) and is ""
 	// when no serial was resolved.
-	SerialSource  string
-	DeviceID      string
-	SessionID     string
-	SessionSecret string
-	SessionFile   string
-	Format        vkclient.AudioFormat
-	ClientVersion string
-	Keyword       string
-	HWID          string
+	SerialSource     string
+	DeviceID         string
+	DeviceIDFallback bool
+	SessionID        string
+	SessionSecret    string
+	SessionFile      string
+	Format           vkclient.AudioFormat
+	ClientVersion    string
+	Keyword          string
+	HWID             string
 	// KeywordMode is KeywordModeNoKeyword or KeywordModeParams.
 	KeywordMode string
 	// CapabilitiesJSON is the validated payload of
@@ -322,6 +339,17 @@ func PlaintextWarning(config Config) string {
 // x-device-sn as its own hardware identity.
 func Build(values Values, fallback Fallback) (Config, []string, error) {
 	var warnings []string
+	latitude, longitude := strings.TrimSpace(values.Latitude), strings.TrimSpace(values.Longitude)
+	if (latitude == "") != (longitude == "") {
+		return Config{}, warnings, fmt.Errorf("latitude and longitude must be supplied together")
+	}
+	if latitude != "" {
+		lat, errLat := strconv.ParseFloat(latitude, 64)
+		lon, errLon := strconv.ParseFloat(longitude, 64)
+		if errLat != nil || errLon != nil || math.IsNaN(lat) || math.IsNaN(lon) || math.Abs(lat) > 90 || math.Abs(lon) > 180 {
+			return Config{}, warnings, fmt.Errorf("invalid latitude or longitude")
+		}
+	}
 	if (strings.TrimSpace(values.SessionID) == "") != (strings.TrimSpace(values.SessionSecret) == "") {
 		return Config{}, warnings, fmt.Errorf("settings %s and %s must be supplied together", KeySessionID, KeySessionSecret)
 	}
@@ -341,10 +369,6 @@ func Build(values Values, fallback Fallback) (Config, []string, error) {
 	format, err := vkclient.ParseAudioFormat(strings.TrimSpace(values.AudioFormat))
 	if err != nil {
 		return Config{}, warnings, err
-	}
-	if format != vkclient.FormatWave {
-		warnings = append(warnings, "audio_format=ogg_opus is not implemented in this build; "+
-			"turns will be refused until it is set back to wave")
 	}
 
 	// The device serial is the one identity the service validates by name:
@@ -440,10 +464,13 @@ func Build(values Values, fallback Fallback) (Config, []string, error) {
 
 	return Config{
 		BaseURL:          base,
+		Latitude:         latitude,
+		Longitude:        longitude,
 		XTokenID:         strings.TrimSpace(values.XToken),
 		Serial:           serial,
 		SerialSource:     serialSource,
 		DeviceID:         deviceID,
+		DeviceIDFallback: strings.TrimSpace(values.DeviceID) == "",
 		SessionID:        strings.TrimSpace(values.SessionID),
 		SessionSecret:    strings.TrimSpace(values.SessionSecret),
 		SessionFile:      strings.TrimSpace(values.SessionFile),

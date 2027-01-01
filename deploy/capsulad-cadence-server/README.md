@@ -5,7 +5,7 @@ You just need Docker, some patience and this folder (capsulad-cadence-server) on
 ## Deploying the Cadence Server
 Build the `cadence-server` and `cadence-dashboard` images from sources:
 ```sh
-git clone https://github.com/devilreef/cadence
+git clone https://github.com/devilr33f/cadence
 cd cadence && mkdir ../cadence-src && git archive HEAD | tar -x -C ../cadence-src
 docker build -f server/Dockerfile --build-arg VERSION=$(git rev-parse --short HEAD) -t cadence-server:local ../cadence-src
 docker build -f deploy/dashboard/Dockerfile -t cadence-dashboard:local .
@@ -34,7 +34,7 @@ Then open `https://(CADENCE_HOST):(CADENCE_PORT)/` in your browser, log in with 
 `capsulad` has a self-signed TLS certificate and `cadence-server` now has its own one. They need to trust each other's certificates in order for everything to work properly. So:
 
 ### Add `cadence-server`'s cert to `capsulad`
-Get the `./data/ca.crt` in Cadence deployment folder, open `capsulad`'s Web UI, open the "Files" section, and upload this file to `/assets/cadence/ca.crt`.
+Get the `./data/ca.crt` in Cadence deployment folder, open `capsulad`'s Web UI, open the "Files" section, and upload this file to `/assets/cadence/ca.pem`.
 
 ### Add `capsulad`'s cert to `cadence-server`
 Open `capsulad`'s "Access" settings section in Web UI, click "Download CA" and put the file it gives you to `./data/ca-certs/` in Cadence deployment folder.
@@ -48,7 +48,7 @@ Install "Cadence Client" app to your `capsulad` device, open its settings and fo
 It's as easy as running the building commands again:
 ```sh
 # Build again
-git clone https://github.com/devilreef/cadence
+git clone https://github.com/devilr33f/cadence
 cd cadence && mkdir ../cadence-src && git archive HEAD | tar -x -C ../cadence-src
 docker build -f server/Dockerfile --build-arg VERSION=$(git rev-parse --short HEAD) -t cadence-server:local ../cadence-src
 docker build -f deploy/dashboard/Dockerfile -t cadence-dashboard:local .

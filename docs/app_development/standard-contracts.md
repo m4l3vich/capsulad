@@ -4,7 +4,7 @@ Three public contracts are shared vocabulary between apps:
 
 | Contract | Service | Exposed by |
 |---|---|---|
-| Clock | `capsulad.contracts.clock.v1.ClockService` | built-in app `capsulad.clock` on targets with a segment display; absent on Fat Capsula |
+| Clock | `capsulad.contracts.clock.v1.ClockService` | built-in app `capsulad.clock` on targets with a segment display or LED ring; on Fat Capsula stopwatch RPCs return `UNIMPLEMENTED` |
 | Ring | `capsulad.contracts.ring.v1.RingService` | built-in app `capsulad.ring` |
 | Media | `capsulad.contracts.media.v1.MediaPlayerService` | any app that declares it; the daemon's Web UI also lists the connected Bluetooth source, which is framework-owned and has no app id |
 
@@ -68,6 +68,8 @@ Product rules:
   it is explicitly dismissed.
 - Unrelated setting, timezone or device changes never reset a running stopwatch or a pending
   timer.
+- Fat Capsula has no segment display; its clock supports alarms and timers, while stopwatch RPCs
+  return `UNIMPLEMENTED`.
 
 | RPC | Request | Response | Behaviour |
 |---|---|---|---|
@@ -84,6 +86,7 @@ Product rules:
 | `AddAlarm` | `AddAlarmRequest` | `Alarm` | Adds one normalized dcron expression. |
 | `DeleteAlarm` | `DeleteAlarmRequest{alarm_id, expected_revision}` | `DeleteAlarmResponse{deleted}` | Removes one configured alarm. |
 | `SetAlarmEnabled` | `SetAlarmEnabledRequest{alarm_id, enabled, expected_revision}` | `Alarm` | Disables or re-enables without losing it. |
+| `ReplaceManagedAlarms` | `ReplaceManagedAlarmsRequest{alarms[], id_prefix}` | `ReplaceManagedAlarmsResponse{}` | Replaces the caller's pending one-shot and weekly alarms, optionally limited to one ID prefix. |
 | `DismissAlert` | `DismissAlertRequest{alert_id}` | `DismissAlertResponse{dismissed}` | Stops one alert; an empty `alert_id` dismisses all. |
 
 ### Messages
@@ -111,6 +114,10 @@ finished_unix_ms}`; `status` is `TIMER_STATUS_RUNNING`, `TIMER_STATUS_COMPLETED`
 | `one_shot` | bool | Fires once, then persists as disabled. |
 | `timezone` | string | Explicit IANA zone, empty for the device zone. |
 | `label` | string | Display label from the `alarm_labels` map. |
+| `owner_app_id` | string | Managing app for a managed alarm; empty for a manual alarm. |
+| `managed_alarm_id` | string | Stable occurrence identifier supplied by the managing app. |
+| `music_query` | string | Omitted from public alarm snapshots. Clock sends the query to the owner's player when the alarm rings. |
+| `gain` | float | Per-alarm playback gain. |
 
 `ActiveAlert` = `{alert_id, kind, source_id, label, started_unix_ms}`; `kind` is
 `ALERT_KIND_TIMER` or `ALERT_KIND_ALARM`.
@@ -134,9 +141,35 @@ canonical `alarms` string exactly as persisted.
 Adding an existing normalized identity is idempotent. Errors: a stale revision is `ABORTED`, a
 malformed schedule or modifier is `INVALID_ARGUMENT`, storage failure is `INTERNAL`.
 
+### Managed alarms and playback
+
+`ReplaceManagedAlarms` replaces the authenticated app's pending alarms. Set `id_prefix`
+to replace just one group: every submitted `alarm_id` must start with the prefix. An
+empty list clears that group without silencing a ringing alert. Manual alarms are separate.
+
+Set `trigger_unix_ms` to an absolute time up to 30 days ahead. For a weekly alarm set
+`weekday_mask` (bits 0–6, Sunday first) and `local_time_seconds` (0–86399 in the device
+timezone). An optional future trigger overrides the first weekly occurrence. On a timezone
+change the clock recalculates local times, not absolute timestamps. A skipped local time
+does not ring. Clock persists up to 256 pending alarms per app and 1024 records in all.
+Occurrences less than 120 seconds late can still ring; the same ID and time within that
+window count as a replay.
+
+`label` is public. `music_query` goes only to the owner's player, not into the published
+alarm list. Set `gain` in [0,1]; zero requests the default volume. For a visual
+alert without sound set `silent: true`. Clock then skips both the owner's player
+and the fallback chime. The alert stays active until dismissed.
+
+An app providing music implements `capsulad.contracts.clock.v1.ManagedAlarmPlayer`.
+`StartManagedAlarm(ManagedAlarmPlaybackRequest)` receives `alert_id`, `alarm_id`,
+`music_query`, `gain` and `lease_ms`, and returns `ManagedAlarmPlaybackResponse{started}`.
+Starts for the same alert renew the lease and must be idempotent. Playback must stop on lease
+expiry or `StopManagedAlarm(StopManagedAlarmRequest{alert_id})`. The clock uses its offline
+chime when playback cannot be established or renewed.
+
 ### Alarm grammar
 
-The only alarm storage is the app setting `alarms`, a string of dcron entries separated by a
+Manual alarm storage is the app setting `alarms`, a string of dcron entries separated by a
 comma after the completed fifth field and any suffixes, canonically followed by one space.
 
 ```text
@@ -313,6 +346,8 @@ an idle or paused state remains addressable exactly as described above.
 | `Pause` | `PlayerRequest{player_id}` | `PlayerCommandResult` | Ask to pause. |
 | `SkipNext` | `PlayerRequest{player_id}` | `PlayerCommandResult` | Ask for the next item. |
 | `SkipPrevious` | `PlayerRequest{player_id}` | `PlayerCommandResult` | Ask for the previous item. |
+| `Stop` | `PlayerRequest{player_id}` | `PlayerCommandResult` | Optional. Stop the player if it advertises `MEDIA_STOP`. |
+| `Seek` | `SeekRequest{player_id, position_ms}` | `PlayerCommandResult` | Optional. Seek from the start of the item if the player advertises `MEDIA_SEEK`. |
 
 `PlayerStatus`:
 
@@ -320,7 +355,7 @@ an idle or paused state remains addressable exactly as described above.
 |---|---|---|
 | `player_id` | string | Unique within the provider; stable while the player lives. |
 | `playback_state` | enum | `PLAYBACK_STOPPED`, `PLAYBACK_PLAYING`, `PLAYBACK_PAUSED`, `PLAYBACK_BUFFERING`. |
-| `supported_actions` | enum[] | `MEDIA_PLAY`, `MEDIA_PAUSE`, `MEDIA_SKIP_NEXT`, `MEDIA_SKIP_PREVIOUS`. |
+| `supported_actions` | enum[] | `MEDIA_PLAY`, `MEDIA_PAUSE`, `MEDIA_SKIP_NEXT`, `MEDIA_SKIP_PREVIOUS`, `MEDIA_STOP`, `MEDIA_SEEK`. |
 | `app_name` | string | Display-friendly source application, for example `AirPlay 2 receiver`. |
 | `source_name` | string | Display-friendly source, for example `Apple Music — John's iPhone`. |
 | `media_name` | optional string | Display-friendly media indication; no title inference required. |
@@ -331,6 +366,12 @@ an idle or paused state remains addressable exactly as described above.
 `PlayerEvent` is a oneof `snapshot{players[]}`, `updated{PlayerStatus}` or
 `removed{player_id}`. `PlayerCommandResult` = `{accepted, detail}`: the command is acknowledged
 synchronously, while actual playback changes arrive through `WatchPlayers` or `GetStatus`.
+
+Cadence Client publishes its `url` player while a `media.url` session is buffering,
+playing or paused. It supports stop and, once started, pause or resume. Only issue
+`Seek` when the selected player advertises `MEDIA_SEEK`. A live stream may never
+advertise it. Cadence removes the player on completion, failure, stop or link loss.
+Neither a one-shot `overlay` nor an ordinary voice reply creates a player.
 
 ### Providing the contract
 

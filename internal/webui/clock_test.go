@@ -23,6 +23,7 @@ func TestDecodeClockStateUsesBinaryProtobuf(t *testing.T) {
 			{AlertId: "a2", Kind: clockv1.AlertKind_ALERT_KIND_ALARM},
 		},
 		Revision: 3,
+		Alarms: []*clockv1.Alarm{{AlarmId: "managed", OwnerAppId: "org.example.assistant", Label: "Wake"}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -49,6 +50,9 @@ func TestDecodeClockStateUsesBinaryProtobuf(t *testing.T) {
 	}
 	if got := view.GetActiveAlerts()[1].GetKind(); got != "ALERT_KIND_ALARM" {
 		t.Fatalf("alarm alert kind = %q, want preserved", got)
+	}
+	if got := view.GetAlarms()[0].GetOwnerAppId(); got != "org.example.assistant" {
+		t.Fatalf("managed alarm owner = %q", got)
 	}
 	if state.GetRevision() != 3 {
 		t.Fatalf("decoded state = %+v", state)

@@ -7,6 +7,16 @@ start_on_boot = false
 restart_on_failure = true
 provides = ["voice_assistant"]
 
+[[interfaces]]
+service = "capsulad.contracts.media.v1.MediaPlayerService"
+version = "v1"
+descriptor = "proto/media.protoset"
+
+[[interfaces]]
+service = "capsulad.contracts.clock.v1.ManagedAlarmPlayer"
+version = "v1"
+descriptor = "proto/clock.protoset"
+
 [entrypoint]
 runtime = "native"
 path = "marusia"
@@ -101,6 +111,27 @@ default = "/data/voice-agent/session.json"
 key = "last_auth_status"
 label = "Last authorization result"
 description = "Written by the app after a token exchange or attach attempt: ok or failed with a short, credential-free reason. Non-secret and owned by the app; the app log carries the full line."
+type = "text"
+default = ""
+
+[[settings]]
+key = "alarm_ringtone_id"
+label = "Alarm ringtone ID"
+description = "Marusia's selected ringtone ID. Empty uses the offline Clock chime. No audio or playback URL is stored."
+type = "text"
+default = ""
+
+[[settings]]
+key = "latitude"
+label = "Latitude"
+description = "Optional decimal degrees, paired with longitude."
+type = "text"
+default = ""
+
+[[settings]]
+key = "longitude"
+label = "Longitude"
+description = "Optional decimal degrees, paired with latitude."
 type = "text"
 default = ""
 

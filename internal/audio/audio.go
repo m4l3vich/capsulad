@@ -226,6 +226,7 @@ type Manager struct {
 	masterGain     float64 // taper(volume), cached so the mix loop never computes pow
 	muted          bool
 	hardwareMute   bool
+	controlChange  chan struct{}
 	playbacks      map[string]*Playback
 	captures       map[string]*capture
 	conversations  map[string]conversation
@@ -373,7 +374,10 @@ func (m *Manager) Start() error {
 		m.logs.Warnf("audio", "", "startup hardware mute (muted=%v) incomplete: %v", muted, err)
 	} else {
 		m.mu.Lock()
-		m.hardwareMute = hw
+		if m.hardwareMute != hw {
+			m.hardwareMute = hw
+			m.notifyControlsLocked()
+		}
 		m.mu.Unlock()
 	}
 
@@ -413,7 +417,10 @@ func (m *Manager) SetMasterVolume(v float64) {
 	v = clamp01(v)
 	gain := m.GainForPosition(v)
 	m.mu.Lock()
-	m.volume = v
+	if m.volume != v {
+		m.volume = v
+		m.notifyControlsLocked()
+	}
 	m.masterGain = gain
 	m.mu.Unlock()
 	if err := m.dev.SetMasterVolume(1); err != nil {
@@ -456,6 +463,30 @@ func (m *Manager) EndIndicationCue(id string) {
 	m.mu.Unlock()
 }
 
+// Controls is one coherent mixer snapshot. Changed closes on the next
+// transition, even if it happens before the caller starts waiting.
+type Controls struct {
+	Volume          float32
+	Muted, Hardware bool
+	Changed         <-chan struct{}
+}
+
+func (m *Manager) Controls() Controls {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.controlChange == nil {
+		m.controlChange = make(chan struct{})
+	}
+	return Controls{float32(m.volume), m.muted, m.hardwareMute, m.controlChange}
+}
+
+func (m *Manager) notifyControlsLocked() {
+	if m.controlChange != nil {
+		close(m.controlChange)
+		m.controlChange = nil
+	}
+}
+
 func (m *Manager) MasterVolume() float64 {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -475,7 +506,10 @@ func (m *Manager) MasterGain() float64 {
 func (m *Manager) BlockCapture() {
 	m.mu.Lock()
 	m.muteGeneration++
-	m.muted = true
+	if !m.muted {
+		m.muted = true
+		m.notifyControlsLocked()
+	}
 	m.resetDSP = true
 	m.preroll = m.preroll[:0]
 	captures := make([]*capture, 0, len(m.captures))
@@ -533,8 +567,12 @@ func (m *Manager) setMutedAtGeneration(muted bool, generation uint64) {
 		m.logs.Warnf("audio", "", "hardware mute (muted=%v) incomplete: %v", muted, err)
 	}
 	m.mu.Lock()
-	m.hardwareMute = hw
+	if m.hardwareMute != hw {
+		m.hardwareMute = hw
+		m.notifyControlsLocked()
+	}
 	if !muted && generation == m.muteGeneration {
+		m.notifyControlsLocked()
 		// A newer mute invalidates this unmute even while hardware is blocked.
 		m.resetDSP = true
 		m.preroll = m.preroll[:0]
@@ -1814,6 +1852,32 @@ func (m *Manager) RemoveRun(runID string) {
 	for _, c := range caps {
 		c.close(Notice{Code: "APP_EXITED", Detail: "owning process exited"})
 	}
+}
+
+// AssistantActivity distinguishes a live voice interaction from standalone
+// playback. A conversation remains active between capture and the reply.
+func (m *Manager) AssistantActivity(appID string) (turn, playback bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, c := range m.captures {
+		if c.appID == appID {
+			return true, false
+		}
+	}
+	for _, c := range m.conversations {
+		if c.appID == appID {
+			return true, false
+		}
+	}
+	for _, p := range m.playbacks {
+		if p.appID == appID {
+			if p.conversationID != "" {
+				return true, true
+			}
+			playback = true
+		}
+	}
+	return false, playback
 }
 
 type StreamInfo struct {

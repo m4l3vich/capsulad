@@ -295,7 +295,13 @@ func (passthroughEnc) Close()                            {}
 type passthroughDec struct{}
 
 func (passthroughDec) Decode(p []byte) ([]byte, error) { return append([]byte(nil), p...), nil }
-func (passthroughDec) Close()                          {}
+func (passthroughDec) Conceal(samples int) ([]byte, error) {
+	if samples != 960 {
+		return nil, errors.New("wrong concealment duration")
+	}
+	return []byte{0xee}, nil
+}
+func (passthroughDec) Close() {}
 
 // --- harness ---------------------------------------------------------------
 
@@ -434,6 +440,9 @@ func TestWakeTurnPlaysReplyAndCleansUp(t *testing.T) {
 	h.message(&cadencev2.Envelope{Body: &cadencev2.Envelope_AudioDown{AudioDown: &cadencev2.AudioDown{
 		StreamId: "reply-1", Seq: 0, Opus: reply,
 	}}})
+	h.message(&cadencev2.Envelope{Body: &cadencev2.Envelope_AudioDown{AudioDown: &cadencev2.AudioDown{
+		StreamId: "reply-1", Seq: 2, Opus: reply,
+	}}})
 	h.message(&cadencev2.Envelope{Body: &cadencev2.Envelope_StreamEnd{StreamEnd: &cadencev2.StreamEnd{StreamId: "reply-1"}}})
 	waitFor(t, "playback drained", func() bool {
 		_, closed, _ := h.audio.playback(0).state()
@@ -442,6 +451,12 @@ func TestWakeTurnPlaysReplyAndCleansUp(t *testing.T) {
 	if _, _, aborted := h.audio.playback(0).state(); aborted {
 		t.Fatal("a successful stream was aborted")
 	}
+	pb := h.audio.playback(0)
+	pb.mu.Lock()
+	if len(pb.writes) != 3 || !bytes.Equal(pb.writes[1], []byte{0xee}) {
+		t.Errorf("missing Opus concealment: %v", pb.writes)
+	}
+	pb.mu.Unlock()
 	if !h.ring.saw("speaking") {
 		t.Fatal("speaking indication missing")
 	}
@@ -470,7 +485,7 @@ func TestSpeakingStateSurvivesOpenMicrophone(t *testing.T) {
 	waitFor(t, "mic", func() bool { return h.audio.openOrder.Load() == 2 })
 
 	h.message(&cadencev2.Envelope{Body: &cadencev2.Envelope_StreamStart{StreamStart: &cadencev2.StreamStart{
-		StreamId: "r", SessionId: id, Purpose: cadencev2.StreamPurpose_STREAM_PURPOSE_REPLY, Channels: 1,
+		StreamId: "r", SessionId: id, Purpose: cadencev2.StreamPurpose_STREAM_PURPOSE_REPLY, Codec: cadencev2.Codec_CODEC_OPUS, Channels: 1,
 	}}})
 	waitFor(t, "speaking", func() bool { return h.ring.lastState() == "speaking" })
 
@@ -526,7 +541,7 @@ func TestFollowUpReusesMicrophone(t *testing.T) {
 
 	// A complete reply makes the turn follow-up eligible.
 	h.message(&cadencev2.Envelope{Body: &cadencev2.Envelope_StreamStart{StreamStart: &cadencev2.StreamStart{
-		StreamId: "r", SessionId: first, Purpose: cadencev2.StreamPurpose_STREAM_PURPOSE_REPLY, Channels: 1,
+		StreamId: "r", SessionId: first, Purpose: cadencev2.StreamPurpose_STREAM_PURPOSE_REPLY, Codec: cadencev2.Codec_CODEC_OPUS, Channels: 1,
 	}}})
 	waitFor(t, "playback", func() bool { return h.audio.playback(0) != nil })
 	h.message(&cadencev2.Envelope{Body: &cadencev2.Envelope_AudioDown{AudioDown: &cadencev2.AudioDown{

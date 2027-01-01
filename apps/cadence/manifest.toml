@@ -5,7 +5,12 @@ description = "Voice-assistant client for a self-hosted Cadence server: streams 
 background = false
 start_on_boot = false
 restart_on_failure = true
-provides = ["voice_assistant"]
+provides = ["voice_assistant", "media_player"]
+
+[[interfaces]]
+service = "capsulad.contracts.media.v1.MediaPlayerService"
+version = "v1"
+descriptor = "proto/media.protoset"
 
 [entrypoint]
 runtime = "native"
@@ -107,5 +112,20 @@ default = true
 key = "last_test_status"
 label = "Last connection test"
 description = "Written by the app after a Test connection run: test_ok, or test_failed with a short, credential-free reason. Non-secret and owned by the app; the app log carries the full line."
+type = "text"
+default = ""
+
+
+[[settings]]
+key = "connection_status"
+label = "Connection status"
+description = "Non-secret link state, written by the app."
+type = "text"
+default = "unconfigured"
+
+[[settings]]
+key = "enrollment_status"
+label = "Enrollment status"
+description = "Non-secret enrollment outcome, written by the app."
 type = "text"
 default = ""

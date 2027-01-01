@@ -104,6 +104,7 @@ export const SCHEMA = Object.freeze({
     { no: 10, name: "nextTriggerRfc3339", kind: "string" },
     { no: 11, name: "lastTriggeredUnixMs", kind: "int64" },
     { no: 12, name: "schedule", kind: "string" },
+    { no: 13, name: "ownerAppId", kind: "string" },
   ] },
   "capsulad.web.v1.ApiKeyCreated": { name: "capsulad.web.v1.ApiKeyCreated", fields: [
     { no: 1, name: "name", kind: "string" },
