@@ -6,7 +6,7 @@ import (
 	"math"
 	"testing"
 
-	"capsulad/apps/cadence/internal/opus"
+	"capsulad/sdk/opus"
 )
 
 // sine returns n samples of a mono 16-bit sine at rate/freq, little-endian.
@@ -107,5 +107,11 @@ func TestDecoderRejectsEmptyPacket(t *testing.T) {
 	defer dec.Close()
 	if _, err := dec.Decode(nil); err == nil {
 		t.Fatal("empty packet accepted")
+	}
+	if pcm, err := dec.Conceal(960); err != nil || len(pcm) != 1920 {
+		t.Fatalf("PLC: %d bytes, %v", len(pcm), err)
+	}
+	if _, err := dec.Conceal(123); err == nil {
+		t.Fatal("invalid concealment duration accepted")
 	}
 }

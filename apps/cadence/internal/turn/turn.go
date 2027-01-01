@@ -115,15 +115,20 @@ const (
 )
 
 // Deps are the controller's collaborators.
+type CapabilityHandler interface {
+	Handle(context.Context, *cadencev2.CapabilityCommand, string, string, string, bool) *cadencev2.CommandResult
+}
+
 type Deps struct {
-	Link     Sender
-	Audio    Audio
-	Ring     Indicator
-	Codecs   Codecs
-	Log      *log.Logger
-	Settings func() settings.Config
-	NewID    func() (string, error)
-	Now      func() time.Time
+	Capabilities CapabilityHandler
+	Link         Sender
+	Audio        Audio
+	Ring         Indicator
+	Codecs       Codecs
+	Log          *log.Logger
+	Settings     func() settings.Config
+	NewID        func() (string, error)
+	Now          func() time.Time
 
 	NoSpeechTimeout time.Duration
 	ListenTimeout   time.Duration

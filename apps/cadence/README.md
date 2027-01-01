@@ -9,7 +9,7 @@ of this page documents the protocol and implementation for maintainers.
 
 - **Before selecting it:** open **Apps → Cadence Client → Details** and use the app's own
   **Settings** page. It walks an unenrolled speaker through the server URL, the TLS CA asset
-  path (only for `https://`, defaulting to `/assets/cadence/ca.pem`), the **Test connection**
+  path (only for `https://`, optionally `/assets/cadence/ca.pem`), the **Test connection**
   action below the page, and the enrollment code. Then set *Cadence server URL* and either an
   *Enrollment code* from the Cadence dashboard or a *Device token* (or a token file). Add a
   CA certificate if the server uses a private one, either pasted as PEM or as a path in the
@@ -20,8 +20,7 @@ of this page documents the protocol and implementation for maintainers.
   server URL and paste the code into *Enrollment code*; the page then waits
   while the app exchanges it, stores the returned device token, clears the code
   and confirms the enrollment live. The dashboard then shows the device
-  online. If the dashboard's default **Simulator** model was left selected, set
-  *Cadence board* to **Simulator** before applying the code, or make a new code
+  online. If the dashboard's default **Simulator** model was left selected, make a new code
   for **VK Capsula Mini**.
 - **Select it:** open **Settings → Voice assistant** and choose Cadence Client.
   Selection starts the app. Choosing another assistant, or **none**, leaves it
@@ -48,10 +47,8 @@ of this page documents the protocol and implementation for maintainers.
     the token, the enrollment code and audio unencrypted.
   - **Enrollment refused:** the code is unknown, expired (30 minutes), already
     used, or was made for another board. Check the log's `enroll_refused`
-    line, make a new code, and match *Cadence board* to the dashboard's model.
-    **VK Capsula Mini** is the supported model; if the dashboard's default
-    **Simulator** was used, set *Cadence board* to **Simulator** (or create the
-    code for VK Capsula Mini).
+    line and make a new code for **VK Capsula Mini**. The board setting is in
+    Advanced after enrollment.
   - **The app will not launch:** it needs `libopus.so.0` from the image and a
     compatible native runtime; nothing is bundled. An Alpine image must keep
     the `opus` package.
@@ -65,7 +62,7 @@ of this page documents the protocol and implementation for maintainers.
     enabled by default.
 
 Cadence Client is an optional first-party assistant for capsulad and a **client
-of a self-hosted [Cadence](https://github.com/devilreef/cadence/) server**.
+of a self-hosted [Cadence](https://github.com/devilr33f/cadence/) server**.
 It claims the `voice_assistant` role and drives the normal assistant turn: the
 framework's wake/touch activation opens the microphone, the ring is the visible
 capture indication, the microphone is streamed to the Cadence server as Opus,
@@ -87,56 +84,47 @@ speaker model in `server/internal/enroll/boards.go`; that addition is why this
 client reports an upstream id instead of the framework's human-readable model
 name.
 
-## What it is not
+## Native device capabilities and limits
 
-The client is a **voice-only speaker** on the Cadence link. It advertises the
-`audio.output` capability only (empty config schema; the server uses its state
-to choose reply/announcement audio), so the dashboard can list the speaker and
-the server can speak announcements. The state always carries the stereo/128 kbps
-channels and bitrate; it deliberately omits `level`, because the app has no live
-framework volume-change subscription and a connect-time level would go stale.
-Upstream treats a missing level as unknown: the dashboard hides its volume
-control and the model leaves the volume out of its note, while channels and
-bitrate still drive reply/announcement encoding. It does not advertise `media.player`, a
-screen, cards or tasks: those are separate device roles. The server pushes at
-most the empty `audio.output` config; the client acknowledges it and rejects a
-config it cannot apply. Reply/announcement streams use the framework speaker
-endpoint, with the reported stereo/128 kbps ceiling:
+The device link advertises native `cadence.v2` capabilities; an MCP server is
+not required for these controls. Availability still depends on the corresponding
+capsulad service and active provider.
 
-- **Announcements are voice-only.** A server `STREAM_PURPOSE_ANNOUNCE` stream
-  plays on the speaker outside any session, with no microphone, ring or session;
-  when it asks to duck, it gets its own conversation so other playback drops
-  behind it. It is not a card, screen or task; the client speaks the Opus
-  packets and ends with the server's `StreamEnd`. A newer announcement cuts an
-  older one, including a tail still draining.
-- **API activations are refused.** `cadence.v2` treats a turn as the owner's
-  only for `TRIGGER_WAKE` and `TRIGGER_BUTTON` (that is what authorises volume,
-  alarm and integration writes). A capsulad `ACTIVATION_API` is a
-  daemon/automation trigger, not evidence that the owner spoke or pressed
-  anything, so this client refuses it with an actionable log instead of
-  fabricating a press and escalating an unattended trigger to owner
-  privileges. This is the deliberate, conservative side of that trust choice;
-  a wake word or a talk-key press is the supported path. The same reasoning
-  refuses a server `MicOpen` (a screen press in the room): it carries no
-  physical owner signal for this device, so it is logged and not answered.
-- **No media-player role.** The dashboard's **Media** card shows a device
-  `MediaSessionState`/`media.player` session (music, video, a handoff), and its
-  volume slider requires `audio.output`'s `set_level` command. This client has
-  no media session and cannot set the framework master volume (a supervised app
-  is denied), so it advertises no `media.player` and no `audio.output` commands.
-  Assistant replies and announcements are streamed TTS, not media sessions;
-  **Media** therefore stays "Nothing is playing", which is expected. Cards,
-  screens, RPC and tasks are separate roles too.
-- **Runtime prerequisite.** The app `dlopen`s `libopus.so.0` at run time and
-  ships no copy: the image provides it. Verified paths from the supplied
-  rootfs images: Rockchip stock `/usr/lib/libopus.so.0.8.0`; Amlogic stock
-  `/usr/lib/libopus.so.0.8.0`; Alpine 3.24 `opus` apk 1.6.1-r0 →
-  `/usr/lib/libopus.so.0`. The bundle cannot install system packages, so the
-  Alpine image must keep the `opus` package. No `LD_LIBRARY_PATH` or `$ORIGIN`
-  rpath is involved because nothing is bundled.
-- **No echo cancellation of its own.** During the reply the microphone stays
-  open for the follow-up window, as cadence-device does; the server's own echo
-  guard covers a reply heard back through the microphone.
+- **Audio output:** live master level, channel count and maximum bitrate are
+  reported. `set_level` and `change_level` require the matching active local
+  voice session and its speaker-control grant. Sessionless dashboard volume
+  changes are refused with `wake_required`; administrative controls remain
+  available in capsulad.
+- **Audio input:** microphone mute and wake-word enabled state are read-only and
+  follow framework updates. The server cannot remotely open the microphone.
+- **Lights:** `display.lights` controls the framework's ring and clock baseline
+  switches; it does not provide custom ring effects or numeric brightness.
+- **Media:** `media.player` reports the active framework or Bluetooth media
+  session and forwards pause, resume, next and previous where supported. Stop
+  and seek are supported by app providers that advertise those actions, but
+  not by Bluetooth. This is separate from streamed replies and announcements.
+- **Alarms, timers and reminders:** the eight native alarm commands are bridged
+  to `capsulad.clock`, with state streamed from ClockService. Commands require
+  the matching active local voice session. Weekly alarms follow the device
+  timezone and keep working when Cadence stops. One-shots are limited
+  to 29 days. Explicit sound, ramp and limit overrides are unsupported; alerts
+  use the clock's offline chime by default. Managed alarms, reminders and
+  snoozes persist in ClockService; timers do not survive its restart.
+- **No `media.url`:** arbitrary URL playback is not advertised. Cards, screens
+  and tasks are not device roles of this client. Optional capsulad MCP tools
+  provide additional app, sensor and ring operations beyond these native
+  capabilities.
+- **Trust:** API activations are refused; they do not prove a person spoke or
+  pressed a button. Server `MicOpen` requests are also refused. A wake word or
+  physical talk-key press is the supported path.
+- **Announcements and ducking:** an announcement plays without opening the
+  microphone or capturing the ring. A requested ducking conversation lowers
+  other playback for its lifetime. A remote `Duck` envelope holds a separate
+  framework conversation while active, releasing it on inactive or link loss;
+  the framework controls attenuation and ramps.
+- **Runtime prerequisite:** `libopus.so.0` must be supplied by the image; no
+  codec is bundled. Alpine images must retain the `opus` package.
+- **Echo cancellation:** the client does not implement its own echo cancellation.
 
 ## Wire protocol
 
@@ -148,9 +136,9 @@ per frame (the upstream `pkg/wire` framing: 16 MiB cap, unknown arms skipped).
 |---|---|---|
 | device → server | `Hello{protocol:2, daemon_version, board, capabilities_hash}` | first frame |
 | server → device | `Welcome{server_version, send_full_report, device_info}` | handshake reply |
-| device → server | `CapabilityReport{descriptors: [audio.output], hash}` | full report |
-| device → server | `StateDelta{capability:audio.output, json:{channels,maxBitrate}}` | after the report |
-| server → device | `ConfigSet{capability:audio.output, generation, json}` | acknowledged with `ConfigApplied` |
+| device → server | `CapabilityReport{descriptors, hash}` | full report |
+| device → server | `StateDelta{capability, json}` and `MediaSessionState` | initial and live state |
+| server → device | `ConfigSet{capability, generation, json}` | acknowledged with `ConfigApplied` |
 | device → server | `SessionStart{session_id, trigger, wake}` | activation / follow-up |
 | device → server | `MicAudio{session_id, seq, opus}` | 20 ms 16 kHz mono frames |
 | device → server | `SessionCancel{session_id, reason}` | dismiss, timeouts, capture loss |
@@ -161,7 +149,9 @@ per frame (the upstream `pkg/wire` framing: 16 MiB cap, unknown arms skipped).
 | server → device | `StreamStart{stream_id, session_id:"", purpose:ANNOUNCE, codec:OPUS, duck:true}` | announcement begins |
 | server → device | `AudioDown{stream_id, seq, opus}` / `StreamEnd{stream_id}` | announcement packets and end |
 | server → device | `SessionClose{session_id, code, follow_up_allowed, follow_up_window_ms, failure}` | turn end |
-| server → device | `Duck`, `VoiceLevel`, `MicOpen` | advisory/other roles; parsed, not acted on |
+| server → device | `CapabilityCommand` | executed or explicitly refused with `CommandResult` |
+| server → device | `Duck` | hold or release a ducking conversation |
+| server → device | `VoiceLevel`, `MicOpen` | voice level ignored; remote microphone opening refused |
 
 The announcement contract was checked against upstream source, not assumed from
 the enum: `server/internal/voice/announce.go` sends `StreamStart` with
@@ -195,7 +185,7 @@ RFC 6455 client (`capsulad/sdk/websocket`) frames the link. The app links no
 | | Behavior |
 |---|---|
 | **Trigger** | `AssistantActivation` with `ACTIVATION_WAKEWORD` → `TRIGGER_WAKE` (the matched model id is sent as `wake.engine`); `ACTIVATION_TOUCH` → `TRIGGER_BUTTON`; `ACTIVATION_API` refused with an actionable log (an automation trigger is not a physical owner signal). Up to 8 activations queue, expired ones drop, and one turn runs at a time. |
-| **Feedback** | The ring presentation is opened, its **first effect is written, then the routing capture is acquired** — the content and the selection the daemon's indication check requires before any microphone opens. Framework-generated listening is teal, brightness from the real captured RMS over −50…−10 dBFS (fast attack, slow release; a dark ring is never shown); an available Fat stock listening asset replaces that level feedback. A still-open microphone cannot repaint thinking/speaking. Thinking is a blue chase, speaking green. A local failure (codec, encode, uplink, unsupported capture) holds a red ring for 300 ms; mute and a lost indication deliberately leave the framework's own state alone. |
+| **Feedback** | The ring presentation is opened, its **first effect is written, then the routing capture is acquired** — the content and the selection the daemon's indication check requires before any microphone opens. Framework-generated listening is teal, brightness from the real captured RMS over −50…−10 dBFS (fast attack, slow release; a dark ring is never shown); an available Fat stock listening asset replaces that level feedback. A still-open microphone cannot repaint thinking/speaking. Thinking is a blue chase, speaking green. The daemon supplies the listening cue when capture is admitted. A failed or offline activation gets one standard error cue and brief error indication; cancellation and dismissal do not. Link loss alone does not leave a persistent ring animation. |
 | **Ownership** | One turn owns one Cadence session at a time, one microphone capture, one conversation (so other playback ducks), one encoder, and a bounded reply-stream writer per server stream. |
 | **Interruption** | A newer activation cancels the running turn (`superseded`). A hold-to-talk release ends input, then streams `hold_release_tail_ms` of paced digital silence so the recognizer closes the utterance. A mute, indication watchdog, capture close, link loss, listen cap (30 s) or no-speech window (8 s) cancels the turn. |
 | **Dismissal** | The manifest `dismiss` action (the circle/play-pause key) sends `SessionCancel{dismissed}`, aborts reply audio, releases microphone and ring, and drops queued activations. |
@@ -216,7 +206,7 @@ its release already ended input.
 ### Unconfigured
 
 The app is ready with no server or no token: it logs `link_unconfigured` once,
-activates nothing, and waits. A settings change re-dials immediately (`Wake`).
+waits for configuration. A physical activation while offline gets error feedback; there is no persistent lost-link animation. A settings change re-dials immediately (`Wake`).
 When a server and an enrollment code are present but no token is, the app
 exchanges the code first; the link opens only after a token exists.
 
@@ -233,17 +223,19 @@ exchanges the code first; the link opens only after a token exists.
 | `hold_release_tail_ms` | integer 0…5000 | 1000 | Silence streamed after a hold-to-talk release. Dead air the user hears as latency. |
 | `follow_up` | boolean | true | Honor the server's follow-up windows. |
 | `last_test_status` | text | empty | Written by the app after a connection test: `test_ok`, or `test_failed` with a short credential-free reason. Non-secret and never used as input. |
+| `connection_status` | text | `unconfigured` | App-owned link state: `connected`, `reconnecting`, `unauthorized` or `unconfigured`. |
+| `enrollment_status` | text | empty | App-owned enrollment outcome; `refused` means a new code is needed. |
 
 The manifest ships `[settings_ui] html = "ui/settings.html"`, so the setup page in
 **Apps → Cadence Client → Details** is app-owned and rendered inside the application detail.
 When the device is not enrolled it walks the values in order: server URL, TLS CA asset path
-(`cadence/ca.pem`, shown only for `https://` and defaulting to `/assets/cadence/ca.pem`),
+(`cadence/ca.pem`, shown only for `https://`; enter `/assets/cadence/ca.pem` after upload),
 connection test, enrollment code, live enrollment confirmation, then MCP setup advice. The
 `test_connection` action in the **Actions** list below the document resolves DNS, opens TCP and
 performs the TLS handshake with the configured CA roots, logs `test_ok` or `test_failed`, and
 writes the same non-secret outcome to `last_test_status`; it needs neither a token nor a code
 and does not open a device link. After enrollment the page shows the server and credential
-status, live `board`, silence-tail and follow-up controls, and a confirm-then-reset that clears
+status, editable server URL and CA, silence-tail and follow-up controls. The collapsed Advanced section provides manual credentials and, after enrollment, `board`. A confirm-then-reset clears
 every declared setting on the speaker without touching the Cadence server, its enrollment
 records or its certificates. The page cannot invoke actions, read logs or fetch: the settings
 bridge exposes only redacted values and validated patches.
@@ -265,8 +257,7 @@ The default path is the Cadence dashboard:
 2. In the capsulad Web UI open **Apps → Cadence Client → Details** and use the
    app's own Settings page. Set *Cadence server URL*, save it with the CA, run
    **Test connection** in the Actions list, then paste the code into
-   *Enrollment code*. Leave *Cadence board* on **Automatic** for the recommended
-   choice.
+   *Enrollment code*. The default board is **Automatic**.
 3. The app sends the upstream contract
    `POST <server_url>/v2/enroll` with
    `{"code":"…","fingerprint":{"board":"vk-capsula-mini"}}`. The server checks
@@ -274,8 +265,7 @@ The default path is the Cadence dashboard:
    once, and the app writes the token to its own `device_token` setting,
    clears `enroll_code`, and links.
 4. If the code was made for the dashboard's default **Simulator** on real
-   hardware, set *Cadence board* to **Simulator** before applying it (or make a
-   new code for VK Capsula Mini). The board must match; a mismatch is refused
+   hardware, make a new code for VK Capsula Mini. The board must match; a mismatch is refused
    as `enroll_refused`, because the upstream server only redeems a code for the
    model it was created with.
 
@@ -407,8 +397,7 @@ device online (`link_open`, no close) but with no capabilities, and dashboard
 `audio.output` and sends that state. The host tests below exercise the fixed
 source; **the live speaker was not rebuilt, redeployed or otherwise touched for
 this diagnosis**, so the deployed package still has the old behavior until an
-explicitly authorized install/restart. Dashboard **Media** remains a separate
-media-player role (see above), not part of this fix.
+explicitly authorized install/restart. This historical observation does not verify the current native controls on a device.
 
 ```sh
 cd apps/cadence && go test -ldflags '-linkmode=external' ./...
@@ -424,13 +413,10 @@ What the tests establish:
 - **Framing**: an in-process peer exercises the RFC 6455 handshake (accept key,
   401, no extensions), masked client frames, ping/pong, fragmentation, close
   frames and the size cap.
-- **Capability advertisement**: the real handshake advertises one `audio.output`
-  descriptor (empty config schema, `{channels,maxBitrate}` state schema,
-  no commands), its hash is the report hash, and the following `StateDelta`
-  carries the stereo/128 kbps channels and bitrate and omits `level` (no
-  connect-time snapshot and no synthesized value). A `ConfigSet` is
-  acknowledged on its own connection (never the controller queue), and a
-  non-empty config is refused explicitly.
+- **Capability advertisement**: the client reports native audio, lights,
+  media and clock descriptors and publishes available state through the link.
+  Commands and configuration are acknowledged or refused on the originating
+  connection; live-device interoperability remains a separate verification gate.
 - **Transport**: the real link client and websocket upgrade run against an
   independent loopback fake upstream that speaks the cadence.v2 device link
   (HTTP upgrade → Hello → Welcome → audio.output report/state → a dispatched SessionClose),

@@ -33,6 +33,9 @@ type Controller struct {
 	// one is up.
 	events       chan linkEvent
 	announceDone chan announceDone
+	tailDone     chan *tailGroup
+	tails        map[*tailGroup]struct{}
+	followDone   chan followResult
 	dismiss      chan struct{}
 	stopped      chan struct{}
 
@@ -62,6 +65,7 @@ type Controller struct {
 	// independent of a turn: cadence.v2 sends announcements outside a session,
 	// and the upstream device leaves a running session alone when one arrives.
 	announce *announcement
+	duck     Conversation
 }
 
 // New builds a controller. Zero tuning uses the documented defaults.
@@ -92,6 +96,9 @@ func New(d Deps) *Controller {
 		releases:     make(chan string, 8),
 		events:       make(chan linkEvent, 128),
 		announceDone: make(chan announceDone, 8),
+		tailDone:     make(chan *tailGroup, 8),
+		tails:        make(map[*tailGroup]struct{}),
+		followDone:   make(chan followResult, 8),
 		dismiss:      make(chan struct{}, 1),
 		stopped:      make(chan struct{}),
 		pending:      make(map[string]struct{}),
@@ -142,6 +149,9 @@ func (c *Controller) LinkChanged(up bool, generation uint64) {
 // wait and are logged; terminal StreamEnd/SessionClose wait for room so
 // playback and ducking always get their terminal event.
 func (c *Controller) Message(generation uint64, env *cadencev2.Envelope) {
+	if env.GetVoiceLevel() != nil {
+		return
+	}
 	ev := linkEvent{gen: generation, env: env}
 	if terminalEnvelope(env) {
 		// Losing a close/end would leave playback and ducking with no
@@ -168,7 +178,7 @@ func (c *Controller) Message(generation uint64, env *cadencev2.Envelope) {
 }
 
 func terminalEnvelope(env *cadencev2.Envelope) bool {
-	return env.GetSessionClose() != nil || env.GetStreamEnd() != nil
+	return env.GetSessionClose() != nil || env.GetStreamEnd() != nil || env.GetCapabilityCommand() != nil || env.GetDuck() != nil
 }
 
 // Run serves triggers, releases, envelopes and timers until ctx ends. Every
@@ -178,6 +188,8 @@ func (c *Controller) Run(ctx context.Context) {
 	c.runCtx = ctx
 	var t *turn
 	defer func() {
+		c.abortTails()
+		c.closeDuck()
 		c.abortAnnouncement("shutdown")
 		if t != nil {
 			t.cancel("shutdown")
@@ -200,6 +212,11 @@ func (c *Controller) Run(ctx context.Context) {
 			return
 
 		case trig := <-c.triggers:
+			if _, ok := TriggerOrigin(trig.Origin); !ok || (trig.Expires > 0 && c.d.Now().Sub(trig.QueuedAt) >= trig.Expires) {
+				break
+			}
+			c.abortAnnouncement("superseded")
+			c.abortTails()
 			if t != nil {
 				t.cancel("superseded")
 				t = nil
@@ -231,6 +248,8 @@ func (c *Controller) Run(ctx context.Context) {
 				if c.linkGen != 0 && ev.gen != c.linkGen {
 					// A new connection superseded any ownership the old one
 					// had, even if its down event was delayed.
+					c.closeDuck()
+					c.abortTails()
 					c.abortAnnouncement("link_down")
 					if t != nil {
 						t.cancel("link_down")
@@ -243,6 +262,8 @@ func (c *Controller) Run(ctx context.Context) {
 					break
 				}
 				c.linkUp = false
+				c.closeDuck()
+				c.abortTails()
 				c.abortAnnouncement("link_down")
 				if t != nil {
 					t.cancel("link_down")
@@ -253,6 +274,45 @@ func (c *Controller) Run(ctx context.Context) {
 				// live one) must not open playback or ducking.
 				c.d.Log.Printf("stale_link_frame gen=%d current=%d up=%v", ev.gen, c.linkGen, c.linkUp)
 			default:
+				if cmd := ev.env.GetCapabilityCommand(); cmd != nil && c.d.Capabilities != nil {
+					commandCtx := ctx
+					var session, activation, conversation string
+					var followUp bool
+					if t != nil && t.sess != nil && !t.awaitingFollow {
+						commandCtx = t.ctx
+						session, activation, followUp = t.sess.id, t.activationID, t.followUp
+						if t.conv != nil {
+							conversation = t.conv.ID()
+						}
+					}
+					gen := ev.gen
+					go func() {
+						result := c.d.Capabilities.Handle(commandCtx, cmd, session, activation, conversation, followUp)
+						if result == nil {
+							return
+						}
+						env := &cadencev2.Envelope{Body: &cadencev2.Envelope_CommandResult{CommandResult: result}}
+						if sender, ok := c.d.Link.(interface {
+							SendGeneration(uint64, *cadencev2.Envelope) error
+						}); ok {
+							_ = sender.SendGeneration(gen, env)
+						}
+					}()
+					break
+				}
+				if duck := ev.env.GetDuck(); duck != nil {
+					if !duck.GetActive() {
+						c.closeDuck()
+					} else if c.duck == nil {
+						conv, err := c.d.Audio.BeginConversation(ctx, "")
+						if err != nil {
+							c.d.Log.Printf("duck_failed: %v", err)
+						} else {
+							c.duck = conv
+						}
+					}
+					break
+				}
 				if c.handleAnnouncement(ev.gen, ev.env) {
 					break
 				}
@@ -262,6 +322,14 @@ func (c *Controller) Run(ctx context.Context) {
 					c.refuse(ev.env)
 				}
 			}
+
+		case result := <-c.followDone:
+			if t == result.turn && !t.ended {
+				t.completeFollowUp(result.close, result.whole)
+			}
+
+		case tail := <-c.tailDone:
+			delete(c.tails, tail)
 
 		case done := <-c.announceDone:
 			a := c.announce
@@ -278,6 +346,7 @@ func (c *Controller) Run(ctx context.Context) {
 			c.drainTriggers()
 			clear(c.pending)
 			c.abortAnnouncement("dismissed")
+			c.abortTails()
 			if t != nil {
 				t.cancel("dismissed")
 				t = nil
@@ -322,6 +391,38 @@ func (c *Controller) Run(ctx context.Context) {
 	}
 }
 
+type tailGroup struct {
+	streams []*replyStream
+	stop    context.CancelFunc
+}
+
+func (c *Controller) abortTails() {
+	for tail := range c.tails {
+		for _, stream := range tail.streams {
+			stream.abort()
+		}
+		tail.stop()
+		delete(c.tails, tail)
+	}
+}
+
+func (c *Controller) sendCurrent(env *cadencev2.Envelope) {
+	if sender, ok := c.d.Link.(interface {
+		SendGeneration(uint64, *cadencev2.Envelope) error
+	}); ok {
+		_ = sender.SendGeneration(c.linkGen, env)
+		return
+	}
+	_ = c.d.Link.Send(env)
+}
+
+func (c *Controller) closeDuck() {
+	if c.duck != nil {
+		c.duck.Close()
+		c.duck = nil
+	}
+}
+
 func (c *Controller) drainTriggers() {
 	for {
 		select {
@@ -336,6 +437,12 @@ func (c *Controller) drainTriggers() {
 // refuse answers envelopes that need no turn: a reply stream for a session the
 // server no longer runs.
 func (c *Controller) refuse(env *cadencev2.Envelope) {
+	if cmd := env.GetCapabilityCommand(); cmd != nil {
+		c.sendCurrent(&cadencev2.Envelope{Body: &cadencev2.Envelope_CommandResult{
+			CommandResult: &cadencev2.CommandResult{RequestId: cmd.GetRequestId(), Code: "unsupported"},
+		}})
+		return
+	}
 	if mo := env.GetMicOpen(); mo != nil {
 		// A screen press in the room asks this speaker to open its microphone.
 		// The request carries no physical local owner signal for this device,
@@ -382,11 +489,18 @@ const (
 )
 
 type session struct {
-	id      string
-	seq     uint32
-	heard   bool
-	frames  int
-	streams map[string]*replyStream
+	id       string
+	seq      uint32
+	heard    bool
+	frames   int
+	streams  map[string]*replyStream
+	finished []*replyStream
+}
+
+type followResult struct {
+	turn  *turn
+	close *cadencev2.SessionClose
+	whole bool
 }
 
 type turn struct {
@@ -408,8 +522,9 @@ type turn struct {
 	inputDone bool
 	formatErr string
 
-	sess     *session
-	followUp bool
+	sess           *session
+	followUp       bool
+	awaitingFollow bool
 	// phase separates the listening indication from the still-open microphone
 	// during thinking/speaking.
 	phase turnPhase
@@ -435,6 +550,12 @@ type turn struct {
 
 // begin starts a turn for one activation. It returns nil when the activation
 // is expired, has no honest protocol trigger, or the indication cannot open.
+func (c *Controller) errorCue(ctx context.Context) {
+	if audio, ok := c.d.Audio.(interface{ PlayError(context.Context) error }); ok {
+		go func() { _ = audio.PlayError(ctx) }()
+	}
+}
+
 func (c *Controller) begin(parent context.Context, trig Trigger) *turn {
 	if trig.Expires > 0 && c.d.Now().Sub(trig.QueuedAt) >= trig.Expires {
 		c.d.Log.Printf("activation=%s expired before its turn; dropped", trig.ActivationID)
@@ -445,6 +566,15 @@ func (c *Controller) begin(parent context.Context, trig Trigger) *turn {
 		if !c.originRefused {
 			c.d.Log.Printf("activation refused: %s is not a wake word or a key press; cadence.v2 vouches owner privileges only for those", trig.Origin)
 			c.originRefused = true
+		}
+		return nil
+	}
+	if !c.d.Link.Connected() {
+		c.errorCue(parent)
+		if err := c.d.Ring.Open(parent); err == nil {
+			c.d.Ring.Failed()
+			time.Sleep(failureHold)
+			c.d.Ring.Close()
 		}
 		return nil
 	}
@@ -461,6 +591,7 @@ func (c *Controller) begin(parent context.Context, trig Trigger) *turn {
 	// framework withholds capture without one.
 	if err := c.d.Ring.Open(ctx); err != nil {
 		c.d.Log.Printf("activation=%s cancelled: capture indication: %v", trig.ActivationID, err)
+		c.errorCue(parent)
 		cancel()
 		return nil
 	}
@@ -534,6 +665,14 @@ func (t *turn) startSession(trigger cadencev2.Trigger) error {
 // markHeard ends the no-speech countdown; a recognized utterance keeps the
 // turn open until the server closes it.
 func (t *turn) markHeard() {
+	if t.window != nil {
+		t.window.Stop()
+		t.window, t.windowC = nil, nil
+	}
+	if t.listen != nil {
+		t.listen.Stop()
+		t.listen, t.listenC = nil, nil
+	}
 	if t.noSpeech != nil {
 		t.noSpeech.Stop()
 		t.noSpeech = nil
@@ -547,7 +686,7 @@ func (t *turn) markHeard() {
 // armNoSpeech starts the no-speech deadline on the first captured packet that
 // did not already count as speech.
 func (t *turn) armNoSpeech() {
-	if t.sess == nil || t.sess.heard || t.noSpeech != nil {
+	if t.sess == nil || t.sess.heard || t.noSpeech != nil || t.window != nil || t.holdToTalk {
 		return
 	}
 	t.noSpeech = time.NewTimer(t.c.d.NoSpeechTimeout)
@@ -581,7 +720,7 @@ func (t *turn) onChunk(mc capsulad.MicChunk) {
 		return
 	}
 	chunk := mc.Chunk
-	if chunk == nil || len(chunk.PCM) == 0 || t.formatErr != "" {
+	if t.awaitingFollow || chunk == nil || len(chunk.PCM) == 0 || t.formatErr != "" {
 		return
 	}
 	if chunk.Discontinuity || chunk.DroppedFramesBefore > 0 {
@@ -663,6 +802,11 @@ func (t *turn) onRelease(activationID string) {
 		return
 	}
 	t.stopInput()
+	if t.listen != nil {
+		t.listen.Stop()
+		t.listen, t.listenC = nil, nil
+	}
+	t.phase = phaseThink
 	t.ring.Thinking()
 	tail := t.c.d.Settings().HoldTail
 	if tail <= 0 {
@@ -716,7 +860,7 @@ func (t *turn) handle(env *cadencev2.Envelope) {
 		// This client advertises no capabilities, so it must never be asked.
 		cmd := env.GetCapabilityCommand()
 		t.c.d.Log.Printf("capability_command_refused capability=%s", cmd.GetCapability())
-		_ = t.c.d.Link.Send(&cadencev2.Envelope{Body: &cadencev2.Envelope_CommandResult{
+		t.c.sendCurrent(&cadencev2.Envelope{Body: &cadencev2.Envelope_CommandResult{
 			CommandResult: &cadencev2.CommandResult{RequestId: cmd.GetRequestId(), Code: "unsupported"},
 		}})
 	}
@@ -736,13 +880,17 @@ func (t *turn) onSessionEvent(ev *cadencev2.SessionEvent) {
 		t.ring.EnterListen()
 	case cadencev2.SessionEventKind_SESSION_EVENT_KIND_THINKING:
 		t.markHeard()
+		if t.tail != nil {
+			t.tail.Stop()
+			t.tail, t.tailC = nil, nil
+		}
 		t.phase = phaseThink
 		t.ring.Thinking()
 	}
 }
 
 func (t *turn) onSessionClose(sc *cadencev2.SessionClose) {
-	if t.sess == nil || sc.GetSessionId() != t.sess.id {
+	if t.awaitingFollow || t.sess == nil || sc.GetSessionId() != t.sess.id {
 		return
 	}
 	code := sc.GetCode()
@@ -754,14 +902,45 @@ func (t *turn) onSessionClose(sc *cadencev2.SessionClose) {
 		// transition); the reply may be holed, so no follow-up window.
 		t.lost = true
 	}
-	heardWhole := t.playedPackets() > 0 && !t.lost && len(t.sess.streams) == 0
+	heardWhole := t.sess.frames > 0 && !t.lost && len(t.sess.streams) == 0
 	normal := code == "ok" && !t.lost
 	t.closeOpenStreams(normal)
 	if code != "ok" {
 		t.ring.Failed()
-		t.c.d.Log.Printf("turn_failed activation=%s code=%s stage=%s", t.activationID, code, sc.GetFailure().GetStage())
+		failure := sc.GetFailure()
+		t.c.d.Log.Printf("turn_failed activation=%q code=%q failure=%q stage=%q step=%d provider=%q model=%q tool=%q http_status=%d waited_ms=%d limit_ms=%d",
+			t.activationID, code, failure.GetCode(), failure.GetStage(), failure.GetStep(), failure.GetProvider(), failure.GetModel(),
+			failure.GetTool(), failure.GetHttpStatus(), failure.GetWaitedMs(), failure.GetLimitMs())
 	}
 	if t.canFollowUp(sc, code, heardWhole) {
+		t.awaitingFollow = true
+		streams := t.sess.finished
+		go func() {
+			deadline := time.Now().Add(maxTailDrain)
+			whole := true
+			for _, rs := range streams {
+				if !rs.waitFor(time.Until(deadline)) || rs.resultCode() != "ok" {
+					whole = false
+					break
+				}
+			}
+			select {
+			case t.c.followDone <- followResult{turn: t, close: sc, whole: whole}:
+			case <-t.ctx.Done():
+			}
+		}()
+		return
+	}
+	t.end(code)
+}
+
+func (t *turn) completeFollowUp(sc *cadencev2.SessionClose, whole bool) {
+	t.awaitingFollow = false
+	if !whole {
+		t.endNow("playback_failed")
+		return
+	}
+	if !t.inputDone {
 		if err := t.startSession(cadencev2.Trigger_TRIGGER_FOLLOW_UP); err == nil {
 			t.followUp = true
 			window := time.Duration(sc.GetFollowUpWindowMs()) * time.Millisecond
@@ -777,7 +956,7 @@ func (t *turn) onSessionClose(sc *cadencev2.SessionClose) {
 		}
 		t.c.d.Log.Printf("activation=%s follow-up could not start", t.activationID)
 	}
-	t.end(code)
+	t.end("ok")
 }
 
 // canFollowUp mirrors cadence-device's follow-up facts: the server allowed a
@@ -805,16 +984,22 @@ func (t *turn) closeOpenStreams(normal bool) {
 	}
 	if !normal {
 		for _, rs := range t.draining {
-			rs.finish(false)
+			rs.abort()
 		}
 	}
 }
 
 func (t *turn) onStreamStart(st *cadencev2.StreamStart) {
-	if t.sess == nil || st.GetSessionId() != t.sess.id ||
+	if t.sess == nil || st.GetSessionId() != t.sess.id || st.GetStreamId() == "" ||
+		st.GetCodec() != cadencev2.Codec_CODEC_OPUS ||
 		st.GetPurpose() != cadencev2.StreamPurpose_STREAM_PURPOSE_REPLY {
 		t.c.d.Log.Printf("stream_refused stream=%s: %s", st.GetStreamId(), refusalReason(st))
 		return
+	}
+	t.markHeard()
+	if t.tail != nil {
+		t.tail.Stop()
+		t.tail, t.tailC = nil, nil
 	}
 	channels := int(st.GetChannels())
 	if channels != 1 && channels != 2 {
@@ -829,12 +1014,14 @@ func (t *turn) onStreamStart(st *cadencev2.StreamStart) {
 	if t.conv != nil {
 		convID = t.conv.ID()
 	}
-	pb, err := t.c.d.Audio.OpenPlayback(t.ctx, "audio.output.speaker", capsulad.AudioFormat{
+	playCtx, stopPlayback := context.WithCancel(context.WithoutCancel(t.ctx))
+	pb, err := t.c.d.Audio.OpenPlayback(playCtx, "audio.output.speaker", capsulad.AudioFormat{
 		SampleFormat: capsulad.SampleFormatPCM16LE,
 		SampleRateHz: 48000,
 		Channels:     uint32(channels),
 	}, convID)
 	if err != nil {
+		stopPlayback()
 		dec.Close()
 		t.c.d.Log.Printf("stream_refused stream=%s: playback", st.GetStreamId())
 		return
@@ -844,7 +1031,7 @@ func (t *turn) onStreamStart(st *cadencev2.StreamStart) {
 	}
 	// Detach the stream from the turn context: a successful half-close must
 	// drain its tail even as the turn itself winds down.
-	t.sess.streams[st.GetStreamId()] = newReplyStream(context.WithoutCancel(t.ctx), st.GetStreamId(), dec, pb, t.c.d.StreamQueue)
+	t.sess.streams[st.GetStreamId()] = newReplyStreamContext(playCtx, stopPlayback, st.GetStreamId(), dec, pb, t.c.d.StreamQueue)
 	t.phase = phaseSpeak
 	t.ring.Speaking()
 }
@@ -891,6 +1078,7 @@ func (t *turn) onStreamEnd(end *cadencev2.StreamEnd) {
 	// session close is still arriving.
 	rs.finish(true)
 	t.draining = append(t.draining, rs)
+	t.sess.finished = append(t.sess.finished, rs)
 }
 
 // cancelSession tells the server this device ended the session. The server
@@ -945,12 +1133,15 @@ func (t *turn) finish(code string, normal bool) {
 	}
 	if !normal {
 		for _, rs := range t.draining {
-			rs.finish(false)
+			rs.abort()
 		}
 	}
 	if t.enc != nil {
 		t.enc.Close()
 		t.enc = nil
+	}
+	if !normal && failureVisible(code) {
+		t.c.errorCue(t.c.runCtx)
 	}
 	if t.ring != nil {
 		if !normal && failureVisible(code) {
@@ -967,13 +1158,10 @@ func (t *turn) finish(code string, normal bool) {
 	t.conv = nil
 	draining := t.draining
 	t.draining = nil
-	if conv == nil {
-		t.logEnd(code)
-		t.stop()
-		return
-	}
 	if !normal || len(draining) == 0 {
-		conv.Close()
+		if conv != nil {
+			conv.Close()
+		}
 		t.logEnd(code)
 		t.stop()
 		return
@@ -981,17 +1169,34 @@ func (t *turn) finish(code string, normal bool) {
 	// Keep the conversation (and its duck) until the reply tail has played, so
 	// the tail is not un-ducked mid-word. It is bounded and never blocks the
 	// controller.
+	tail := &tailGroup{streams: draining, stop: t.stop}
+	t.c.tails[tail] = struct{}{}
 	go func() {
+		defer func() {
+			select {
+			case t.c.tailDone <- tail:
+			case <-t.c.stopped:
+			}
+		}()
 		deadline := time.Now().Add(maxTailDrain)
+		failed := false
 		for _, rs := range draining {
 			if !rs.waitFor(time.Until(deadline)) {
-				break
+				rs.abort()
+				failed = true
+			} else if rs.resultCode() == "playback_failed" {
+				failed = true
 			}
 		}
-		conv.Close()
+		if failed && t.ctx.Err() == nil {
+			t.c.errorCue(t.c.runCtx)
+		}
+		if conv != nil {
+			conv.Close()
+		}
+		t.stop()
 	}()
 	t.logEnd(code)
-	t.stop()
 }
 
 // playedPackets counts reply packets the stream writers actually handed to the

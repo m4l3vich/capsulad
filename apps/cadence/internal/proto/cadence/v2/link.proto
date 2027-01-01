@@ -7,6 +7,7 @@ syntax = "proto3";
 package cadence.v2;
 
 import "cadence/v2/capability.proto";
+import "cadence/v2/media.proto";
 import "cadence/v2/session.proto";
 import "cadence/v2/stream.proto";
 
@@ -30,6 +31,7 @@ message Envelope {
     StreamEnd stream_end = 14;
     CapabilityCommand capability_command = 15;
     CommandResult command_result = 16;
+    MediaSessionState media_session_state = 17;
     VoiceLevel voice_level = 24;
     Duck duck = 25;
     MicOpen mic_open = 26;

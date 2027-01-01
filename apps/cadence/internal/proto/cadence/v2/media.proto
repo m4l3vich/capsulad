@@ -1,0 +1,66 @@
+syntax = "proto3";
+package cadence.v2;
+option go_package = "capsulad/apps/cadence/internal/proto/cadencev2;cadencev2";
+
+enum MediaSource {
+  MEDIA_SOURCE_UNSPECIFIED = 0;
+  MEDIA_SOURCE_URL = 1;
+  MEDIA_SOURCE_SOLOIST = 2;
+  MEDIA_SOURCE_AIRPLAY = 3;
+  MEDIA_SOURCE_STREAM = 4;
+  MEDIA_SOURCE_VIDEO = 5;
+  MEDIA_SOURCE_SCREENCAST = 6;
+  MEDIA_SOURCE_EXTERNAL = 7;
+  MEDIA_SOURCE_GROUP = 8;
+  MEDIA_SOURCE_BLUETOOTH = 9;
+}
+enum PlaybackState {
+  PLAYBACK_STATE_UNSPECIFIED = 0;
+  PLAYBACK_STATE_IDLE = 1;
+  PLAYBACK_STATE_PLAYING = 2;
+  PLAYBACK_STATE_PAUSED = 3;
+  PLAYBACK_STATE_BUFFERING = 4;
+}
+enum AudioRoute {
+  AUDIO_ROUTE_UNSPECIFIED = 0;
+  AUDIO_ROUTE_MIXER = 1;
+  AUDIO_ROUTE_DIRECT = 2;
+  AUDIO_ROUTE_EXTERNAL = 3;
+  AUDIO_ROUTE_REMOTE = 4;
+  AUDIO_ROUTE_NONE = 5;
+}
+enum AudioControl {
+  AUDIO_CONTROL_UNSPECIFIED = 0;
+  AUDIO_CONTROL_VOLUME = 1;
+  AUDIO_CONTROL_DUCK = 2;
+  AUDIO_CONTROL_MUTE = 3;
+  AUDIO_CONTROL_EQ = 4;
+  AUDIO_CONTROL_VIZ_PCM = 5;
+  AUDIO_CONTROL_VIZ_BANDS = 6;
+}
+message MediaMetadata {
+  string title = 1;
+  string artist = 2;
+  string album = 3;
+  string artwork_url = 4;
+}
+message MediaSessionState {
+  string session_id = 1;
+  MediaSource source = 2;
+  PlaybackState state = 3;
+  uint64 position_ms = 4;
+  int64 position_at_ms = 5;
+  float rate = 6;
+  uint64 duration_ms = 7;
+  optional uint32 volume = 8;
+  MediaMetadata metadata = 9;
+  repeated string actions = 10;
+  AudioRoute audio_route = 15;
+  repeated AudioControl audio_controls = 16;
+  uint32 control_latency_ms = 17;
+  uint64 buffered_ms = 21;
+  optional uint32 buffering_percent = 22;
+  bool picture_ready = 23;
+  string error_code = 24;
+  bool follow = 25;
+}

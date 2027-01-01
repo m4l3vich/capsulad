@@ -87,7 +87,7 @@ build:
 	rm -rf $(OUT)/$(APP_ID)
 	mkdir -p $(OUT)/$(APP_ID)/ui
 	$(GOBUILD) -o $(OUT)/$(APP_ID)/cadence ./cmd/cadence
-	@sed -E 's/^abi = "[^"]*"$$/abi = "$(TARGET_ABI)"/' manifest.toml > $(OUT)/$(APP_ID)/manifest.toml
+	@sed -E -e 's/^abi = "[^"]*"$$/abi = "$(TARGET_ABI)"/' -e 's/^architecture = "[^"]*"$$/architecture = "$(if $(filter arm64,$(GOARCH)),aarch64,$(if $(filter amd64,$(GOARCH)),x86_64,$(GOARCH)))"/' manifest.toml > $(OUT)/$(APP_ID)/manifest.toml
 	cp README.md $(OUT)/$(APP_ID)/README.md
 	cp -R ui/. $(OUT)/$(APP_ID)/ui/
 	@grep -q '^abi = "$(TARGET_ABI)"$$' $(OUT)/$(APP_ID)/manifest.toml || { \

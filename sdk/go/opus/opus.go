@@ -52,7 +52,8 @@ enum {
   CAP_OPUS_OK = 0,
   CAP_OPUS_APPLICATION_VOIP = 2048,
   CAP_OPUS_SET_BITRATE = 4002,
-  CAP_OPUS_SET_COMPLEXITY = 4010
+  CAP_OPUS_SET_COMPLEXITY = 4010,
+  CAP_OPUS_GET_LOOKAHEAD = 4027
 };
 
 static void cap_opus_set_error(const char *text) {
@@ -80,7 +81,7 @@ static int cap_opus_load(const char **candidates, int count) {
       cap_opus_set_error("libopus is missing an encoder or decoder symbol");
       dlclose(h);
       p_create_encoder = NULL;
-      return -1;
+      continue;
     }
     g_handle = h;
     return 0;
@@ -94,13 +95,13 @@ static const char *cap_opus_error(void) { return g_error; }
 // cap_opus_encoder_open returns 0 on success, else a stage code: -1 no library,
 // -2 create returned null, -3 create error (g_create_error), -4 bitrate, -5
 // complexity. The stage is a fixed number, never library text.
-static int g_create_error;
-static int cap_opus_encoder_open(void **out, int32_t rate, int channels, int32_t bitrate, int complexity) {
+static int cap_opus_encoder_open(void **out, int32_t rate, int channels, int32_t bitrate, int complexity, int *create_error) {
   if (g_handle == NULL) return -1;
   int err = CAP_OPUS_OK;
   OpusEncoder *st = p_create_encoder(rate, channels, CAP_OPUS_APPLICATION_VOIP, &err);
+  *create_error = err;
   if (st == NULL) return -2;
-  if (err != CAP_OPUS_OK) { g_create_error = err; p_destroy_encoder(st); return -3; }
+  if (err != CAP_OPUS_OK) { p_destroy_encoder(st); return -3; }
   if (p_encoder_ctl(st, CAP_OPUS_SET_BITRATE, (int)bitrate) != CAP_OPUS_OK) {
     p_destroy_encoder(st);
     return -4;
@@ -112,7 +113,10 @@ static int cap_opus_encoder_open(void **out, int32_t rate, int channels, int32_t
   *out = (void *)st;
   return 0;
 }
-static int cap_opus_create_error(void) { return g_create_error; }
+
+static int cap_opus_lookahead(void *st, int *samples) {
+  return p_encoder_ctl((OpusEncoder *)st, CAP_OPUS_GET_LOOKAHEAD, samples);
+}
 
 static int cap_opus_encode(void *st, const short *pcm, int samples, unsigned char *data, int max_bytes) {
   if (st == NULL) return -1;
@@ -127,7 +131,10 @@ static int cap_opus_decoder_open(void **out, int32_t rate, int channels) {
   if (g_handle == NULL) return -1;
   int err = CAP_OPUS_OK;
   OpusDecoder *st = p_create_decoder(rate, channels, &err);
-  if (st == NULL || err != CAP_OPUS_OK) return -1;
+  if (st == NULL || err != CAP_OPUS_OK) {
+    if (st != NULL) p_destroy_decoder(st);
+    return -1;
+  }
   *out = (void *)st;
   return 0;
 }
@@ -215,8 +222,9 @@ func load() error {
 type Encoder struct {
 	st *C.void // OpusEncoder*
 	// samples and out are reused by every Encode; see the return contract.
-	samples []C.short
-	out     []byte
+	samples   []C.short
+	out       []byte
+	lookahead int
 }
 
 // NewEncoder opens an uplink encoder with the audiod parameters.
@@ -225,10 +233,16 @@ func NewEncoder() (*Encoder, error) {
 		return nil, err
 	}
 	var st unsafe.Pointer
-	if rc := C.cap_opus_encoder_open(&st, C.int32_t(SampleRateHz), 1, C.int32_t(Bitrate), C.int32_t(Complexity)); rc != 0 {
-		return nil, fmt.Errorf("opus: encoder create failed (stage %d, libopus error %d)", int(rc), int(C.cap_opus_create_error()))
+	var createError C.int
+	if rc := C.cap_opus_encoder_open(&st, C.int32_t(SampleRateHz), 1, C.int32_t(Bitrate), C.int32_t(Complexity), &createError); rc != 0 {
+		return nil, fmt.Errorf("opus: encoder create failed (stage %d, libopus error %d)", int(rc), int(createError))
 	}
-	e := &Encoder{st: (*C.void)(st), samples: make([]C.short, FrameSamples), out: make([]byte, maxPacketBytes)}
+	var lookahead C.int
+	if C.cap_opus_lookahead(st, &lookahead) != 0 || lookahead < 0 || lookahead > FrameSamples {
+		C.cap_opus_encoder_close(st)
+		return nil, errors.New("opus: encoder lookahead unavailable")
+	}
+	e := &Encoder{st: (*C.void)(st), samples: make([]C.short, FrameSamples), out: make([]byte, maxPacketBytes), lookahead: int(lookahead)}
 	runtime.SetFinalizer(e, func(e *Encoder) { e.Close() })
 	return e, nil
 }
@@ -272,6 +286,7 @@ type Decoder struct {
 	st       *C.void // OpusDecoder*
 	channels int
 	out      []C.short
+	pcm      []byte
 }
 
 // NewDecoder opens a reply decoder for the stream's channel count (1 or 2).
@@ -286,7 +301,7 @@ func NewDecoder(channels int) (*Decoder, error) {
 	if C.cap_opus_decoder_open(&st, C.int32_t(DecodeSampleRateHz), C.int(channels)) != 0 {
 		return nil, errors.New("opus: decoder create failed")
 	}
-	d := &Decoder{st: (*C.void)(st), channels: channels, out: make([]C.short, maxDecodePerChannel*channels)}
+	d := &Decoder{st: (*C.void)(st), channels: channels, out: make([]C.short, maxDecodePerChannel*channels), pcm: make([]byte, maxDecodePerChannel*channels*2)}
 	runtime.SetFinalizer(d, func(d *Decoder) { d.Close() })
 	return d, nil
 }
@@ -301,11 +316,28 @@ func (d *Decoder) Decode(packet []byte) ([]byte, error) {
 	}
 	n := C.cap_opus_decode(unsafe.Pointer(d.st), (*C.uchar)(unsafe.Pointer(&packet[0])), C.int(len(packet)),
 		&d.out[0], maxDecodePerChannel)
+	return d.decoded(n)
+}
+
+func (d *Decoder) Conceal(samples int) ([]byte, error) {
+	if d == nil || d.st == nil {
+		return nil, errors.New("opus: decoder is closed")
+	}
+	switch samples {
+	case 120, 240, 480, 960, 1920, 2880:
+	default:
+		return nil, errors.New("opus: invalid concealment duration")
+	}
+	n := C.cap_opus_decode(unsafe.Pointer(d.st), nil, 0, &d.out[0], C.int(samples))
+	return d.decoded(n)
+}
+
+func (d *Decoder) decoded(n C.int) ([]byte, error) {
 	if n < 0 {
 		return nil, errors.New("opus: decode failed")
 	}
 	frames := int(n) * d.channels
-	pcm := make([]byte, frames*2)
+	pcm := d.pcm[:frames*2]
 	for i := range frames {
 		v := uint16(d.out[i])
 		pcm[2*i] = byte(v)

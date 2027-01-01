@@ -109,3 +109,18 @@ label = "Last connection test"
 description = "Written by the app after a Test connection run: test_ok, or test_failed with a short, credential-free reason. Non-secret and owned by the app; the app log carries the full line."
 type = "text"
 default = ""
+
+
+[[settings]]
+key = "connection_status"
+label = "Connection status"
+description = "Non-secret link state, written by the app."
+type = "text"
+default = "unconfigured"
+
+[[settings]]
+key = "enrollment_status"
+label = "Enrollment status"
+description = "Non-secret enrollment outcome, written by the app."
+type = "text"
+default = ""

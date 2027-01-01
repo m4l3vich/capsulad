@@ -274,7 +274,7 @@ func TestAnnouncementAndTurnAreIndependent(t *testing.T) {
 	h.message(announceStart("an1", ""))
 	waitFor(t, "announcement playback", func() bool { return h.audio.playback(0) != nil })
 	h.message(&cadencev2.Envelope{Body: &cadencev2.Envelope_StreamStart{StreamStart: &cadencev2.StreamStart{
-		StreamId: "reply-1", SessionId: sessionID, Purpose: cadencev2.StreamPurpose_STREAM_PURPOSE_REPLY, Channels: 1,
+		StreamId: "reply-1", SessionId: sessionID, Purpose: cadencev2.StreamPurpose_STREAM_PURPOSE_REPLY, Codec: cadencev2.Codec_CODEC_OPUS, Channels: 1,
 	}}})
 	waitFor(t, "reply playback", func() bool { return h.audio.playback(1) != nil })
 

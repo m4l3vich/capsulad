@@ -542,6 +542,8 @@ if !authorized {
 | `RegisterDescriptors(set)` | enable the JSON path for your own messages |
 | `NotifyInvocationResult`, `NotifyActionResult` | acknowledgements |
 
+The Go package `capsulad/sdk/opus` loads libopus at runtime (`CAPSULAD_OPUS_LIBRARY` can override its library path). `NewEncoder` encodes 20 ms, 16 kHz mono s16le frames; `NewDecoder(channels)` decodes to 48 kHz interleaved s16le, and `Conceal(samples)` generates 2.5–60 ms of packet-loss concealment. Decoder output is reused on the next call. `NewOggEncoder(io.Writer)` accepts streaming 16 kHz mono s16le with `Write`; call `Close` to finalize the Ogg stream.
+
 For an assistant speaker command, open `BeginSpeakerControlConversation` with the delivered
 activation ID, then call the generic framework method while that conversation stays open:
 

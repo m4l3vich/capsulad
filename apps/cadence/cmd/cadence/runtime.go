@@ -79,6 +79,8 @@ type runtime struct {
 	// live exchange. A settings event, the enrollment goroutine and the commit
 	// can overlap, so current config and link publication happen under it.
 	mu           sync.Mutex
+	statusMu     sync.Mutex
+	statusSeq    map[string]uint64
 	publishedRev uint64
 	held         heldToken
 	enroll       *enrollment
@@ -189,6 +191,7 @@ func (r *runtime) applySettings(sc *capsulad.SettingsChanged) {
 	if sc == nil {
 		return
 	}
+	initial := r.revision.Load() == 0
 	// A settings snapshot is a whole state, not a delta. An older revision
 	// must never overwrite a newer one, especially the snapshot this app's own
 	// enrollment write produces.
@@ -203,6 +206,9 @@ func (r *runtime) applySettings(sc *capsulad.SettingsChanged) {
 				break
 			}
 		}
+	}
+	if initial && sc.Revision != 0 {
+		r.queueStatus("connection_status", "unconfigured")
 	}
 	values := make(settings.Values, len(sc.Values))
 	for _, v := range sc.Values {
@@ -274,6 +280,7 @@ func (r *runtime) applySettings(sc *capsulad.SettingsChanged) {
 // launchEnrollment starts one planned exchange. Tests substitute startEnrollment
 // to observe the planned attempt without contacting a server.
 func (r *runtime) launchEnrollment(e *enrollment) {
+	r.queueStatus("enrollment_status", "")
 	if e == nil {
 		return
 	}
@@ -352,6 +359,7 @@ func (r *runtime) runEnrollment(e *enrollment) {
 			if e.board != settings.BoardSim {
 				hint += ", or set board=sim when the dashboard's default Simulator was picked"
 			}
+			r.queueStatus("enrollment_status", "refused")
 			r.log.Printf("enroll_refused board=%s: the code is unknown, expired, already used, or was made for another board; %s", e.board, hint)
 		case errors.Is(err, enroll.ErrMalformed):
 			r.log.Printf("enroll_failed: the server's enrollment answer was not the documented object")
@@ -361,6 +369,7 @@ func (r *runtime) runEnrollment(e *enrollment) {
 		r.endAttempt(e)
 		return
 	}
+	r.queueStatus("enrollment_status", "")
 	r.finishEnrollment(e, creds)
 }
 
@@ -393,7 +402,7 @@ func (r *runtime) finishEnrollment(e *enrollment, creds enroll.Credentials) {
 			if errors.Is(err, errEnrollmentSuperseded) || staleRevision(err) {
 				r.log.Printf("enroll_superseded: settings changed during enrollment; the token was not stored and the spent code needs a new one")
 			} else {
-				r.log.Printf("enroll_warning: the token could not be stored (%v); it is not used", err)
+				r.log.Printf("enroll_warning: the token could not be stored (%s); it is not used", strings.ReplaceAll(r.redactor.Error(err), creds.Token, redact.Placeholder))
 			}
 		}
 		r.endAttempt(e)
@@ -854,7 +863,54 @@ func (r *runtime) putTestStatus(base context.Context, revision uint64, valueJSON
 }
 
 func (r *runtime) storeRevision(revision uint64) {
-	if revision > r.revision.Load() {
-		r.revision.Store(revision)
+	for {
+		last := r.revision.Load()
+		if revision <= last || r.revision.CompareAndSwap(last, revision) {
+			return
+		}
 	}
+}
+
+func (r *runtime) queueStatus(key, value string) {
+	r.statusMu.Lock()
+	if r.statusSeq == nil {
+		r.statusSeq = make(map[string]uint64)
+	}
+	r.statusSeq[key]++
+	seq := r.statusSeq[key]
+	r.statusMu.Unlock()
+	go func() {
+		r.statusMu.Lock()
+		defer r.statusMu.Unlock()
+		if r.statusSeq[key] != seq || r.env.AppID == "" {
+			return
+		}
+		base := r.runCtx
+		if base == nil {
+			base = context.Background()
+		}
+		encoded, _ := json.Marshal(value)
+		revision := r.revision.Load()
+		for range 3 {
+			if revision == 0 {
+				return
+			}
+			ctx, cancel := context.WithTimeout(base, settingsCallTimeout)
+			next, err := r.update(ctx, revision, []any{map[string]any{"key": key, "valueJson": string(encoded)}})
+			cancel()
+			if err == nil {
+				r.storeRevision(next)
+				return
+			}
+			if base.Err() != nil || !staleRevision(err) {
+				r.log.Printf("status: %s", r.redactor.Error(err))
+				return
+			}
+			snapshot, err := r.settingsRevision(base)
+			if err != nil {
+				return
+			}
+			revision = snapshot.revision
+		}
+	}()
 }
